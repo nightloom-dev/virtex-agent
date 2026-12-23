@@ -1,0 +1,38 @@
+// Контракт агента: lazarus-guest отвечает, lazarus-host вызывает через Hosted.Call по команде lazarus-ctrl.
+// Исходник — SPEC §3.6; с M0 правда здесь, меняется только через ADR. Код — crates/contracts.
+//
+// ⚠ Контракт неполный, до решения lazarus-cx7 код по нему не писать:
+//   - нет вызова «гость → хост» для OutputDirty (допущение A-17);
+//   - SealAnswer не несёт boot_id: перезапустившуюся машину по нему не отличить (допущение A-18).
+//
+// Правила агента (ADR-0004):
+//   - Seal с теми же term и epoch повторять можно, граница не сдвигается; меньший term отклоняется;
+//   - Release не выпускает незапечатанные эпохи;
+//   - после старта, рестарта и любого хука агент держит всё, пока не получит Release или Promote.
+// Сокет агента: /run/virtax/services/lazarus-guest.sock. Хуки: after-start-from-point, after-wake.
+
+syntax = "proto3";
+package lazarus.v1;
+
+service Guard {
+  rpc Seal(SealRequest) returns (SealAnswer);
+  rpc Release(ReleaseRequest) returns (ReleaseAnswer);
+  rpc Promote(PromoteRequest) returns (PromoteAnswer);
+  rpc Status(StatusRequest) returns (StatusAnswer);
+}
+
+message SealRequest    { uint64 term = 1; uint64 epoch = 2; }
+message SealAnswer     { uint32 held = 1; }
+message ReleaseRequest { uint64 term = 1; uint64 epoch = 2; }
+message ReleaseAnswer  { uint32 released = 1; }
+message PromoteRequest { uint64 term = 1; }
+message PromoteAnswer  { uint32 released = 1; }
+message StatusRequest  {}
+message StatusAnswer {
+  uint64 term = 1;
+  uint64 sealed = 2;
+  uint64 released = 3;
+  uint32 held_packets = 4;
+  uint32 dropped = 5;    // переполнение очереди
+  string boot_id = 6;    // сменился: VM загрузилась заново, памяти больше нет
+}

@@ -1,6 +1,13 @@
 # Модули и их пути. Заполняет лид в M0, дальше — через ADR.
 # Формат: <модуль> <путь> [<путь>...]   (каталог — с / на конце)
 # Ветка воркера <модуль>/<id> меняет только пути своего модуля и пути, которых здесь нет.
-#
-# api   src/modules/api/ tests/api/
-# web   src/modules/web/ tests/web/
+# Имена и папки — ADR-0003. results/ общая, поэтому её здесь нет.
+guest   crates/guest/
+host    crates/host/
+ctrl    crates/ctrl/
+cli     crates/cli/
+bench   crates/bench/
+deploy  deploy/ justfile
+# P1: крейт появится, когда возьмём в работу
+model   crates/model/
+edge    crates/edge/
