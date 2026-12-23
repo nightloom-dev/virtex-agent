@@ -7,7 +7,7 @@ API и типы на стыках модулей (OpenAPI, `.d.ts`, Rust traits)
 
 | Файл | Стык | Состояние |
 | --- | --- | --- |
-| `guard-guest-host-ctrl.proto` | агент отвечает, хост вызывает, контроллер командует | SPEC §3.6 + ADR-0013 |
+| `guard-guest-host-ctrl.proto` | агент отвечает, хост вызывает, контроллер командует | SPEC §3.6 + ADR-0013, ADR-0016 |
 | `door-guest-host.proto` | агент сообщает хосту, что есть удержанные пакеты | ADR-0013 |
 | `link-host-ctrl.proto` | поток хост → контроллер | SPEC §3.6 + ADR-0013 |
 | `virtax-init-guest.proto` | init virtax зовёт агента: конфиг и хуки | чужой, из virtax 0.1.18 |
