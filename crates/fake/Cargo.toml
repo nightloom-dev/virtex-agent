@@ -3,3 +3,17 @@ name = "lazarus-fake-virtax"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[dependencies]
+virtax-control-api.workspace = true
+virtax-cluster-proto.workspace = true
+virtax-machine.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+
+[dev-dependencies]
+virtax.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
