@@ -1,6 +1,0 @@
-{
-  "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["src/modules/*/index.ts", "src/contracts/index.ts"],
-  "project": ["src/**/*.ts", "tests/**/*.ts"],
-  "ignoreDependencies": ["jscpd"]
-}

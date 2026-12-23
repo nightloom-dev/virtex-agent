@@ -70,4 +70,4 @@ ids = []              # например [{ file = "docs/spec/ASSUMPTIONS.md", r
 
 # Проектная уборка для `scripts/hydrate gc` (контейнеры, кэши сборки).
 [gc]
-# run = "docker compose -p {{PROJECT}} down --remove-orphans"
+# run = "docker compose -p lazarus down --remove-orphans"

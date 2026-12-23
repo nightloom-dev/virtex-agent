@@ -1,4 +1,4 @@
-# BRIEF: {{PROJECT}}
+# BRIEF: lazarus
 
 > Заготовка: лид пишет BRIEF в фазе 0 из `SPEC.md` и `sources/`, потом удаляет эту строку.
 
