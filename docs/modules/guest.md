@@ -20,7 +20,8 @@
 ## Учёт эпох (`ledger`)
 
 `Ledger` — библиотечная часть крейта без ввода-вывода: `packet`, `seal`, `release`, `promote`, `hook`, `status`; обвязка
-говорит `armed`/`fail`. Отказ — `tonic::Code`. `Release` с `term` больше известного — `FAILED_PRECONDITION` (выбор модуля:
+говорит `armed`/`fail`. `fail` забывает эпохи и незапечатанное, `term` оставляет: новая
+очередь нумерует пакеты заново. Отказ — `tonic::Code`. `Release` с `term` больше известного — `FAILED_PRECONDITION` (выбор модуля:
 контракт принимает больший `term` только в `Seal` и `Promote`).
 
 ## Зависит от

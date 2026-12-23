@@ -63,8 +63,11 @@ impl Ledger {
         self.fault = None;
     }
 
-    /// Очередь или правило не держат вывод.
+    /// Очередь или правило не держат вывод. Эпохи и незапечатанное забываются, `term` остаётся: пересозданная очередь
+    /// нумерует пакеты заново, и старая граница выпустила бы новые незапечатанные.
     pub fn fail(&mut self, reason: impl Into<String>) {
+        self.epochs.clear();
+        self.unsealed = Batch::default();
         self.fault = Some(reason.into());
     }
 
@@ -228,6 +231,9 @@ mod tests {
         ledger.packet(1);
         assert_eq!(ledger.seal(1, 2), Err(Code::FailedPrecondition));
         assert_eq!(held(&ledger), (1, 1));
+        // Больший term принимается, даже когда эпоха не подошла.
+        assert_eq!(ledger.seal(2, 2), Err(Code::FailedPrecondition));
+        assert_eq!(ledger.status().term, 2);
     }
 
     #[test]
@@ -272,6 +278,21 @@ mod tests {
     }
 
     #[test]
+    fn failure_forgets_boundaries_of_the_old_queue() {
+        let mut ledger = with(&[1]);
+        ledger.seal(3, 1).unwrap();
+        ledger.packet(2);
+        ledger.fail("очередь закрыта");
+        ledger.armed();
+        // Новая очередь нумерует пакеты снова с 1.
+        assert!(ledger.packet(1));
+        assert_eq!(ledger.release(3, 1), Err(Code::FailedPrecondition));
+        assert_eq!(ledger.promote(3, 1), Ok(NOTHING));
+        assert_eq!(held(&ledger), (1, 1));
+        assert_eq!(ledger.seal(2, 2), Err(Code::Aborted));
+    }
+
+    #[test]
     fn host_is_told_once_per_boundary() {
         let mut ledger = armed();
         assert!(ledger.packet(1));
@@ -304,6 +325,16 @@ mod tests {
         assert_eq!((status.term, status.released), (2, 7));
         assert_eq!(held(&ledger), (1, 1));
         assert_eq!(ledger.seal(1, 8), Err(Code::Aborted));
+    }
+
+    #[test]
+    fn promote_releases_all_accumulated_epochs() {
+        let mut ledger = armed();
+        // Пустую эпоху контроллер закрывает без Capture и Release (ADR-0013): она остаётся в учёте.
+        assert_eq!(ledger.seal(1, 1), Ok(0));
+        ledger.packet(1);
+        ledger.seal(1, 2).unwrap();
+        assert_eq!(ledger.promote(2, 2), Ok(up(1, 1)));
     }
 
     #[test]
@@ -353,6 +384,6 @@ mod tests {
         assert_eq!(ledger.release(1, 1), Err(Code::Unavailable));
         assert_eq!(ledger.promote(1, 1), Err(Code::Unavailable));
         assert_eq!(ledger.status().fault, "правило снято");
-        assert_eq!(held(&ledger), (1, 0));
+        assert_eq!(held(&ledger), (0, 0));
     }
 }
