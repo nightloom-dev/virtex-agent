@@ -7,12 +7,12 @@ use tonic::{Request, Response, Status};
 use virtax_cluster_proto as proto;
 use virtax_control_api::cluster::{self as api, Event, cluster_server::Cluster, event::What};
 
-use crate::{Api, WORKERS};
+use crate::{Api, CONTROL, WORKERS, gone};
 
 impl Api {
     /// Он же лидер: SDK соединяется с `at:7400`.
     fn control(&self) -> proto::Control {
-        proto::Control { name: "control-1".to_owned(), at: self.0.at.clone(), ..proto::Control::default() }
+        proto::Control { name: CONTROL.to_owned(), at: self.0.at.clone(), ..proto::Control::default() }
     }
 }
 
@@ -55,10 +55,14 @@ impl Cluster for Api {
     ) -> Result<Response<BoxStream<api::LeadershipAnswer>>, Status> {
         let (tell, told) = mpsc::channel(1);
         let answer = api::LeadershipAnswer { leader: Some(self.control()) };
+        let stopped = self.0.clone().stopped();
         tokio::spawn(async move {
-            // Поток не закрывается: лидер не меняется, пока слушают.
+            // Лидер не меняется: поток закрывается, только когда подделку гасят или перестают слушать.
             if tell.send(Ok(answer)).await.is_ok() {
-                tell.closed().await;
+                tokio::select! {
+                    () = stopped => {}
+                    () = tell.closed() => {}
+                }
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(told))))
@@ -71,7 +75,8 @@ impl Cluster for Api {
         // Без `after` — только новые: начало потока фиксируется до ответа.
         let mut after = asked.after.unwrap_or_else(|| world.lock().events.last().map_or(0, |e| e.at));
         let (tell, told) = mpsc::channel(16);
-        tokio::spawn(async move {
+        let (stopped, last) = (world.clone().stopped(), tell.clone());
+        let follow = async move {
             loop {
                 let new: Vec<Event> = world.lock().events.iter().filter(|e| e.at > after).cloned().collect();
                 for event in new {
@@ -84,8 +89,17 @@ impl Cluster for Api {
                     return;
                 }
                 tokio::select! {
-                    woken = changed.changed() => if woken.is_err() { return },
+                    _ = changed.changed() => {}
                     () = tell.closed() => return,
+                }
+            }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                () = follow => {}
+                // Оборванный поток не должен выглядеть законченным.
+                () = stopped => {
+                    let _ = last.try_send(Err(gone()));
                 }
             }
         });

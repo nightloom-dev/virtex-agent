@@ -46,6 +46,9 @@ async fn events(client: &Client, after: u64, of: Option<&MachineId>) -> Vec<(u64
             What::MachineRemoved(e) => format!("removed {}", e.machine),
             What::PointCaptured(e) => format!("captured {}", e.point),
             What::PointReady(e) => format!("ready {}", e.point),
+            What::DiskCreated(e) => format!("disk {}", e.disk),
+            What::DiskRemoved(e) => format!("disk gone {}", e.disk),
+            What::PointRemoved(e) => format!("point gone {}", e.point),
             _ => continue,
         };
         seen.push((event.at, what));
@@ -56,7 +59,8 @@ async fn events(client: &Client, after: u64, of: Option<&MachineId>) -> Vec<(u64
 #[tokio::test]
 async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     let (fake, client) = start(1).await;
-    let boot = disk(&client).await;
+    let boot = client.disks().from_image("library/redis:8").name("root").label("app", "redis").wait();
+    let boot = boot.await.expect("диск из образа");
     let net = Net::new("net0", NETWORK);
     let made = client.machines().create_oci(&boot.id, Size::default()).net(net).label("app", "redis").wait();
     let Arrival::Arrived(old) = tokio::time::timeout(WITHIN, made).await.expect("вовремя").expect("машина")
@@ -64,6 +68,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
         panic!("машина не дошла до running");
     };
     let at = address(&old);
+    client.machine(&old.id).add_service(UsesService::new("lazarus-guest")).await.expect("сервис");
 
     fake.set_delays(Delays { ready: Duration::from_secs(3600), ..Delays::default() });
     let point = client.machine(&old.id).capture().await.expect("снимок");
@@ -81,8 +86,16 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(kept.state, PointState::Ready);
 
     let copy = client.disk(&frozen).copy().wait().await.expect("копия диска точки");
+    assert_eq!((copy.name.as_str(), &copy.labels), ("", &boot.labels), "метки копии переходят, имя нет");
     let same =
         || client.machines().create_from_point(&point.id, &copy.id).net(Net::new("net0", NETWORK).address(at.clone()));
+    // Карту точки надо назвать; это проверяется раньше занятого адреса.
+    let refused = client.machines().create_from_point(&point.id, &copy.id).await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::Mismatch { .. }))), "{refused:?}");
+    let other =
+        client.machines().create_from_point(&point.id, &copy.id).net(Net::new("net1", NETWORK).address(at.clone()));
+    let refused = other.await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::Mismatch { .. }))), "{refused:?}");
     let refused = same().await;
     assert!(
         matches!(refused, Err(Error::Conflict(Conflict::AddressTaken { ref address, .. })) if *address == at),
@@ -98,21 +111,37 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(new.from.as_ref(), Some(&point.id));
     assert_eq!(new.on.as_ref().map(ToString::to_string).as_deref(), Some("worker-2"));
     assert_eq!(new.labels, old.labels);
+    assert_eq!((new.shape.cpus, new.shape.memory), (old.shape.cpus, old.shape.memory));
+    assert_eq!(new.inside.as_ref().map(|inside| inside.services.len()), Some(1));
 
     let all = events(&client, 0, None).await;
-    assert!(all.windows(2).all(|pair| pair[0].0 < pair[1].0), "{all:?}");
+    assert!(all.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{all:?}");
     let told: Vec<&str> = all.iter().map(|(_, what)| what.as_str()).collect();
     let expected = [
+        format!("disk {}", boot.id),
         format!("created {}", old.id),
+        format!("phase {}", old.id),
         format!("captured {}", point.id),
+        format!("disk {frozen}"),
         format!("ready {}", point.id),
+        format!("disk {}", copy.id),
         format!("phase {}", old.id),
         format!("removed {}", old.id),
         format!("created {}", new.id),
+        format!("phase {}", new.id),
     ];
     assert_eq!(told, expected);
-    assert_eq!(events(&client, all[2].0, None).await, all[3..]);
-    assert_eq!(events(&client, 0, Some(&new.id)).await, all[5..]);
+    assert_eq!(all[3].0, all[4].0, "снимок и его диск — один коммит");
+    assert_eq!(events(&client, all[5].0, None).await, all[6..]);
+    assert_eq!(events(&client, 0, Some(&new.id)).await, all[9..]);
+
+    client.point(&point.id).remove().await.expect("удаление точки");
+    let removed = events(&client, all[10].0, None).await;
+    assert_eq!(
+        removed.iter().map(|(_, what)| what.clone()).collect::<Vec<_>>(),
+        [format!("point gone {}", point.id), format!("disk gone {frozen}"),]
+    );
+    assert_eq!(removed[0].0, removed[1].0);
 }
 
 #[tokio::test]
@@ -174,17 +203,89 @@ async fn the_rest_of_the_calls_answer() {
     assert_eq!(served.inside.map(|inside| inside.services.len()), Some(1));
 
     // `taken` задерживает сам ответ Capture.
-    fake.set_delays(Delays { taken: Duration::from_millis(50), ..Delays::default() });
-    let asked = std::time::Instant::now();
-    let point = client.machine(&other.id).capture().name("base").wait().await.expect("точка");
-    assert!(asked.elapsed() >= Duration::from_millis(50));
+    fake.set_delays(Delays { taken: Duration::from_secs(600), ..Delays::default() });
+    tokio::time::pause();
+    let asked = tokio::time::Instant::now();
+    let point = client.machine(&other.id).capture().name("base").await.expect("снимок");
+    assert!(asked.elapsed() >= Duration::from_secs(600));
+    tokio::time::resume();
+    let point = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
     assert_eq!((point.state.clone(), point.disks.len()), (PointState::Ready, 2));
     let listed = client.points().list().of(&other.id).await.expect("точки машины");
     assert_eq!(listed.len(), 1);
-    let pinned = client.point(&point.id).pin().on("worker-2").await.expect("pin");
-    assert!(pinned.pinned.is_some());
+    let pinned = client.point(&point.id).pin().on("worker-2").await.expect("pin").pinned.expect("закреплена");
+    assert_eq!(pinned.to.map(|to| to.len()), Some(1));
+    let pinned = client.point(&point.id).pin().await.expect("pin на все").pinned.expect("закреплена");
+    assert_eq!((pinned.to, pinned.on.len()), (None, 2));
+    let refused = client.point(&point.id).pin().on("worker-9").await;
+    assert!(matches!(refused, Err(Error::Missing(Missing::NoSuchNode { .. }))), "{refused:?}");
+    let refused = client.point(&point.id).pin().on("control-1").await;
+    assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NotWorker { .. }))), "{refused:?}");
     assert!(client.point(&point.id).unpin().await.expect("unpin").pinned.is_none());
 
     let nodes = client.nodes().await.expect("узлы");
     assert_eq!((nodes.controls.len(), nodes.members.len()), (1, 2));
+}
+
+/// Следующее событие потока вовремя.
+async fn told(stream: &mut tonic::Streaming<virtax_control_api::cluster::Event>) -> What {
+    let event = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя").expect("поток");
+    event.expect("поток открыт").what.expect("событие с содержимым")
+}
+
+#[tokio::test]
+async fn an_open_stream_hears_of_what_happens_next() {
+    let (_fake, client) = start(4).await;
+    let before = disk(&client).await;
+    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
+    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let after = disk(&client).await;
+    let first = told(&mut stream).await;
+    assert!(matches!(&first, What::DiskCreated(e) if e.disk == after.id.to_string()), "{first:?} после {before:?}");
+}
+
+#[tokio::test]
+async fn create_answers_before_the_machine_runs() {
+    let (_fake, client) = start(5).await;
+    let made = machine(&client).await;
+    assert_eq!(made.phase, Phase::Stopped);
+    assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Running);
+}
+
+#[tokio::test]
+async fn a_missing_command_is_refused_before_an_unready_disk() {
+    let (fake, client) = start(6).await;
+    let empty = client.disks().create(virtax::Bytes::gib(1)).await.expect("пустой диск");
+    let first = client.machines().create_oci(&empty.id, Size::default()).command(["/bin/true"]).await.expect("машина");
+    fake.set_delays(Delays { ready: Duration::from_secs(3600), ..Delays::default() });
+    let point = client.machine(&first.id).capture().await.expect("снимок");
+    let frozen = point.disk("boot").expect("диск точки").clone();
+    let refused = client.machines().create_oci(&frozen, Size::default()).await;
+    assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NothingToRun { .. }))), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_stopped_fake_cuts_its_clients_off_and_frees_the_address() {
+    let (fake, client) = start(7).await;
+    let old = disk(&client).await;
+    fake.set_delays(Delays { ready: Duration::from_secs(3600), ..Delays::default() });
+    let running = machine(&client).await;
+    let point = client.machine(&running.id).capture().await.expect("снимок");
+    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
+    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let waiter = client.clone();
+    let waiting = tokio::spawn(async move { waiter.point(&point.id).ready().await });
+
+    tokio::time::timeout(WITHIN, fake.stop()).await.expect("соединения закрылись");
+    let cut = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя");
+    assert!(cut.is_err(), "{cut:?}");
+    let answer = tokio::time::timeout(WITHIN, waiting).await.expect("вовремя").expect("задача");
+    assert!(answer.is_err(), "{answer:?}");
+    let gone = tokio::time::timeout(WITHIN, client.disk(&old.id).get()).await.expect("вовремя");
+    assert!(gone.is_err(), "{gone:?}");
+
+    // Тот же клиент находит новую подделку на прежнем адресе, а мир в ней пустой.
+    let _new = Fake::start(std::net::IpAddr::from([127, 15, 0, 7])).await.expect("адрес свободен");
+    let gone = tokio::time::timeout(WITHIN, client.disk(&old.id).get()).await.expect("вовремя");
+    assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchDisk { .. }))), "{gone:?}");
 }

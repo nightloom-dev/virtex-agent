@@ -7,7 +7,7 @@ use virtax_control_api::disk::{self as disks, disk_server::Disk as Disks};
 use virtax_control_api::point::{self as points, point_server::Point as Points};
 use virtax_machine::proto::{self as model, Disk, Point, not_ready};
 
-use crate::{Api, State, WORKERS, describe, matches, now, refusal};
+use crate::{Api, CONTROL, State, WORKERS, describe, matches, now, refusal};
 
 impl State {
     fn disk(&self, id: &str) -> Result<&Disk, Status> {
@@ -36,7 +36,8 @@ impl State {
         if !source.ready {
             return Err(refusal::not_ready(not_ready::What::Disk(source.id.clone())));
         }
-        let copy = Disk { frozen: false, ..source.clone() };
+        // Имя копии не переходит, метки и теги переходят.
+        let copy = Disk { name: String::new(), frozen: false, ..source.clone() };
         Ok(self.new_disk(copy, request.described))
     }
 
@@ -66,15 +67,18 @@ impl State {
             ..Point::default()
         };
         describe(&mut point.name, &mut point.labels, &mut point.tags, described);
+        let mut happened =
+            vec![What::PointCaptured(events::PointCaptured { point: point.id.clone(), of: point.of.clone() })];
         for device in machine.shape.iter().flat_map(|shape| &shape.devices) {
             let Some(model::device::Kind::Block(block)) = &device.kind else { continue };
             let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
             let frozen = Disk { id: self.new_id("dsk"), frozen: true, ready: false, made: now(), ..source };
             point.disks.push(model::PointDisk { name: block.name.clone(), disk: frozen.id.clone() });
+            happened.push(What::DiskCreated(events::DiskCreated { disk: frozen.id.clone() }));
             self.disks.insert(frozen.id.clone(), frozen);
         }
         self.points.insert(point.id.clone(), point.clone());
-        self.happen(What::PointCaptured(events::PointCaptured { point: point.id.clone(), of: point.of.clone() }));
+        self.happen_together(happened);
         point
     }
 
@@ -117,18 +121,25 @@ impl State {
         if !point.ready {
             return Err(refusal::not_ready(not_ready::What::Point(id.to_owned())));
         }
+        if let Some(name) = on.iter().find(|name| !WORKERS.contains(&name.as_str())) {
+            return Err(if name == CONTROL { refusal::not_worker(name) } else { refusal::no_node(name) });
+        }
+        // `to` есть, только когда воркеры названы.
+        let to = on.clone();
         let on = if on.is_empty() { WORKERS.map(str::to_owned).to_vec() } else { on };
         let workers = u32::try_from(on.len()).unwrap_or(u32::MAX);
-        point.pinned = Some(model::Pinned { to: on.clone(), on, workers, waiting: None });
+        point.pinned = Some(model::Pinned { to, on, workers, waiting: None });
         Ok(public(point))
     }
 
     fn remove_point(&mut self, id: &str) -> Result<points::RemoveAnswer, Status> {
         let point = self.points.remove(id).ok_or_else(|| refusal::no_point(id))?;
+        let mut happened = vec![What::PointRemoved(events::PointRemoved { point: point.id, of: point.of })];
         for held in point.disks {
             self.disks.remove(&held.disk);
+            happened.push(What::DiskRemoved(events::DiskRemoved { disk: held.disk }));
         }
-        self.happen(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));
+        self.happen_together(happened);
         Ok(points::RemoveAnswer { removed: id.to_owned() })
     }
 }
@@ -170,7 +181,7 @@ impl Disks for Api {
     async fn ready(&self, request: Request<disks::ReadyRequest>) -> Result<Response<Disk>, Status> {
         let id = request.into_inner().disk;
         let settled = |state: &State| state.disk(&id).map(|d| (d.ready || d.failed.is_some()).then(|| d.clone()));
-        self.0.wait(settled).await.map(Response::new)
+        self.0.clone().wait(settled).await.map(Response::new)
     }
 
     async fn remove(&self, request: Request<disks::RemoveRequest>) -> Result<Response<disks::RemoveAnswer>, Status> {
@@ -211,7 +222,7 @@ impl Points for Api {
             let point = state.points.get(&id).ok_or_else(|| refusal::no_point(&id))?;
             Ok((point.ready || point.failed.is_some()).then(|| public(point)))
         };
-        self.0.wait(settled).await.map(Response::new)
+        self.0.clone().wait(settled).await.map(Response::new)
     }
 
     async fn pin(&self, request: Request<points::PinRequest>) -> Result<Response<Point>, Status> {

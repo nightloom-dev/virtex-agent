@@ -7,7 +7,7 @@ use virtax_control_api::inside::{ServicesRequest, inside_server::Inside};
 use virtax_control_api::machine::{self as api, machine_server::Machine};
 use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_ready, start::From};
 
-use crate::{Api, NETWORK, State, WORKERS, describe, matches, now, refusal};
+use crate::{Api, NETWORK, State, WORKERS, describe, gone, matches, now, refusal};
 
 impl State {
     fn machine(&mut self, id: &str) -> Result<&mut Placed, Status> {
@@ -78,7 +78,7 @@ impl State {
         let from = request.start.and_then(|start| start.from).ok_or_else(|| refusal::not_given("start"))?;
         let mut machine = Placed {
             on: request.on.or_else(|| Some(WORKERS[0].to_owned())),
-            phase: Phase::Running.into(),
+            phase: Phase::Stopped.into(),
             wanted: Phase::Running.into(),
             made: now(),
             ..Placed::default()
@@ -96,9 +96,10 @@ impl State {
                     return Err(refusal::not_ready(not_ready::What::Point(point.id.clone())));
                 }
                 let shape = point.shape.clone().unwrap_or_default();
+                // Каждое устройство точки, кроме загрузочного, называют явно: тем же именем, того же вида, в той же сети.
                 for device in shape.devices.iter().filter_map(|d| d.kind.as_ref()) {
                     let name = name_of(device);
-                    if name != "boot" && !asked.iter().filter_map(|d| d.kind.as_ref()).any(|d| name_of(d) == name) {
+                    if name != "boot" && !asked.iter().filter_map(|d| d.kind.as_ref()).any(|d| lines_up(device, d)) {
                         return Err(refusal::mismatch(name));
                     }
                 }
@@ -110,6 +111,20 @@ impl State {
                 (from.disk, None, model::Kind::Oci, None)
             }
         };
+        // Порядок узла управления: есть ли что запускать, потом готовы ли диски.
+        if machine.from.is_none() && kind == model::Kind::Oci {
+            let disk = self.disks.get(&boot).ok_or_else(|| refusal::no_disk(&boot))?;
+            let says = disk.says.clone().unwrap_or_default();
+            let mut inside = inside.unwrap_or_default();
+            let run = inside.run.get_or_insert_default();
+            if run.command.is_empty() {
+                run.command = says.command;
+            }
+            if run.command.is_empty() {
+                return Err(refusal::nothing_to_run(&boot));
+            }
+            machine.inside = Some(inside);
+        }
         let block = model::BlockDevice { name: "boot".to_owned(), disk: boot.clone(), mount_at: None };
         asked.insert(0, model::Device { kind: Some(Device::Block(block)) });
         let devices = self.plug(asked)?;
@@ -124,26 +139,18 @@ impl State {
                 kind: kind.into(),
                 devices: Vec::new(),
             });
-            if kind == model::Kind::Oci {
-                let says = self.disks.get(&boot).and_then(|disk| disk.says.clone()).unwrap_or_default();
-                let mut inside = inside.unwrap_or_default();
-                let run = inside.run.get_or_insert_default();
-                if run.command.is_empty() {
-                    run.command = says.command;
-                }
-                if run.command.is_empty() {
-                    return Err(refusal::nothing_to_run(&boot));
-                }
-                machine.inside = Some(inside);
-            }
         }
         if let Some(shape) = &mut machine.shape {
             shape.devices = devices;
         }
         describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
         machine.id = self.new_id("mch");
-        self.machines.insert(machine.id.clone(), machine.clone());
+        // Ответ `Create` — ещё `stopped`; запуск следует сразу за ним.
+        let started = Placed { phase: Phase::Running.into(), ..machine.clone() };
         self.happen(What::MachineCreated(events::MachineCreated { machine: machine.id.clone() }));
+        let (from, to) = (machine.phase, started.phase);
+        self.happen(What::MachinePhase(events::MachinePhase { machine: machine.id.clone(), from, to }));
+        self.machines.insert(machine.id.clone(), started);
         Ok(machine)
     }
 
@@ -193,6 +200,15 @@ impl State {
 /// Блоки и сетевые карты машины; загрузочный блок первым.
 fn devices(machine: &Placed) -> impl Iterator<Item = &Device> {
     machine.shape.iter().flat_map(|shape| &shape.devices).filter_map(|d| d.kind.as_ref())
+}
+
+/// Годится ли названное устройство на место того, что было у точки.
+fn lines_up(kept: &Device, given: &Device) -> bool {
+    match (kept, given) {
+        (Device::Block(kept), Device::Block(given)) => kept.name == given.name,
+        (Device::Net(kept), Device::Net(given)) => kept.name == given.name && kept.network == given.network,
+        _ => false,
+    }
 }
 
 fn name_of(device: &Device) -> &str {
@@ -254,7 +270,10 @@ impl Machine for Api {
     async fn capture(&self, request: Request<api::CaptureRequest>) -> Result<Response<model::Point>, Status> {
         let request = request.into_inner();
         let delays = self.0.lock().delays;
-        tokio::time::sleep(delays.taken).await;
+        tokio::select! {
+            () = tokio::time::sleep(delays.taken) => {}
+            () = self.0.clone().stopped() => return Err(gone()),
+        }
         let point = self.0.change(|state| {
             let machine = state.machine(&request.machine)?.clone();
             if machine.phase() == Phase::Stopped {

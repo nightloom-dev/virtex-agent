@@ -26,6 +26,8 @@ use virtax_machine::proto::{Described, Disk, Labels, Matching, Point, Tags};
 
 /// Единственная сеть подделки: вызовов Network у неё нет.
 pub const NETWORK: &str = "default";
+/// Имя единственного control-узла.
+const CONTROL: &str = "control-1";
 /// Воркеры подделки; машина без `on` встаёт на первый.
 pub const WORKERS: [&str; 2] = ["worker-1", "worker-2"];
 
@@ -38,7 +40,7 @@ pub struct Delays {
     pub ready: Duration,
 }
 
-/// Запущенная подделка. Уронили ручку — сервер больше не слушает.
+/// Запущенная подделка. Уронили ручку — сервер гаснет и рвёт соединения клиентов, а мир пропадает вместе с ним.
 pub struct Fake {
     world: Arc<World>,
     server: JoinHandle<()>,
@@ -48,7 +50,12 @@ impl Fake {
     /// Control API на `ip:7400`: другой порт SDK у голого адреса не знает.
     pub async fn start(ip: IpAddr) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, virtax_control_api::PORT)).await?;
-        let world = Arc::new(World { at: ip.to_string(), state: Mutex::default(), changed: watch::Sender::new(()) });
+        let world = Arc::new(World {
+            at: ip.to_string(),
+            state: Mutex::default(),
+            changed: watch::Sender::new(()),
+            stopped: watch::Sender::new(false),
+        });
         let api = Api(world.clone());
         let router = Server::builder()
             .add_service(ClusterServer::new(api.clone()))
@@ -56,8 +63,10 @@ impl Fake {
             .add_service(DiskServer::new(api.clone()))
             .add_service(PointServer::new(api.clone()))
             .add_service(InsideServer::new(api));
+        let stopping = world.clone();
         let server = tokio::spawn(async move {
-            if let Err(error) = router.serve_with_incoming(TcpListenerStream::new(listener)).await {
+            let incoming = TcpListenerStream::new(listener);
+            if let Err(error) = router.serve_with_incoming_shutdown(incoming, stopping.stopped()).await {
                 panic!("подделка virtax перестала слушать: {error}");
             }
         });
@@ -68,11 +77,18 @@ impl Fake {
     pub fn set_delays(&self, delays: Delays) {
         self.world.lock().delays = delays;
     }
+
+    /// Гасит сервер и ждёт, пока закроются все соединения. После этого адрес свободен для новой подделки.
+    pub async fn stop(mut self) {
+        self.world.stopped.send_replace(true);
+        (&mut self.server).await.expect("сервер подделки упал");
+    }
 }
 
 impl Drop for Fake {
     fn drop(&mut self) {
-        self.server.abort();
+        // Ждать здесь нельзя: сервер закроется, когда рантайм до него дойдёт.
+        self.world.stopped.send_replace(true);
     }
 }
 
@@ -81,6 +97,8 @@ struct World {
     state: Mutex<State>,
     /// Будит ждущих `Ready` и потоки событий.
     changed: watch::Sender<()>,
+    /// Подделку гасят: всё, что ждёт, должно закончиться, иначе соединения не закроются.
+    stopped: watch::Sender<bool>,
 }
 
 impl World {
@@ -95,16 +113,29 @@ impl World {
         answer
     }
 
+    /// Ждёт, пока подделку не начнут гасить.
+    async fn stopped(self: Arc<Self>) {
+        // Ошибки не бывает: отправитель живёт в самом `self`.
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
+    }
+
     /// Ждёт, пока `check` не даст ответ.
-    async fn wait<T>(&self, check: impl Fn(&State) -> Result<Option<T>, Status>) -> Result<T, Status> {
+    async fn wait<T>(self: Arc<Self>, check: impl Fn(&State) -> Result<Option<T>, Status>) -> Result<T, Status> {
         let mut changed = self.changed.subscribe();
         loop {
             if let Some(answer) = check(&self.lock())? {
                 return Ok(answer);
             }
-            changed.changed().await.map_err(|_| Status::unavailable("подделка остановлена"))?;
+            tokio::select! {
+                _ = changed.changed() => {}
+                () = self.clone().stopped() => return Err(gone()),
+            }
         }
     }
+}
+
+fn gone() -> Status {
+    Status::unavailable("подделка остановлена")
 }
 
 /// Один тип на все серверные трейты.
@@ -127,10 +158,15 @@ impl State {
         format!("{kind}-{}", self.ids)
     }
 
-    /// Номера растут с пропусками, как у virtax: на соседние полагаться нельзя.
     fn happen(&mut self, what: What) {
+        self.happen_together([what]);
+    }
+
+    /// События одного коммита делят номер `at`. Номера растут с пропусками: на соседние полагаться нельзя.
+    fn happen_together(&mut self, all: impl IntoIterator<Item = What>) {
         let at = self.events.last().map_or(0, |event| event.at) + 2;
-        self.events.push(Event { at, time: now(), what: Some(what) });
+        let time = now();
+        self.events.extend(all.into_iter().map(|what| Event { at, time, what: Some(what) }));
     }
 }
 
