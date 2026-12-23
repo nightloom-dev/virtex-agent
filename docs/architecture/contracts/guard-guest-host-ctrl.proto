@@ -1,15 +1,16 @@
-// Контракт агента: lazarus-guest отвечает, lazarus-host вызывает через Hosted.Call по команде lazarus-ctrl.
-// Исходник — SPEC §3.6; с M0 правда здесь, меняется только через ADR. Код — crates/contracts.
+// Контракт агента: lazarus-guest отвечает, lazarus-host вызывает через Hosted.Call по команде lazarus-ctrl; запасной путь
+// контроллера — те же сообщения через Inside/Call. Исходник — SPEC §3.6, дополнен ADR-0013; правда здесь, меняется только
+// через ADR. Код — crates/contracts.
 //
-// ⚠ Контракт неполный, до решения lazarus-cx7 код по нему не писать:
-//   - нет вызова «гость → хост» для OutputDirty (допущение A-17);
-//   - SealAnswer не несёт boot_id: перезапустившуюся машину по нему не отличить (допущение A-18).
-//
-// Правила агента (ADR-0004):
-//   - Seal с теми же term и epoch повторять можно, граница не сдвигается; меньший term отклоняется;
-//   - Release не выпускает незапечатанные эпохи;
-//   - после старта, рестарта и любого хука агент держит всё, пока не получит Release или Promote.
-// Сокет агента: /run/virtax/services/lazarus-guest.sock. Хуки: after-start-from-point, after-wake.
+// Правила агента (ADR-0004, ADR-0013):
+//   - term только растёт. Меньший term — ABORTED. Больший агент принимает в Seal и Promote;
+//   - Seal с теми же term и epoch повторять можно, граница не сдвигается; эпоха меньше запечатанной — FAILED_PRECONDITION;
+//   - Release выпускает всё до границы эпохи. Эпоха не запечатана — FAILED_PRECONDITION. Уже выпущена — успех, released = 0;
+//   - Promote выпускает только запечатанное и только если последняя запечатанная эпоха — названная, иначе
+//     FAILED_PRECONDITION; повтор с тем же term — успех;
+//   - после старта, рестарта и любого хука агент держит всё, пока не получит Release или Promote;
+//   - правило или очередь не встали — Seal, Release и Promote отвечают UNAVAILABLE, причина — в StatusAnswer.fault.
+// Сокет агента: /run/virtax/services/lazarus-guest.sock, на нём же virtax.init.Guest (virtax-init-guest.proto).
 
 syntax = "proto3";
 package lazarus.v1;
@@ -22,17 +23,25 @@ service Guard {
 }
 
 message SealRequest    { uint64 term = 1; uint64 epoch = 2; }
-message SealAnswer     { uint32 held = 1; }
+message SealAnswer {
+  uint32 held = 1;       // удержано до границы и ещё не выпущено; 0 — снимать нечего
+  string boot_id = 2;    // /proc/sys/kernel/random/boot_id
+}
 message ReleaseRequest { uint64 term = 1; uint64 epoch = 2; }
 message ReleaseAnswer  { uint32 released = 1; }
-message PromoteRequest { uint64 term = 1; }
+message PromoteRequest {
+  uint64 term = 1;
+  uint64 epoch = 2;      // эпоха точки, из которой поднята машина
+}
 message PromoteAnswer  { uint32 released = 1; }
 message StatusRequest  {}
 message StatusAnswer {
   uint64 term = 1;
-  uint64 sealed = 2;
-  uint64 released = 3;
-  uint32 held_packets = 4;
-  uint32 dropped = 5;    // переполнение очереди
-  string boot_id = 6;    // сменился: VM загрузилась заново, памяти больше нет
+  uint64 sealed = 2;            // последняя запечатанная эпоха; 0 — ни одной
+  uint64 released = 3;          // последняя выпущенная эпоха
+  uint32 held_packets = 4;      // всего в очереди
+  uint32 dropped = 5;           // переполнение очереди
+  string boot_id = 6;           // сменился: VM загрузилась заново, памяти больше нет
+  uint32 unsealed_packets = 7;  // из них новее последней границы
+  string fault = 8;             // почему агент не держит вывод; пусто — держит
 }

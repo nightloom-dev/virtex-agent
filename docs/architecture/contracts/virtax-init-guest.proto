@@ -1,0 +1,25 @@
+// Чужой контракт: что init virtax зовёт у guest-сервиса на его сокете. Взят из пакета virtax@0.1.18 (npm, Apache-2.0),
+// файлы virtax/init/guest.proto и init.proto, только нужные сообщения. В Rust-крейтах virtax его нет.
+// Не отвечает сервис на хук за 5 с — virtax идёт дальше без него.
+
+syntax = "proto3";
+package virtax.init;
+
+service Guest {
+  rpc Configure(ConfigureRequest) returns (ConfigureAnswer);
+  rpc Hook(HookRequest) returns (HookAnswer);
+}
+
+enum Hook {
+  HOOK_BEFORE_CAPTURE = 0;
+  HOOK_AFTER_START_FROM_POINT = 1;
+  HOOK_AFTER_WAKE = 2;
+}
+enum Why {
+  WHY_STARTED = 0;
+  WHY_CONFIG_CHANGED = 1;
+}
+message ConfigureRequest { string config = 1; string machine = 2; Why why = 3; }
+message ConfigureAnswer  { bool configured = 1; }
+message HookRequest      { Hook moment = 1; }
+message HookAnswer       { bool done = 1; }

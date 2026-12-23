@@ -1,9 +1,10 @@
-// Контракт потока lazarus-host → lazarus-ctrl. Поток открывает lazarus-host: TLS и токен (ADR-0007).
-// Исходник — SPEC §3.6; с M0 правда здесь, меняется только через ADR. Код — crates/contracts.
+// Контракт потока lazarus-host → lazarus-ctrl. Поток открывает lazarus-host: TLS и токен хоста в authorization: Bearer
+// (ADR-0007). Исходник — SPEC §3.6, дополнен ADR-0013; правда здесь, меняется только через ADR. Код — crates/contracts.
 //
-// Хост передаёт вызовы агенту: CtrlSaid{call, machine, method, request} → Hosted.Call → Answered{call, …}.
-// request и answer — сообщения из guard-guest-host-ctrl.proto. OutputDirty хост шлёт только о машине, которую ему назвал
-// WhoIs. Три пропущенных heartbeat подряд — SUSPECT. Тайм-ауты и повторы вызовов ТЗ не задаёт — решение lazarus-cx7.
+// Хост передаёт вызовы агенту: CtrlSaid{call, machine, method, request} → Hosted.Call → Answered{call, …}. method — полный путь,
+// /lazarus.v1.Guard/Seal; request и answer — сообщения из guard-guest-host-ctrl.proto. Вызовы идут одновременно, ответы — в любом
+// порядке. OutputDirty хост шлёт только о машине, которую ему назвал WhoIs. Три пропущенных heartbeat подряд — SUSPECT.
+// Чей это поток, контроллер решает по адресу, с которого пришло соединение; Heartbeat.worker — только для журнала.
 
 syntax = "proto3";
 package lazarus.v1;
@@ -14,12 +15,23 @@ service Link {
 
 message HostSaid {
   oneof said {
-    Heartbeat heartbeat = 1;      // каждые 100 мс
+    Heartbeat heartbeat = 1;      // каждые 100 мс, первым сообщением — он же
     OutputDirty dirty = 2;
     Answered answered = 3;
   }
 }
 message Heartbeat   { string worker = 1; uint64 sequence = 2; }
-message OutputDirty { string machine = 1; uint32 held = 2; }
-message Answered    { uint64 call = 1; bytes answer = 2; string error = 3; }
-message CtrlSaid    { uint64 call = 1; string machine = 2; string method = 3; bytes request = 4; }
+message OutputDirty { string machine = 1; uint32 held = 2; string boot_id = 3; }
+message Answered {
+  uint64 call = 1;
+  bytes answer = 2;      // при code = 0
+  string error = 3;      // при code != 0 — слова для человека
+  uint32 code = 4;       // код gRPC: 0 — успех, 4 — не уложились в timeout_ms, 5 — машины на этом воркере нет
+}
+message CtrlSaid {
+  uint64 call = 1;
+  string machine = 2;
+  string method = 3;
+  bytes request = 4;
+  uint32 timeout_ms = 5; // 0 — 1000
+}

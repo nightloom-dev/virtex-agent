@@ -41,7 +41,8 @@
 
 Диаграммы — SPEC §3.1 (топология), §3.2 (эпоха), §3.3 (failover); здесь только итог.
 
-1. **Эпоха:** пакет в `NFQUEUE` → `OutputDirty` → `Seal` → `Capture` → `PointReady` → `Release` (ADR-0004).
+1. **Эпоха:** пакет в `NFQUEUE` → `Dirty` → `OutputDirty` → `Seal` → `Capture` → `PointReady` → `Status` с тем же `boot_id` →
+   `Release` (ADR-0004, ADR-0013).
 2. **Компактификация:** 40 эпох или простой → окно без гарантии → новая базовая точка (ADR-0005).
 3. **Failover:** нет heartbeat → узел `dead` → `term += 1` → удалить старую машину → новая из `E_last` с тем же IP →
    порт → `Promote` (ADR-0006).

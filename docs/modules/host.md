@@ -1,8 +1,8 @@
 # Модуль host
 
 - Пути: `crates/host/`
-- Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`
-- Связанные ADR: ADR-0007, ADR-0004
+- Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`, `door-guest-host.proto`
+- Связанные ADR: ADR-0004, ADR-0007, ADR-0012, ADR-0013
 
 ## Назначение
 
@@ -12,7 +12,7 @@
 
 - Клиент потока `Link.Attach`: `Heartbeat` каждые 100 мс, `OutputDirty`, ответы `Answered`; из потока получает `CtrlSaid`
   и вызывает агента через `Hosted.Call`.
-- Для гостя слушает адрес host-сервиса из `cluster.toml` (SPEC §3.7); сам вызов ещё не описан (допущение A-17).
+- Сервер `Door` для гостя: адрес из `--listen`, порт 7601.
 
 ## Зависит от
 
