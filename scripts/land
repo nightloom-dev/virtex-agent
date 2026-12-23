@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Land one task on main: checks → rebase → verify → push → squash merge → bd close → cleanup. One at a time.
+
+  scripts/land <id> [--branch B] [--dry-run] [--no-review "<reason>"]
+
+Refuses unless:
+- the reviewer approved this change: metadata review=approved and review_sha = HEAD of the branch, or the same patch
+  (`git patch-id`) after a rebase — then the approve moves to the new HEAD; lead/* and human/* branches need a review
+  only past 20 lines of code (--no-review "<reason>" goes to bd and the PR);
+- the full scripts/verify is green on the commit that lands. There is no CI: a branch behind main is rebased and
+  verify runs here on the result (an already green commit is answered from the cache);
+- gitleaks (if installed) finds no secrets in the branch commits — checked before the push.
+A patch changed by the rebase goes back to review; a conflict and a red verify go back to a worker. A task whose change
+is on main already (a killed land, a PR merged by hand) is only closed.
+Merge (`merge` in .longhaul/config.toml): "pr" — PR and squash through the GitHub REST API (`gh pr` needs GraphQL,
+which cloud sessions do not have); "push" — one squash commit pushed to main, without a PR.
+Takes as long as verify: from Claude — Bash with run_in_background.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lhlib import (ROOT, OriginDown, bd_run, common_dir, config, ensure_worktree, fetch, find_branch, git,  # noqa: E402
+                   has_origin, install_deps, landed_commit, local_branch, main_root, meta_of, run, same_change, show, slug)
+
+LEAD_CODE_MAX = 20  # lines of code a lead/human branch lands without review
+NOT_CODE = re.compile(r"(^|/)(docs|e2e)/|\.md$")
+
+
+class Refused(Exception):
+    """Why the task did not land; `update` — bd arguments that say what is next."""
+
+    def __init__(self, msg, *update):
+        super().__init__(msg)
+        self.update = update
+
+
+def code_lines(base, head):
+    """Lines of code (not docs/, e2e/, *.md) a branch changes."""
+    n = 0
+    for line in git("diff", "-M", "--numstat", f"{base}..{head}").splitlines():
+        a, d, path = (line.split("\t") + ["", "", ""])[:3]
+        if a != "-" and not NOT_CODE.search(path):
+            n += int(a) + int(d)
+    return n
+
+
+def api(method, path, body=None):
+    """GitHub REST through `gh api`: (data or None, output)."""
+    rc, out = run(["gh", "api", "-X", method, f"repos/{slug()}/{path}", *(["--input", "-"] if body else [])],
+                  inp=json.dumps(body) if body else None, timeout=120)
+    try:
+        return (json.loads(out[min(i for i in (out.find("{"), out.find("[")) if i >= 0):]) if rc == 0 else None), out
+    except ValueError:
+        return None, out
+
+
+def open_pr(t, branch, title, note):
+    prs, out = api("GET", f"pulls?state=open&base=main&head={slug().split('/')[0]}:{branch}")
+    if prs is None:
+        raise Refused(f"GitHub API: {out.strip()[-300:]}")
+    if prs:
+        return prs[0]
+    pr, out = api("POST", "pulls", {"title": title, "head": branch, "base": "main",
+                                    "body": f"bd: {t['id']}\n\n{note}{(t.get('description') or '')[:1500]}"})
+    if not pr:
+        raise Refused(f"PR не создался: {out.strip()[-300:]}")
+    return pr
+
+
+def merge_pr(pr, head, title):
+    n, out = pr["number"], ""
+    for wait in (0, 5, 10, 20):  # right after a push GitHub answers 405/409 until it has computed the mergeability
+        time.sleep(wait)
+        done, out = api("PUT", f"pulls/{n}/merge", {"merge_method": "squash", "sha": head,
+                                                   "commit_title": f"{title} (#{n})", "commit_message": ""})
+        merged = (done or api("GET", f"pulls/{n}")[0] or {}).get("merged")  # the answer may be lost, the merge not
+        if merged or not re.search(r"HTTP (405|409)", out):
+            break
+    if not merged:
+        raise Refused(f"PR #{n} не смержился: {out.strip()[-300:]}\nmain ушёл вперёд — запусти land ещё раз. GitHub не даёт "
+                      "мержить из сессии — это решает человек (`merge` в .longhaul/config.toml)", "--status", "approved")
+    return f"PR #{n} {pr.get('html_url', '')}"
+
+
+def merge_push(head, title):
+    """The branch sits on main (rebased above), so its tree is that main + the patch: one commit, fast-forward only. The
+    parent is the main it was rebased on: over a newer origin/main the same tree would revert what came after."""
+    rc, new = run(["git", "commit-tree", f"{head}^{{tree}}", "-p", git("merge-base", head, "origin/main"), "-m", title])
+    if rc != 0:
+        raise Refused(f"git commit-tree: {new.strip()[-200:]}", "--status", "approved")
+    rc, out = run(["git", "push", "-q", "origin", f"{new.strip()}:refs/heads/main"], timeout=180)
+    if rc != 0:
+        raise Refused(f"push в main не прошёл (main ушёл вперёд — запусти land ещё раз; или защищён): "
+                      f"{out.strip()[-300:]}", "--status", "approved")
+    return f"коммит {new.strip()[:10]}"
+
+
+def rebase(wt, branch):
+    """HEAD of the branch on a fresh origin/main; raises on a conflict."""
+    if not fetch("main"):
+        raise Refused("origin/main не скачался")
+    if run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd=wt)[0] != 0:
+        rc, _ = run(["git", "rebase", "-q", "origin/main"], cwd=wt, timeout=300)
+        if rc != 0:
+            run(["git", "rebase", "--abort"], cwd=wt)
+            raise Refused(f"ветка {branch} конфликтует с main: rebase на origin/main делает воркер; тот же патч сохранит "
+                          "approve", "--status", "in_progress")
+    return git("rev-parse", "HEAD", cwd=wt)
+
+
+def cleanup(wt, branch, landed):
+    """Remove the worktree and the branch, but only as they were landed: work goes on while the merge runs."""
+    if git("rev-parse", f"refs/heads/{branch}") != landed or git("status", "--porcelain", cwd=wt):
+        print(f"  ветка {branch} и {wt} оставлены: там есть то, чего нет на main")
+        return
+    if wt != main_root():
+        run(["git", "worktree", "remove", "--force", "--force", str(wt)])  # twice: the worktree of an agent may be locked
+    elif git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt) == branch:  # the lead works on its branch in the main checkout
+        if not git("rev-parse", "-q", "--verify", "refs/heads/main"):
+            run(["git", "branch", "-q", "main", "origin/main"])
+        run(["git", "checkout", "-q", "main"], cwd=wt)
+    run(["git", "update-ref", "-d", f"refs/heads/{branch}", landed])
+    # the cloud git proxy rejects branch deletion: «Automatically delete head branches» in the repo settings does it
+    run(["git", "push", "-q", f"--force-with-lease=refs/heads/{branch}:{landed}", "origin", f":refs/heads/{branch}"], timeout=60)
+
+
+def foreign(branch, head):
+    """The branch on origin: (its commit or "", True if it has commits that were never in the local branch)."""
+    rc, out = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"], timeout=60)
+    if rc != 0:
+        raise OriginDown(f"origin не отвечает: {out.strip()[-200:]}")
+    there = (out.split() or [""])[0]
+    mine = not there or run(["git", "merge-base", "--is-ancestor", there, head])[0] == 0 or \
+        there in git("log", "-g", "--format=%H", f"refs/heads/{branch}").split()  # before a rebase
+    return there, not mine
+
+
+def land(t, branch, no_review, dry):
+    task_id, meta = t["id"], meta_of(t)
+    if not has_origin():
+        raise Refused("нет origin")
+    if not fetch("main"):
+        raise Refused("origin/main не скачался")
+    if not local_branch(branch):
+        raise Refused(f"ветки {branch} нет ни здесь, ни на origin")
+    head = git("rev-parse", f"refs/heads/{branch}")
+    sha = meta.get("review_sha") or ""
+    done = landed_commit(task_id, branch, sha if meta.get("review") == "approved" else "")
+    if done:
+        rc, out = bd_run("close", task_id, "--force", "--reason", f"уже на main: {done[:10]}")
+        print(f"✓ {task_id} уже на main ({done[:10]}); bd: {'закрыта' if rc == 0 else out.strip()[-120:]}")
+        return
+    blockers = [d["id"] for d in t.get("dependencies") or [] if d.get("dependency_type") == "blocks" and d.get("status") != "closed"]
+    if blockers:
+        raise Refused(f"задачу держит {', '.join(blockers)}: закрой или сними связь (bd dep remove)")
+    if foreign(branch, head)[1]:
+        raise Refused(f"на origin в {branch} есть чужие коммиты — забери их (git fetch, merge) и отдай на ревью")
+    base = git("merge-base", head, "origin/main")
+    if not git("diff", "--name-only", f"{base}..{head}"):
+        raise Refused(f"в ветке {branch} нет изменений относительно main")
+
+    lead = branch.startswith(("lead/", "human/"))
+    code = code_lines(base, head) if lead else 0
+    needs_review = not lead or (code > LEAD_CODE_MAX and not no_review)
+    if needs_review and not (meta.get("review") == "approved" and same_change(sha, head)):
+        why = f"{code} строк кода в {branch} > {LEAD_CODE_MAX}: нужно ревью или --no-review \"<причина>\". " if lead else ""
+        raise Refused(f"{why}ревью не на этот коммит: review={meta.get('review')}, review_sha={sha[:10] or '—'}, "
+                      f"HEAD {head[:10]}, и патч не тот же — нужен новый ревьюер")
+    print(f"land {task_id}: ветка {branch} @ {head[:10]}; ревью {'ok' if needs_review else 'не нужно'}", flush=True)
+    if dry:
+        print("(dry-run) дальше: rebase на main, verify, gitleaks, push, мерж, bd close, уборка")
+        return
+
+    wt, err = ensure_worktree(task_id, branch)
+    if err:
+        raise Refused(err)
+    if git("status", "--porcelain", cwd=wt):
+        raise Refused(f"в {wt} есть незакоммиченное — закоммить или убери")
+    new = rebase(wt, branch)
+    if new != head:
+        print(f"  main ушёл вперёд — rebase: {head[:10]} → {new[:10]}", flush=True)
+    if needs_review and not same_change(sha, new):
+        raise Refused(f"после rebase патч изменился: нужно ревью на {new[:10]}", "--status", "review")
+    ok, out = install_deps(wt)  # the new main may have brought a dependency
+    if not ok:
+        raise Refused(f"npm ci в {wt}: {out.strip()[-300:]}")
+    rc, out = run(["scripts/verify"], cwd=wt, timeout=3600)
+    if rc != 0:
+        raise Refused(f"verify красный на {new[:10]}:\n" + "\n".join(out.strip().splitlines()[-40:]),
+                      "--status", "in_progress", "--set-metadata", "review=verify-red")
+    if git("rev-parse", "HEAD", cwd=wt) != new or git("status", "--porcelain", cwd=wt):
+        raise Refused(f"{wt} изменилась во время verify — не сажаю")
+    if shutil.which("gitleaks"):
+        rc, out = run(["gitleaks", "git", "--no-banner", "--redact", f"--log-opts=origin/main..{new}", "."], timeout=300)
+        if rc != 0:
+            raise Refused("gitleaks нашёл секрет в коммитах ветки — не пушу:\n" + "\n".join(out.strip().splitlines()[-15:]))
+    else:
+        print("  ⚠ gitleaks не установлен — секреты не проверены (scripts/setup)")
+
+    if needs_review and new != sha:
+        bd_run("update", task_id, "--set-metadata", f"review_sha={new}")
+        bd_run("comment", task_id, f"land: approve {sha[:10]} перенесён на {new[:10]} — тот же патч (patch-id)")
+    note = f"Без ревью: {no_review}\n\n" if lead and no_review else ""
+    if note:
+        bd_run("comment", task_id, f"land: без ревью ({code} строк кода): {no_review}")
+    title = re.sub(r"\s+", " ", f"{task_id}: {t.get('title', '')}")[:120]
+    there, other = foreign(branch, new)  # the lease is explicit: a cloud clone may have no remote-tracking ref for it
+    if other:
+        raise Refused(f"на origin в {branch} появились чужие коммиты ({there[:10]}) — забери их (git fetch, merge) и отдай на "
+                      "ревью")
+    rc, out = run(["git", "push", "-q", f"--force-with-lease=refs/heads/{branch}:{there}", "origin",
+                   f"{branch}:refs/heads/{branch}"], timeout=180)
+    if rc != 0:
+        raise Refused(f"git push: {out.strip()[-300:]}", "--status", "approved")
+    # `merging` + commit `<id>: …` on main = landed: `hydrate sync` closes the task if this process or the VM dies in
+    # between; so the copy of the tasks must say `merging` before the merge
+    pr = open_pr(t, branch, title, note) if config()["merge"] == "pr" else None
+    bd_run("update", task_id, "--status", "merging", *(["--set-metadata", f"pr={pr.get('html_url', '')}"] if pr else []))
+    rc, out = run(["scripts/state", "push"], timeout=300)
+    if rc != 0:
+        raise Refused(f"копия задач не сохранилась: {out.strip()[-300:]}", "--status", "approved")
+    if not fetch("main") or run(["git", "merge-base", "--is-ancestor", "origin/main", new])[0] != 0:
+        # ponytail: seconds remain between this check and the GitHub merge; `merge = "push"` has no such window
+        raise Refused("main ушёл вперёд за время verify — запусти land ещё раз", "--status", "approved")
+    what = merge_pr(pr, new, title) if pr else merge_push(new, title)
+    rc, out = bd_run("close", task_id, "--force", "--reason", f"{what} на main: {t.get('title', '')[:200]}")
+    print(f"✓ {task_id} на main ({what}); bd: {'закрыта' if rc == 0 else 'не закрылась — ' + out.strip()[-120:]}")
+    fetch("main")
+    cleanup(wt, branch, new)
+    if git("rev-parse", "--abbrev-ref", "HEAD", cwd=main_root()) == "main":  # the lead reads docs and scripts from here
+        run(["git", "merge", "-q", "--ff-only", "origin/main"], cwd=main_root())
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if ROOT != main_root():  # cleanup removes the task's worktree, maybe the one this script was started from
+        os.execv(main_root() / "scripts" / "land", ["land", *argv])
+    opt = {k: argv[argv.index(k) + 1] for k in ("--branch", "--no-review") if k in argv[:-1]}
+    t, err = show(argv[0])
+    if not t:
+        print(f"land: задача {argv[0]}: {err}", file=sys.stderr)
+        return 1
+    branch = opt.get("--branch") or find_branch(t["id"], meta_of(t))
+    if not branch:
+        print(f"land: не нашёл ветку задачи (нет */{t['id']} или их несколько); укажи --branch", file=sys.stderr)
+        return 1
+    (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
+    with open(common_dir() / "longhaul" / "land.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("land: другой land идёт — жду своей очереди…", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            t = show(t["id"])[0] or t  # the wait may be long: a new verdict, a closed task
+        if t.get("status") == "closed":
+            print(f"land: {t['id']} уже закрыта", file=sys.stderr)
+            return 1
+        try:
+            land(t, branch, opt.get("--no-review", ""), "--dry-run" in argv)
+        except (Refused, OriginDown) as e:
+            if getattr(e, "update", None):
+                bd_run("update", t["id"], *e.update)
+            print(f"land: {e}", file=sys.stderr)
+            return 1
+        finally:
+            run(["scripts/state", "push"], timeout=300)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

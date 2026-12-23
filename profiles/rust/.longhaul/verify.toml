@@ -1,0 +1,73 @@
+# Шаги стека для scripts/verify (профиль rust). Порядок = порядок выполнения.
+# `fast` — шаг входит в `verify --fast` (между правками; строка — своя команда для него). `report` + `format` (jscpd) — красный только за находки в строках этой ветки.
+# `needs_env` — шаг без этой переменной не запускается и попадает в «не прогнано». Env шагов:
+# $LONGHAUL_BASE_SHA, $LONGHAUL_MODULE, $LONGHAUL_PATHS (пути модуля ветки воркера из MODULES).
+# Пути, которые ветка воркера не меняет (в дополнение к базовым из scripts/lhlib.py).
+worker_protected = ["Cargo.toml", "crates/contracts/", "crates/arch-tests/", "deny.toml", "clippy.toml", ".gitleaks.toml", ".gitleaksignore"]
+
+[[step]]
+name = "build"
+run = "cargo build -q --workspace --all-targets"
+
+# clippy -D warnings заодно typecheck и мёртвый код (dead_code, unused_*).
+[[step]]
+name = "lint"
+run = "cargo clippy -q --workspace --all-targets -- -D warnings"
+fast = true
+
+[[step]]
+name = "arch"
+run = "cargo test -q -p arch-tests"
+
+[[step]]
+name = "test"
+run = "cargo test -q --workspace --exclude arch-tests"
+# --fast: тесты крейтов модуля ветки (имена пакетов — из Cargo.toml путей модуля в MODULES), иначе всё
+fast = "cargo test -q $(for d in $LONGHAUL_PATHS; do sed -n 's/^name *= *\"\\(.*\\)\"/-p \\1/p' \"$d/Cargo.toml\" 2>/dev/null | head -1; done)"
+
+# cargo-deny — если установлен (Setup script облачного окружения, README Longhaul Solo).
+[[step]]
+name = "deny"
+run = "if command -v cargo-deny >/dev/null; then cargo deny check; else echo 'longhaul:skip cargo-deny не установлен'; fi"
+
+# Неиспользуемые зависимости крейтов (мёртвый код внутри крейта ловит clippy).
+[[step]]
+name = "deadcode"
+run = "if command -v cargo-machete >/dev/null; then cargo machete; else echo 'longhaul:skip cargo-machete не установлен'; fi"
+
+# Дубли кода: jscpd через npx (node нужен Longhaul и так), версия закреплена.
+[[step]]
+name = "duplicates"
+run = "npx --yes jscpd@5.4.4 --silent --absolute --reporters json --output .longhaul/tmp/jscpd crates"
+report = ".longhaul/tmp/jscpd/jscpd-report.json"
+format = "jscpd"
+
+# Секреты в коммитах ветки; без gitleaks — «не прогнано» (ставит scripts/setup).
+[[step]]
+name = "secrets"
+run = "if command -v gitleaks >/dev/null; then gitleaks git --no-banner --redact --log-opts=\"${LONGHAUL_BASE_SHA:+$LONGHAUL_BASE_SHA..}HEAD\" .; else echo 'longhaul:skip gitleaks не установлен'; fi"
+fast = true
+
+[test_count]
+# База считается во временной worktree со своим target/ в $LONGHAUL_CACHE: общий с основным checkout
+# target/ даёт cargo устаревшие бинарники (свежесть по mtime, путь не учитывается).
+run = "cargo test -q --workspace --target-dir \"${LONGHAUL_CACHE:-.}/target\" -- --list --format terse 2>/dev/null | grep -c ': test$'"
+
+# Известные флаки: шаг повторяется один раз, повтор виден в выводе. <шаг> = "<задача bd: что мигает>"
+[flaky]
+# test = "demo-x1: live-тест сервера мигает под нагрузкой"
+
+# Лимиты доков в символах сверх встроенных (CLAUDE.md 12000, модули 8000, ADR 4000, ...).
+# Красный — только если ветка раздувает файл сверх лимита.
+[limits]
+# "docs/spec/ASSUMPTIONS.md" = 20000
+# diff_exclude = ["crates/*/src/generated/**"]   # не считать в размере диффа ветки (diff-size: >400 ⚠, >800 красный)
+
+# Номера, которые две ветки не должны занять одновременно (ADR проверяются всегда).
+[unique_numbers]
+dirs = []             # например ["migrations"]
+ids = []              # например [{ file = "docs/spec/ASSUMPTIONS.md", regex = '^## (A-\d+)' }]
+
+# Проектная уборка для `scripts/hydrate gc` (контейнеры, кэши сборки).
+[gc]
+# run = "docker compose -p {{PROJECT}} down --remove-orphans"

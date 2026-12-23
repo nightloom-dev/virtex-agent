@@ -1,0 +1,4 @@
+[package]
+name = "arch-tests"
+edition.workspace = true
+publish.workspace = true

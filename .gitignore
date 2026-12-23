@@ -1,0 +1,21 @@
+node_modules
+target/
+dist/
+.longhaul/tmp/
+test-results/
+playwright-report/
+.claude/settings.local.json
+.claude/worktrees/
+__pycache__/
+.env
+.env.*
+!.env.example
+
+# bd: база задач живёт в .beads/, копия — в ветке claude/longhaul-state (scripts/state)
+.beads/
+.beads.*
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

@@ -1,0 +1,12 @@
+# Настройки проекта. Меняет лид через задачу или человек.
+name = "{{PROJECT}}"       # префикс id задач
+max_workers = 2            # воркеры + ревьюеры одновременно (облачная машина — около 4 vCPU и 16 ГБ)
+gates = true               # false: вехи идут подряд, без демо-гейта человека
+merge = "pr"               # pr: PR и squash через GitHub REST API; push: один squash-коммит сразу в main, без PR
+review_small_lines = 150   # дифф меньше и без контрактов, ADR и защищённых путей → models.reviewer_small
+state_chars = 4000         # лимит STATE
+
+[models]
+worker = "sonnet"
+reviewer = "opus"
+reviewer_small = "sonnet"

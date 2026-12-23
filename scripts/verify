@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Longhaul single gate. Exit 0 = green. Done is decided by this exit code, not by an agent's words.
+There is no CI: the full run is here, in the session (one at a time per machine), and scripts/land repeats it on the
+commit that lands.
+
+  scripts/verify                 all checks
+  scripts/verify --fast          file checks + steps with `fast` (lint, typecheck, module tests) — between edits
+  scripts/verify --only a,b      only these checks
+  scripts/verify --skip a,b      all except these
+  scripts/verify --force         run even if this clean commit is already green (cache by SHA)
+
+Checks: size-limits, unique-numbers, invariants, protected-paths, modules, deps-allowlist, diff-size, <stack steps
+from .longhaul/verify.toml>, test-count. Base for diffs: $LONGHAUL_BASE | origin/main | main.
+Steps get $LONGHAUL_BASE_SHA, $LONGHAUL_MODULE, $LONGHAUL_PATHS (MODULES paths of a worker branch's module).
+A green run on a clean tree leaves evidence <git-common-dir>/longhaul/verify/<HEAD sha>[.fast]; the next run on that
+commit is answered from it.
+"""
+import fcntl
+import json
+import os
+import re
+import sys
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lhlib import (GIT, ROOT, common_dir, current_branch, diff_lines, git, main_ref, modules, protected_for,  # noqa: E402
+                   run, stack, under, worker_branch)
+
+BUILTIN = ["size-limits", "unique-numbers", "invariants", "protected-paths", "modules", "deps-allowlist", "diff-size",
+           "test-count"]
+DIFF_WARN, DIFF_MAX = 400, 800  # lines of a worker branch: reject rate doubles past 400, a third get 2+ rejects past 800
+LIMITS = {"CLAUDE.md": 150}
+# Characters, not lines: a line limit is bypassed by 400-character lines. Over the limit is red only when the
+# branch changes the file and makes it bigger; files already over the limit are listed as a warning.
+CHAR_LIMITS = {"CLAUDE.md": 12000, "docs/spec/BRIEF.md": 10000, "docs/spec/INDEX.md": 6000,
+               "docs/spec/ASSUMPTIONS.md": 20000, "docs/modules/*.md": 8000, "docs/architecture/adr/[0-9]*.md": 4000}
+ADR_DIR = ROOT / "docs" / "architecture" / "adr"
+
+
+def base_ref():
+    base = os.environ.get("LONGHAUL_BASE") or main_ref()
+    return git("merge-base", "HEAD", base) or None
+
+
+def changed_files(base):
+    if not base:
+        return []
+    files = set(git("diff", "--name-only", base).splitlines())
+    files |= set(git("ls-files", "--others", "--exclude-standard").splitlines())
+    return sorted(f for f in files if f)
+
+
+def check_size_limits(ctx):
+    errs, warns = [], []
+    for pattern, limit in LIMITS.items():
+        for f in ROOT.glob(pattern):
+            n = len(f.read_text().splitlines())
+            if n > limit:
+                errs.append(f"{f.relative_to(ROOT)}: {n} строк > {limit}")
+    for pattern, limit in {**CHAR_LIMITS, **stack().get("limits", {})}.items():
+        for f in ROOT.glob(pattern):
+            rel, n = str(f.relative_to(ROOT)), len(f.read_text())
+            if n <= limit:
+                continue
+            rc, old = run(["git", "show", f"{ctx['base']}:{rel}"]) if ctx["base"] else (1, "")
+            was = len(old) if rc == 0 else 0  # exact text: a stripped newline made an unchanged size look grown
+            if rel in ctx["changed"] and n > was:
+                errs.append(f"{rel}: {n} символов > {limit} и файл растёт (было {was}) — сожми или вынеси "
+                            "историю в docs/archive/")
+            else:
+                warns.append(f"{rel}: {n} > {limit}")
+    if warns:
+        print("    ⚠ больше лимита (не растут в этой ветке): " + "; ".join(warns))
+    return errs
+
+
+def check_unique_numbers(ctx):
+    """Numbered files and ids taken by two branches at once (ADR 0007 twice, migration 0006 twice, A-99 twice)."""
+    cfg = stack().get("unique_numbers", {})
+    errs = []
+    for d in ["docs/architecture/adr", *cfg.get("dirs", [])]:
+        seen = {}
+        for f in sorted((ROOT / d).glob("*")):
+            m = re.match(r"(\d+)[-_]", f.name)
+            if m:
+                seen.setdefault(int(m.group(1)), []).append(f"{d}/{f.name}")
+        for num, files in seen.items():
+            if len(files) > 1 and any(x in ctx["changed"] for x in files):
+                errs.append(f"номер {num} занят дважды: {', '.join(files)} — перенумеруй свой")
+    for rule in cfg.get("ids", []):
+        f = ROOT / rule["file"]
+        if not f.is_file() or rule["file"] not in ctx["changed"]:
+            continue
+        ids = re.findall(rule["regex"], f.read_text(), re.M)
+        dups = sorted({i for i in ids if ids.count(i) > 1})
+        if dups:
+            errs.append(f"{rule['file']}: id заняты дважды: {', '.join(dups)} — перенумеруй свои")
+    return errs
+
+
+def check_invariants(ctx):
+    f = ROOT / "docs" / "architecture" / "INVARIANTS.md"
+    if not f.is_file():
+        return ["нет docs/architecture/INVARIANTS.md"]
+    depcruise = "".join(p.read_text() for p in ROOT.glob(".dependency-cruiser.*") if p.is_file())
+    errs = []
+    for line in f.read_text().splitlines():
+        m = re.match(r"\s*-\s*\*\*(INV-\d+)\*\*", line)
+        if not m:
+            continue
+        inv, chk = m.group(1), re.search(r"check:\s*`?([\w-]+):([^\s`]+)", line)
+        if not chk:
+            errs.append(f"{inv}: нет машинной проверки (check: ...)")
+            continue
+        kind, arg = chk.groups()
+        ok = {"verify": lambda: arg in BUILTIN,
+              "depcruise": lambda: re.search(rf"name:\s*['\"]{re.escape(arg)}['\"]", depcruise),
+              "test": lambda: (ROOT / arg).exists(),
+              "deny": lambda: (ROOT / arg).exists()}.get(kind, lambda: False)()
+        if not ok:
+            errs.append(f"{inv}: проверка {kind}:{arg} не найдена")
+    return errs
+
+
+def check_protected_paths(ctx):
+    e2e = [p for p in ctx["changed"] if p.startswith("e2e/")]
+    if e2e and worker_branch(ctx["branch"]):
+        print(f"    ⚠ ветка воркера меняет e2e ({len(e2e)} файлов) — ревьюер проверяет, что сценарии не ослаблены")
+    return [f"{p}: {r} (ветка {ctx['branch']})" for p in ctx["changed"] if (r := protected_for(ctx["branch"], p))]
+
+
+def check_modules(ctx):
+    """A worker branch changes only the paths of its module and the paths no module has."""
+    wb, mods = worker_branch(ctx["branch"]), modules()
+    if not wb:
+        return []
+    if wb[0] not in mods:
+        return [f"модуль ветки `{wb[0]}` не найден в MODULES"]
+    foreign = {name: paths for name, paths in mods.items() if name != wb[0]}
+    return [f"{p}: путь модуля `{name}` — нужна отдельная задача на него" for p in ctx["changed"]
+            for name, paths in foreign.items() if under(p, paths) and not under(p, mods[wb[0]])]
+
+
+def check_diff_size(ctx):
+    """Worker branch size: over DIFF_WARN a warning (the reviewer sees it), over DIFF_MAX red without a reason."""
+    if not ctx["base"] or not worker_branch(ctx["branch"]):
+        return []
+    n = diff_lines(ctx["base"], exclude=stack().get("limits", {}).get("diff_exclude", []))
+    print(f"    дифф ветки: {n} строк (без lock, фикстур, бинарников)")
+    if n <= DIFF_WARN:
+        return []
+    why = re.findall(r"(?mi)^Large-Diff:\s*(.+)$", git("log", "--format=%B", f"{ctx['base']}..HEAD"))
+    if n <= DIFF_MAX or why:
+        print(f"    ⚠ дифф {n} > {DIFF_WARN} строк: остаток — новой задачей" + (f"; причина: {why[-1]}" if why else ""))
+        return []
+    return [f"дифф {n} строк > {DIFF_MAX}: разрежь задачу или объясни строкой `Large-Diff: <причина>` в коммите"]
+
+
+def manifest_deps():
+    """Dependencies from tracked (not git-ignored) package.json / Cargo.toml files."""
+    deps = {}
+    files = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "*package.json", "*Cargo.toml")
+    for rel in files.splitlines():
+        f = ROOT / rel
+        if not f.is_file():
+            continue
+        if f.name == "package.json":
+            data = json.loads(f.read_text())
+            for sec in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                for name in data.get(sec) or {}:
+                    deps.setdefault(name, rel)
+        else:
+            data = tomllib.loads(f.read_text())
+            tables = [data, data.get("workspace", {}), *(data.get("target") or {}).values()]
+            for t in tables:
+                for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for name, spec in (t.get(sec) or {}).items():
+                        if not (isinstance(spec, dict) and (spec.get("path") or spec.get("workspace"))):
+                            deps.setdefault(name, rel)
+    return deps
+
+
+def check_deps_allowlist(ctx):
+    f = ROOT / "docs" / "architecture" / "deps.allow"
+    allow, errs = {}, []
+    for line in (f.read_text().splitlines() if f.is_file() else []):
+        parts = line.split("#", 1)[0].split()
+        if len(parts) >= 2:
+            allow[parts[0]] = parts[1]
+    for name, adr in allow.items():
+        num = re.fullmatch(r"ADR-(\d{4})", adr)
+        if not num or not list(ADR_DIR.glob(f"{num.group(1)}-*.md")):
+            errs.append(f"deps.allow: {name} ссылается на несуществующий {adr}")
+    for name, where in sorted(manifest_deps().items()):
+        if name not in allow:
+            errs.append(f"{where}: зависимость `{name}` не в deps.allow (новая зависимость = ADR)")
+    return errs
+
+
+SKIP_MARK = "longhaul:skip"  # a step prints `longhaul:skip <why>` and exits 0 when its tool is absent here
+
+
+def added_lines(base):
+    """{file: set of line numbers the branch added} against base (working tree); None = the whole file is new."""
+    res, cur = {}, None
+    for line in run([*GIT, "diff", "-M", "-U0", "--no-color", base])[1].splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("@@") and cur:
+            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            a, n = int(m.group(1)), int(m.group(2) or 1)
+            res.setdefault(cur, set()).update(range(a, a + n))
+    for rel in git("ls-files", "--others", "--exclude-standard").splitlines():
+        res[rel] = None
+    return res
+
+
+def findings(fmt, text):
+    """(file, first line, last line, what) from a jscpd or knip JSON report."""
+    if "{" not in text:  # no report is not «no findings»: the tool did not run (npx without a network, a crash)
+        raise ValueError(f"отчёта нет — инструмент не отработал: {text.strip()[-300:]}")
+    data = json.loads(text[text.find("{"):])
+    rel = lambda p: os.path.relpath(p, ROOT) if os.path.isabs(p) else p  # noqa: E731
+    if fmt == "jscpd":
+        return [(rel(a["name"]), a["start"], a["end"], f"дубль {d.get('lines', '?')} строк с {rel(b['name'])}:{b['start']}")
+                for d in data.get("duplicates", []) for a, b in ((d["firstFile"], d["secondFile"]),
+                                                                 (d["secondFile"], d["firstFile"]))]
+    out = [(f, 1, 10 ** 9, "файл не используется") for f in data.get("files", [])]
+    for i in data.get("issues", []):
+        for kind, items in i.items():
+            if isinstance(items, list) and kind not in ("owners",):
+                out += [(i["file"], x.get("line") or 1, x.get("line") or 10 ** 9,
+                         "файл не используется" if kind == "files" else f"{kind}: {x.get('name')}")
+                        for x in items if isinstance(x, dict)]
+    return out
+
+
+def new_findings(step, out, ctx):
+    """Findings of a report step that touch lines this branch added: old debt warns, new debt is red."""
+    rel = step["report"]
+    text = out if rel == "-" else (ROOT / rel).read_text() if (ROOT / rel).is_file() else ""
+    try:
+        found = findings(step["format"], text)
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"не разобрал отчёт {rel} ({step['format']}): {e}"]
+    added = ctx["added"] if "added" in ctx else ctx.setdefault("added", added_lines(ctx["base"]) if ctx["base"] else {})
+    new = [x for x in found if x[0] in added and (added[x[0]] is None or added[x[0]] & set(range(x[1], min(x[2], x[1] + 5000) + 1)))]
+    if len(found) > len(new):
+        print(f"    ⚠ {step['name']}: старых находок {len(found) - len(new)} (не в строках этой ветки)")
+    return [f"{f}:{a} — {what}" for f, a, _, what in new]
+
+
+def make_step(step):
+    def check(ctx):
+        name, cmd = step["name"], step["run"]
+        when, need = step.get("when"), step.get("needs_env")
+        if when and not list(ROOT.glob(when)):
+            ctx["not_run"].append(f"{name} (нет {when})")
+            return None
+        if need and not os.environ.get(need):
+            ctx["not_run"].append(f"{name} (нет ${need})")
+            return None
+        if ctx["fast"]:
+            if not step.get("fast"):
+                ctx["not_run"].append(name)
+                return None
+            cmd = step["fast"] if isinstance(step["fast"], str) else cmd
+        flaky = stack().get("flaky", {}).get(name)
+        if step.get("report", "-") != "-":  # not the report of the last run
+            (ROOT / step["report"]).unlink(missing_ok=True)
+        for attempt in range(2 if flaky else 1):
+            rc, out = run(cmd, env=ctx["env"], timeout=step.get("timeout", 1800))
+            if step.get("format"):
+                errs = new_findings(step, out, ctx) if rc in (0, 1) else [f"`{cmd}` → exit {rc}"]
+            elif rc == 0:
+                errs = []
+            else:
+                errs = [f"`{cmd}` → exit {rc}\n" + "\n".join(out.rstrip().splitlines()[-40:])]
+            if not errs:
+                if attempt:
+                    print(f"    ⚠ флаки: {name} зелёный со второго раза ({flaky})")
+                skipped = [x.split(SKIP_MARK, 1)[1].strip() for x in out.splitlines() if SKIP_MARK in x]
+                if skipped:
+                    ctx["not_run"].append(f"{name} ({skipped[0]})")
+                    return None
+                return []
+        return errs
+    return check
+
+
+def count_tests(cmd, cwd, env=None):
+    rc, out = run(cmd, cwd=cwd, env=env)
+    try:
+        return int(out.strip().splitlines()[-1]), None
+    except (ValueError, IndexError):
+        return None, f"не могу посчитать тесты в {cwd}: `{cmd}` → {out.strip()[-300:]}"
+
+
+def base_test_count(cmd, base):
+    """Tests at the merge-base, counted in a throwaway worktree; cached per base commit.
+    No committed counter file: parallel branches would conflict on it."""
+    cache = ROOT / ".longhaul" / "tmp" / "test-count" / base
+    if cache.is_file():
+        return int(cache.read_text()), None
+    wt = ROOT / ".longhaul" / "tmp" / f"base-{base[:12]}"
+    run(["git", "worktree", "remove", "--force", str(wt)])
+    rc, out = run(["git", "worktree", "add", "-q", "--detach", str(wt), base])
+    if rc != 0:
+        return None, f"git worktree add {base[:10]}: {out.strip()[-200:]}"
+    try:
+        # LONGHAUL_CACHE — постоянный каталог для сборки базы (не делить target/ с основным checkout).
+        n, err = count_tests(cmd, wt, dict(os.environ, LONGHAUL_CACHE=str(ROOT / ".longhaul" / "tmp" / "cache")))
+    finally:
+        run(["git", "worktree", "remove", "--force", str(wt)])
+    if n is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(str(n))
+    return n, err
+
+
+def check_test_count(ctx):
+    cfg = stack().get("test_count")
+    if not cfg:
+        return None
+    current, err = count_tests(cfg["run"], ROOT)
+    if err:
+        return [err]
+    if not ctx["base"] or (ctx["base"] == git("rev-parse", "HEAD") and not ctx["changed"]):
+        return []
+    base_val, err = base_test_count(cfg["run"], ctx["base"])
+    if err:
+        return [err]
+    print(f"    тестов: {current}, на базе {ctx['base'][:10]}: {base_val}")
+    if current >= base_val:
+        return []
+    why = re.findall(r"(?mi)^Test-Count-Drop:\s*(.+)$", git("log", "--format=%B", f"{ctx['base']}..HEAD"))
+    if why:
+        print(f"    тестов меньше на {base_val - current}, причина из коммита: {why[-1]} — ревьюер проверяет")
+        return []
+    return [f"тестов стало меньше: {current} < {base_val} на базе. Если так и задумано (дубли, слияние "
+            "тестов) — строка `Test-Count-Drop: <причина>` в сообщении коммита"]
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    only = skip = None
+    if "--only" in argv:
+        only = set(argv[argv.index("--only") + 1].split(","))
+    if "--skip" in argv:
+        skip = set(argv[argv.index("--skip") + 1].split(","))
+    fast = "--fast" in argv
+    head = git("rev-parse", "-q", "--verify", "HEAD")
+    clean = bool(head) and not git("status", "--porcelain")
+    evidence = common_dir() / "longhaul" / "verify"
+    if clean and not only and not skip and "--force" not in argv:
+        hit = next((evidence / n for n in [head, head + ".fast"][:2 if fast else 1] if (evidence / n).is_file()), None)
+        if hit:
+            print(f"verify: зелёный (кэш {hit.name[:10]}{' --fast' if hit.suffix == '.fast' else ''}, "
+                  f"{hit.read_text().split()[-1]}) — `--force` прогонит заново")
+            return 0
+    base = base_ref()
+    if head and not base:  # protected-paths, modules and diff-size would be green over nothing
+        print("verify: КРАСНЫЙ — нет общей базы с main, проверить дифф нельзя: `git fetch --unshallow origin`")
+        return 1
+    branch = current_branch()
+    wb = worker_branch(branch)
+    paths = modules().get(wb[0], []) if wb else []
+    ctx = {"base": base, "branch": branch, "changed": changed_files(base), "fast": fast, "not_run": [],
+           "env": dict(os.environ, LONGHAUL_BASE_SHA=base or "", LONGHAUL_MODULE=wb[0] if wb else "",
+                       LONGHAUL_PATHS=" ".join(paths))}
+    lock = None
+    if not fast:  # one heavy verify at a time: a small machine, timing tests are flaky under load
+        (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
+        lock = open(common_dir() / "longhaul" / "verify.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    checks = [("size-limits", check_size_limits), ("unique-numbers", check_unique_numbers),
+              ("invariants", check_invariants),
+              ("protected-paths", check_protected_paths), ("modules", check_modules),
+              ("deps-allowlist", check_deps_allowlist), ("diff-size", check_diff_size)]
+    checks += [(s["name"], make_step(s)) for s in stack().get("step", [])]
+    checks.append(("test-count", check_test_count))
+
+    print(f"verify{' --fast' if fast else ''}: ветка {branch}, база {base[:10] if base else '—'}, "
+          f"изменено файлов: {len(ctx['changed'])}")
+    failed = []
+    for name, fn in checks:
+        if only and name not in only:
+            continue
+        if skip and name in skip:
+            ctx["not_run"].append(f"{name} (--skip)")
+            continue
+        if fast and name == "test-count":
+            ctx["not_run"].append(name)
+            continue
+        errs = fn(ctx)
+        if errs is None:
+            print(f"  - {name}: пропущено")
+        elif errs:
+            failed.append(name)
+            print(f"  ✗ {name}")
+            for e in errs:
+                print("      " + e.replace("\n", "\n      "))
+        else:
+            print(f"  ✓ {name}")
+    if ctx["not_run"]:
+        print("verify: не прогнано: " + ", ".join(ctx["not_run"]) + (" — полный набор без --fast" if fast else ""))
+    print("verify: " + ("КРАСНЫЙ — " + ", ".join(failed) if failed else "зелёный"))
+    if clean and not failed and not only and not skip:
+        ev = evidence / (head + (".fast" if fast else ""))
+        ev.parent.mkdir(parents=True, exist_ok=True)
+        ev.write_text(f"{branch} {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n")
+    if lock:
+        lock.close()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""Longhaul context packs. The repo and bd are the source of truth; the model context is a cache.
+
+  hydrate lead            lead pack: head ≤ BUDGET chars to stdout (SessionStart injects it),
+                          full pack in .longhaul/tmp/pack-lead.md; runs `sync` first
+  hydrate status          one compact view: slots, tasks in work, what waits for the human, ready queue, review tails
+  hydrate worker <id>     pack for one task: puts this worktree on the task's branch, then prints the card, read-list,
+                          module, ADR, checks
+  hydrate worktree <id>   path of the worktree with the task's branch (created if there is none)
+  hydrate review <id>     reviewer protocol + card + diff of the branch; sets status `review`; after a reject or an
+                          approve — only what changed since
+  hydrate verdict <id> approve|reject <sha>   the reviewer records its verdict (notes, tails from stdin)
+  hydrate review-model <id>   reviewer model by risk (small diff, no contracts/ADR/protected paths → small model)
+  hydrate state [--set]   STATE («where we are») from bd (`--set` reads new text from stdin)
+  hydrate journal [n]     journal built from bd close reasons and commits on main (nothing to write by hand)
+  hydrate sync            finish interrupted landings; give back tasks whose worker died with its machine
+  hydrate gc [--dry-run]  remove landed worktrees and branches, project [gc] hook
+  hydrate coverage        acceptance scenarios (AC-*) that no task or milestone epic mentions
+  hydrate doctor          what is missing on this machine
+  hydrate --snapshot      bd + git snapshot to .longhaul/tmp/snapshot.md (PreCompact)
+  hydrate env             shell exports for the session: PATH, BEADS_ACTOR, LC_ALL
+"""
+import fcntl
+import json
+import re
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lhlib import (ACTIVE, HUMAN_ONLY, ROOT, OriginDown, bd_env, bd_json, bd_run, common_dir, config,  # noqa: E402
+                   current_branch, deps_stale, diff_lines, ensure_worktree, fetch, find_branch, git, has_origin, hours_since, landed_commit,
+                   local_branch, main_ref, main_root, meta_of, modules, run, show, since_approve, slug, stack, under,
+                   worker_may_not_write, worktrees)
+
+BUDGET = 9300  # chars; Claude Code caps SessionStart context at 10k, setup and restore print there too
+SHOW_MAX = 24000  # bytes; Claude Code replaces a longer Bash output with a 2 KB preview, and the protocol would be lost
+DOCS = ROOT / "docs"
+TMP = ROOT / ".longhaul" / "tmp"
+NOW = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+STATE_LABEL = "longhaul:state"
+ID_RE = r"[A-Za-z0-9_-]+-[a-z0-9]{3,}(?:\.\d+)*"
+DEAD_H = 1  # a task in work without a worktree on this machine for so long: its worker died with the old VM
+STATE_EMPTY = f"""# STATE
+
+- Обновлено: {NOW}
+- Веха: M0 — архитектура и скелет
+
+## Следующий шаг
+
+Фаза 0: SPEC.md → BRIEF.md, INDEX.md, ASSUMPTIONS.md, ACCEPTANCE.md; затем скилл `plan-milestone` для M0.
+
+## Блокеры
+
+—"""
+NPM_CI = "До `scripts/verify` здесь нужен `npm ci`: node_modules нет или он старее package-lock.json."
+_fetched = []
+
+
+def read(p):
+    p = Path(p)
+    return p.read_text() if p.is_file() else ""
+
+
+def fresh():
+    """Fetch origin/main once per run."""
+    if not _fetched:
+        _fetched.append(has_origin() and fetch("main"))
+    return _fetched[0]
+
+
+def doc(rel):
+    """A repo file as on main (fresh after one fetch), else the working tree: the lead's checkout may be on its own
+    branch or lag behind."""
+    fresh()
+    rc, out = run(["git", "show", f"{main_ref()}:{rel}"])
+    return out if rc == 0 else read(ROOT / rel)
+
+
+def utc(ts):
+    return (ts or "?")[:16].replace("T", " ") + ("Z" if ts else "")
+
+
+def clip(text, n, ref):
+    text = text.strip()
+    return text if len(text) <= n else text[:n] + f"\n… (обрезано, полностью: {ref})"
+
+
+def section(text, heading_re):
+    """Markdown section whose heading matches `heading_re`, up to the next heading of the same or higher level."""
+    lines, heads, fence = text.splitlines(), [], False
+    for i, l in enumerate(lines):
+        if re.match(r"\s*(```|~~~)", l):
+            fence = not fence
+        m = not fence and re.match(r"(#+)\s", l)  # a `# comment` in a code block is not a heading
+        if m:
+            heads.append((i, len(m[1]), l))
+    for i, lvl, l in heads:
+        if re.search(heading_re, l):
+            return "\n".join(lines[i:next((j for j, n, _ in heads if j > i and n <= lvl), len(lines))])
+    return ""
+
+
+def emit(text, name):
+    """Print a pack; what does not fit in one Bash output is in a file, with the place where to go on reading."""
+    if len(text.encode()) > SHOW_MAX:
+        TMP.mkdir(parents=True, exist_ok=True)
+        path = TMP / f"{name}.md"
+        path.write_text(text + "\n")
+        head = text.encode()[:SHOW_MAX].decode(errors="ignore").rpartition("\n")[0]
+        text = (f"{head}\n\n⚠ ЭТО НЕ ВЕСЬ ПАКЕТ. Дочитай, прежде чем начать: Read `{path}` с строки "
+                f"{head.count(chr(10)) + 2} до конца.")
+    print(text)
+
+
+# ---------- status ----------
+
+def fmt_issue(i):
+    labels = ",".join(i.get("labels") or [])
+    st = i.get("status")
+    return f"- «{i.get('title', '')}» ({i['id']})" + (f" [{st}]" if st in ACTIVE else "") + (f" [{labels}]" if labels else "")
+
+
+def is_lead(i):
+    return i.get("issue_type") == "decision" or "lead" in (i.get("labels") or [])
+
+
+def status_lines():
+    issues, err = bd_json("list", "-n", "0")
+    if err:
+        return [f"⚠ **База задач недоступна:** {err}",
+                "→ `scripts/state restore`, потом `scripts/hydrate doctor`. Без bd новые задачи не брать."]
+    issues = [i for i in issues if STATE_LABEL not in (i.get("labels") or [])]
+    gates = bd_json("list", "-t", "gate", "--status", "open", "-n", "0")[0] or []
+    ready = bd_json("ready", "--exclude-type", "epic,gate", "--exclude-label", "human", "-n", "0")[0] or []
+    ready = sorted((i for i in ready if STATE_LABEL not in (i.get("labels") or [])),
+                   key=lambda i: (i.get("priority", 2), -(i.get("dependent_count") or 0)))
+    conf, wts, out = config(), worktrees(), []
+
+    fail = read(main_root() / ".longhaul" / "tmp" / "state-push.err").strip()
+    if fail:
+        out.append(f"⚠ **Копия задач не сохранена в git:** {fail[:300]} → почини и повтори `scripts/state push`: "
+                   "без копии задачи пропадут вместе с машиной")
+    elif not has_origin():
+        out.append("⚠ Нет origin: задачи и код есть только на этой машине.")
+
+    active = [i for i in issues if i.get("status") in ACTIVE]
+    busy = [i for i in active if i.get("status") in ("in_progress", "review") and not is_lead(i)]
+    work = [i for i in ready if not is_lead(i)]
+    out.append(f"**Слоты: занято {len(busy)} из {conf['max_workers']}, готово воркерам {len(work)}** (скилл `take-task`)")
+    out.append("**В работе:** " + ("—" if not active else ""))
+    for i in active:
+        idle = hours_since(i.get("updated_at"))
+        branch = meta_of(i).get("branch")
+        out.append(fmt_issue(i) + (f" · без движения {idle:.0f} ч" if idle >= 1 else "")
+                   + (f" · ветка {branch}" + ("" if branch in wts else ", worktree здесь нет") if branch else ""))
+    stuck = [i["id"] for i in active if i.get("status") == "approved"]
+    if stuck:
+        out.append("**Одобрено, не посажено:** " + ", ".join(stuck) + " — `scripts/land <id>`")
+
+    human = [i for i in issues if "human" in (i.get("labels") or [])]
+    if human or gates:
+        out.append("**Ждёт человека — спроси в чате, ответ запиши в задачу и закрой её:**")
+        out += [f"- «{i['title']}» ({i['id']})" for i in human]
+        if conf["gates"]:
+            out += [f"- гейт «{g['title']}» ({g['id']}) — `bd gate resolve <id> --reason \"<слова человека>\"`" for g in gates]
+
+    mine = [i for i in ready if is_lead(i)]
+    if mine:
+        out.append(f"**Твоё (решения и ветки lead/…) {len(mine)}:**")
+        out += [fmt_issue(i) for i in mine[:5]]
+    out.append(f"**Готово воркерам ({len(work)}), по приоритету и числу разблокируемых:** " + ("—" if not work else ""))
+    out += [fmt_issue(i) + (f" · разблокирует {i['dependent_count']}" if i.get("dependent_count") else "") for i in work[:8]]
+    tails = [i for i in issues if "review-tail" in (i.get("labels") or []) and i.get("status") == "open"]
+    if tails:
+        out.append(f"**Хвосты ревью: открыто {len(tails)}** — разобрать до закрытия вехи")
+    if not conf["gates"]:
+        out.append("Гейты выключены (`gates = false`): вехи идут подряд.")
+    return out
+
+
+# ---------- STATE ----------
+
+def state_issue():
+    data, err = bd_json("list", "--label", STATE_LABEL, "--status", "pinned", "-n", "0")
+    return ((data or [None])[0] if not err else None), err
+
+
+def state_text():
+    issue, err = state_issue()
+    if err:
+        return "Неизвестно: база задач недоступна. Сначала почини её, ничего не начинай.", f"bd недоступен: {err}"
+    if issue:
+        return issue.get("description") or "—", f"bd {issue['id']}"
+    return STATE_EMPTY, "заготовка — сохрани свой: scripts/hydrate state --set < файл"
+
+
+def state_set(text):
+    limit = config()["state_chars"]
+    if not text.strip() or len(text) > limit:
+        print(f"STATE {len(text)} символов (нужно 1–{limit}): оставь «где мы сейчас», история — в журнале, решения — в ADR.",
+              file=sys.stderr)
+        return 1
+    issue, err = state_issue()
+    if err:
+        print(f"bd недоступен: {err}", file=sys.stderr)
+        return 1
+    if issue:
+        rc, out = bd_run("update", issue["id"], "-d", text)
+    else:
+        rc, out = bd_run("create", "STATE", "-t", "chore", "-l", STATE_LABEL, "-d", text, "--silent")
+        if rc == 0:
+            rc, out = bd_run("update", out.strip().splitlines()[-1], "--status", "pinned")
+    print(f"STATE → bd ({len(text)} симв.)" if rc == 0 else out.strip()[-300:], file=sys.stdout if rc == 0 else sys.stderr)
+    return 0 if rc == 0 else 1
+
+
+# ---------- journal, sync ----------
+
+def journal_lines(n=10):
+    data, _ = bd_json("list", "--status", "closed", "--sort", "closed", "-n", str(n * 2))
+    items, seen = [], set()
+    for i in data or []:
+        if i.get("issue_type") == "gate" or STATE_LABEL in (i.get("labels") or []):
+            continue
+        seen.add(i["id"])
+        reason = re.sub(r"\s+", " ", i.get("close_reason") or "")
+        items.append((i.get("closed_at") or "", f"- {utc(i.get('closed_at'))} закрыта «{i.get('title', '')}» "
+                                               f"({i['id']}) — {reason[:160]}"))
+    fresh()
+    for line in git("log", main_ref(), f"-{n}", "--format=%ct\t%s").splitlines():
+        ts, _, subj = line.partition("\t")
+        m = re.match(rf"({ID_RE}):", subj)
+        if m and m.group(1) in seen:
+            continue
+        t = datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        items.append((t, f"- {utc(t)} main: {subj[:120]}"))
+    return [x for _, x in sorted(items)][-n:]
+
+
+def land_running():
+    f = common_dir() / "longhaul" / "land.lock"
+    if not f.is_file():
+        return False
+    with open(f, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def sync():
+    """Repair what a dead process or a rebuilt VM left behind. Returns report lines."""
+    issues, err = bd_json("list", "--status", ",".join(ACTIVE), "-n", "0")
+    if err or not issues:
+        return []
+    if not has_origin():
+        return []
+    out = []
+    try:
+        if not fresh():
+            raise OriginDown("origin не отвечает")
+        _sync(issues, out)
+    except OriginDown as e:  # a branch that cannot be seen now is not a lost one
+        out.append(f"- сверка отложена: {e}")
+    return out
+
+
+def _sync(issues, out):
+    wts = worktrees()
+    for i in issues:
+        tid, st, meta = i["id"], i["status"], meta_of(i)
+        branch = meta.get("branch")
+        if st in ("merging", "approved") and not land_running():  # approved: the human merged the PR on GitHub
+            sha = landed_commit(tid, branch, meta.get("review_sha") or "") if branch and local_branch(branch) else landed_commit(tid)
+            if sha:
+                rc, msg = bd_run("close", tid, "--force", "--reason", f"коммит {sha[:10]} на main: {i.get('title', '')[:200]}")
+                out.append(f"- {'закрыта' if rc == 0 else 'НЕ закрылась'} {tid}: уже на main ({sha[:10]})"
+                           + ("" if rc == 0 else f" — {msg.strip()[-200:]}"))
+                continue
+            if st == "merging":
+                bd_run("update", tid, "--status", "approved")
+                out.append(f"- {tid}: посадка прервалась → approved, повтори `scripts/land {tid}`")
+                continue
+        if st != "merging" and not is_lead(i) and branch not in wts and hours_since(i.get("updated_at")) > DEAD_H:
+            if branch and local_branch(branch):
+                if st == "in_progress":
+                    bd_run("update", tid, "--status", "open")
+                    bd_run("comment", tid, f"воркер умер вместе с машиной; его запушенные коммиты — на ветке {branch}, продолжай на ней")
+                    out.append(f"- {tid} → open: воркер умер вместе с машиной, ветка {branch} цела")
+            else:
+                bd_run("update", tid, "--status", "open", "--unset-metadata", "branch", "--unset-metadata", "review",
+                       "--unset-metadata", "review_sha")
+                bd_run("comment", tid, "машина пересоздана, незапушенная работа пропала — задача начинается заново")
+                out.append(f"- {tid} → open: ветки нет ни здесь, ни на origin, задача начинается заново")
+
+
+# ---------- lead pack ----------
+
+def adr_titles():
+    out = []
+    for f in sorted((DOCS / "architecture" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")):
+        if f.name.startswith("0000-"):
+            continue
+        first = read(f).splitlines()[:4]
+        st = next((l.split(":", 1)[1].strip() for l in first if "Статус" in l), "")
+        out.append(f"- {first[0].lstrip('# ') if first else f.name} [{st}] — {f.name}")
+    return out
+
+
+def active_milestone():
+    for sec in re.split(r"(?m)^(?=## )", doc("docs/state/MILESTONES.md")):
+        if re.search(r"status:\s*(active|demo)", sec.splitlines()[0] if sec else ""):
+            return sec.strip()
+    return "(нет вехи со status: active)"
+
+
+def lead():
+    synced = sync()
+    state, src = state_text()
+    snap = read(TMP / "snapshot.md").strip()
+    # (title, lines, min_lines) — trimmed from the end of the list when over budget
+    sections = [
+        ("Пакет лида", [f"Проект {config()['name']}, {NOW}. Ты — лид: протокол в `.longhaul/prompts/lead.md` (прочитай его "
+                        "первым), правила — CLAUDE.md. Полный пакет без обрезки: `.longhaul/tmp/pack-lead.md`; свежая "
+                        "сводка в любой момент — `scripts/hydrate status`."] + ([NPM_CI] if deps_stale(ROOT) else []), 2),
+        ("Сверка (авто)", synced or ["- нечего"], 2),
+        (f"STATE ({src})", (state or "—").splitlines(), 999),
+        ("Сейчас", status_lines(), 10),
+        ("Снимок перед компактом", snap.splitlines()[1:] if snap else ["—"], 2),
+        ("Текущая веха (MILESTONES.md, main)", active_milestone().splitlines(), 6),
+        ("Журнал (из bd и main, последние 10)", journal_lines(10), 3),
+        ("ADR", adr_titles(), 5),
+        ("INVARIANTS.md", doc("docs/architecture/INVARIANTS.md").splitlines(), 3),
+    ]
+
+    def render():
+        return "\n\n".join(f"## {t}\n" + "\n".join(ls) for t, ls, _ in sections)
+
+    TMP.mkdir(parents=True, exist_ok=True)
+    (TMP / "pack-lead.md").write_text(render() + "\n")
+    cut = "… (обрезано по бюджету — полный текст в .longhaul/tmp/pack-lead.md)"
+    for t, ls, mn in reversed(sections):
+        trimmed = False
+        while len(render()) + len(cut) > BUDGET and len(ls) > mn:
+            ls.pop(0 if t.startswith("Журнал") else -1)
+            trimmed = True
+        if trimmed:
+            ls.append(cut)
+    text = render()
+    if len(text) > BUDGET:  # long titles in the lines that are never trimmed: a cut pack beats one the harness drops
+        text = text[:BUDGET - len(cut) - 1] + "\n" + cut
+    print(text)
+    return 0
+
+
+# ---------- worker pack ----------
+
+def read_list(t):
+    """`read:` lines of the card → the exact fragments the worker needs (file, file:a-b, file#heading)."""
+    refs = []
+    for key in ("description", "design", "notes", "acceptance_criteria"):
+        for line in (t.get(key) or "").splitlines():
+            mm = re.match(r"\s*[-*]?\s*read:\s*(.+)", line, re.I)
+            if mm:
+                refs += [r.strip() for r in re.split(r",\s*(?=[\w./-]+(?:[:#]|$))", mm.group(1).replace("`", "")) if r.strip()]
+    out, total = [], 0
+    for ref in refs:
+        path, sep, sel = re.match(r"([^:#]*)([:#]?)(.*)", ref).groups()
+        text = read(ROOT / path.strip())
+        if not text:
+            out.append(f"### {ref}\n(нет файла)")
+            continue
+        if sep == ":" and re.match(r"\d+-\d+$", sel):
+            a, b = map(int, sel.split("-"))
+            frag = "\n".join(text.splitlines()[max(a, 1) - 1:b])
+        elif sep == "#":
+            num = re.escape(sel.strip().lstrip("§").strip())
+            frag = (section(text, rf"^#+\s*§?\s*{num}(?![\w.]*\w)")  # «4.1» is neither «4.10» nor «4.1.2»
+                    or section(text, rf"(?<![\w.]){num}(?![\w.]*\w)") or section(text, num)
+                    or f"(раздел «{sel}» не найден — открой {path} сам)")
+        else:
+            frag = text
+        frag = clip(frag, 8000, ref)
+        total += len(frag)
+        if total > 30000:
+            out.append(f"### {ref}\n(не вставлено: список чтения больше 30 тыс. символов — открой сам)")
+            continue
+        out.append(f"### {ref}\n{frag}")
+    return out
+
+
+def port_of(path):
+    """Port of this worktree's dev server and e2e (same formula as profiles/ts playwright.config.ts)."""
+    h = 7
+    for c in str(path):
+        h = (h * 31 + ord(c)) % 1000
+    return 4000 + h
+
+
+def setup_lines():
+    """What a fresh worktree or machine needs before verify: dependencies, its own port."""
+    out = []
+    if deps_stale(ROOT):
+        out.append(NPM_CI)
+    if (ROOT / "playwright.config.ts").is_file():
+        out.append(f"Порт dev-сервера и e2e этой worktree: {port_of(ROOT)} (`$PORT`; playwright.config.ts считает так же) "
+                   "— не 3000 и не порт соседней worktree.")
+    return out
+
+
+def take_branch(t, module):
+    """Put this worktree on the task's branch: a new one from main, or the existing one after a reject or a rebuilt VM.
+    Returns (note for the pack, error)."""
+    branch = meta_of(t).get("branch") or f"{module}/{t['id']}"
+    if ROOT == main_root():
+        return f"⚠ Это основной checkout, а не worktree воркера: ветку `{branch}` не трогаю, пакет — для чтения.", None
+    if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+        if git("status", "--porcelain"):
+            return None, f"в {ROOT} есть незакоммиченное — ветку {branch} не беру"
+        other = worktrees().get(branch)
+        if other:  # the worktree of the previous round: the commits are in the branch, the directory is not needed
+            if other == main_root() or git("status", "--porcelain", cwd=other):
+                return None, f"ветка {branch} занята в {other} (там незакоммиченное или это основной checkout) — разбирает лид"
+            run(["git", "worktree", "remove", "--force", "--force", str(other)])  # twice: an agent's worktree may be locked
+        if has_origin() and not fresh():
+            return None, "origin не отвечает — ветку не беру: на ней могут быть коммиты прошлых раундов"
+        old = local_branch(branch)
+        rc, out = run(["git", "checkout", "-q", *([branch] if old else ["--no-track", "-b", branch, main_ref()])])
+        if rc != 0:
+            return None, f"git checkout {branch}: {out.strip()[-300:]}"
+        if not old and meta_of(t).get("review"):  # a reopened task: the old approve is not about the new branch
+            bd_run("update", t["id"], "--unset-metadata", "review", "--unset-metadata", "review_sha")
+    if meta_of(t).get("branch") != branch:
+        bd_run("update", t["id"], "--set-metadata", f"branch={branch}")
+    ahead = git("rev-list", "--count", f"{main_ref()}..HEAD")
+    return (f"Ветка `{branch}` — ты уже на ней"
+            + (f"; на ней {ahead} коммит(ов) прошлых раундов: сначала `bd comments {t['id']}`" if ahead not in ("", "0") else "")
+            + "."), None
+
+
+def worker_pack(t, note=None):
+    """note=None (for the reviewer): card, criteria, ADR, invariants; the rest — paths."""
+    full = note is not None
+    labels = t.get("labels") or []
+    module = next((l.split(":", 1)[1] for l in labels if l.startswith("module:")), None)
+    paths = modules().get(module)
+    out = [f"# Пакет воркера: «{t.get('title', '')}» ({t['id']})"]
+    if full:
+        out += [f"Рабочая папка: `{ROOT}` — читай и пиши только в ней. {note} Готово = `scripts/verify` exit 0, коммит "
+                f"`{t['id']}: …`, `git push -q -u origin HEAD` (машина временная: незапушенное может пропасть).",
+                *setup_lines(), "", read(ROOT / ".longhaul" / "prompts" / "worker.md").strip()]
+        notes = read(ROOT / ".longhaul" / "worker-notes.md").strip()
+        if notes:
+            out += ["", "## Заметки проекта для воркера", notes]
+    out += ["", "## Карточка задачи"]
+    for key, title in [("description", "Описание"), ("acceptance_criteria", "Критерии готовности"),
+                       ("design", "Дизайн"), ("notes", "Заметки")]:
+        if t.get(key):
+            out += [f"### {title}", t[key].strip()]
+    out.append(f"Метки: {', '.join(labels) or '—'}; родитель: {t.get('parent') or '—'}")
+    deps = [d for d in t.get("dependencies") or [] if d.get("dependency_type") != "parent-child"]
+    if deps:
+        out.append("Зависимости: " + "; ".join(f"{d['id']} ({d.get('status')}) {d.get('title', '')}" for d in deps))
+    rl = read_list(t) if full else []
+    if rl:
+        out += ["\n## Что прочитать (вставлено из `read:` карточки — других доков не открывай без нужды)"] + rl
+
+    out.append("\n## Модуль")
+    if module:
+        out.append(f"`{module}`: пути {' '.join(paths)}" if paths
+                   else f"`{module}` нет в MODULES — остановись и создай задачу decision для лида.")
+        if full:
+            out.append(clip(read(DOCS / "modules" / f"{module}.md") or f"(нет docs/modules/{module}.md)", 12000,
+                            f"docs/modules/{module}.md"))
+    else:
+        out.append("У задачи нет метки module:<имя> — это не задача воркера.")
+
+    contracts = [f for f in sorted((DOCS / "architecture" / "contracts").rglob("*")) if f.is_file() and f.name != "README.md"]
+    out.append("\n## Контракты")
+    for f in contracts:
+        rel = f.relative_to(ROOT)
+        out += [f"### {rel}", "```", read(f).strip(), "```"] if full and module and module in f.name else [f"- {rel}"]
+    if not contracts:
+        out.append("(нет)")
+
+    blob = json.dumps(t, ensure_ascii=False) + read(DOCS / "modules" / f"{module}.md")
+    out.append("\n## ADR (по ссылкам задачи и модуля — раздел «Решение»; полный текст — в файле)")
+    for n in sorted(set(re.findall(r"ADR-(\d{4})", blob))):
+        for f in (DOCS / "architecture" / "adr").glob(f"{n}-*.md"):
+            text = read(f)
+            out += [f"### {f.name}", clip(section(text, r"Решение") or text, 4000, str(f.relative_to(ROOT)))]
+    out += ["\n## INVARIANTS.md", read(DOCS / "architecture" / "INVARIANTS.md").strip()]
+    check = section(read(ROOT / ".longhaul" / "prompts" / "reviewer.md"), r"Чек-лист")
+    if check and full:
+        out += ["\n## Самопроверка до отчёта (это проверит ревьюер — каждый пункт = reject)", check]
+    return "\n".join(out)
+
+
+def worker(task_id):
+    t, err = show(task_id)
+    module = next((l.split(":", 1)[1] for l in (t or {}).get("labels") or [] if l.startswith("module:")), None)
+    if t and not module:
+        err = "нет метки module:<имя> — такую задачу ведёт лид"
+    note, err = (None, err) if err else take_branch(t, module)
+    if err:
+        print(f"hydrate worker {task_id}: {err}", file=sys.stderr)
+        return 2
+    emit(worker_pack(t, note), f"pack-{task_id}")
+    return 0
+
+
+def worktree(task_id):
+    t, err = show(task_id)
+    branch = find_branch(task_id, meta_of(t)) if t else None
+    path, err = ensure_worktree(task_id, branch) if branch else (None, err or "у задачи нет ветки")
+    print(path or f"hydrate worktree {task_id}: {err}", file=sys.stdout if path else sys.stderr)
+    return 0 if path else 2
+
+
+# ---------- review ----------
+
+REVIEW_DIFF_MAX = 20000  # chars inline; a bigger diff goes to a file
+
+
+def review(task_id):
+    t, err = show(task_id)
+    if not t:
+        print(f"hydrate review {task_id}: {err}", file=sys.stderr)
+        return 2
+    meta, branch = meta_of(t), find_branch(task_id, meta_of(t))
+    if current_branch() != branch:  # the diff of another branch would look like a review of this task
+        print(f"hydrate review {task_id}: здесь ветка {current_branch()}, а у задачи {branch}. Запусти так:\n"
+              f"cd \"$(scripts/hydrate worktree {task_id})\" && scripts/hydrate review {task_id}", file=sys.stderr)
+        return 2
+    if git("status", "--porcelain"):
+        print(f"hydrate review {task_id}: в {ROOT} есть незакоммиченное — ревью только на коммит; верни задачу воркеру",
+              file=sys.stderr)
+        return 2
+    fresh()
+    base, head = git("merge-base", "HEAD", main_ref()), git("rev-parse", "HEAD")
+    if not base:
+        print(f"hydrate review {task_id}: нет общей базы с {main_ref()} — дифф не построить (git fetch --unshallow origin)",
+              file=sys.stderr)
+        return 2
+    bd_run("update", task_id, "--status", "review")
+    out = [read(ROOT / ".longhaul" / "prompts" / "reviewer.md").strip(), "",
+           f"## Ревью: ветка `{branch}`, HEAD `{head[:10]}`, база `{base[:10]}`",
+           f"Рабочая папка — `{ROOT}`. `cd` между вызовами не сохраняется: каждую команду начинай с `cd {ROOT} && `. "
+           "Не в фоне (хук отклонит); долгие — с timeout до 600000 мс.",
+           "Проверка: `scripts/verify` (на этом коммите он, скорее всего, уже зелёный — ответ из кэша)."]
+    notes = read(ROOT / ".longhaul" / "worker-notes.md").strip()
+    if notes:
+        out += ["", "## Заметки проекта (`.longhaul/worker-notes.md` — правила и для ревьюера)", notes, ""]
+    tails = open_tails(task_id)
+    if tails:
+        out.append("Открытые хвосты этой задачи — не заводи их снова (в вердикте: `- хвост: уже есть <id>`): "
+                   + "; ".join(f"{i} «{text[:80]}»" for i, text in tails))
+    since = since_approve(meta, base, head)
+    n = diff_lines(since[0] if since else base, head)
+    if n > 400:
+        out.append(f"⚠ Дифф {n} строк > 400: проверь, не стоит ли резать; хвосты — отдельными задачами.")
+    prev = meta.get("review_sha")
+    if meta.get("review") == "rejected" and prev and run(["git", "merge-base", "--is-ancestor", prev, "HEAD"])[0] == 0:
+        out.append(f"Повторное ревью после reject на `{prev[:10]}`: проверь, что замечания исправлены (`bd comments "
+                   f"{task_id}`), и смотри только изменения после него.")
+        rng = [f"{prev}..HEAD"]
+    elif since:
+        rng = [since[0], "HEAD"]
+        out.append(f"Патч уже одобрен на `{prev[:10]}` и с тех пор изменился (rebase или правки). Ниже — только отличие от "
+                   "одобренного: он же, перенесённый на новую базу, → HEAD (маркеры `<<<<<<<` — места конфликтов). Проверь "
+                   f"его и стыковку с main; одобренное заново не читай. Весь дифф: `git diff {base[:10]}..HEAD -- <файл>`.")
+    else:
+        rng = [f"{base}..HEAD"]
+    diff = git("diff", "-M", *rng)
+    out += ["```", git("diff", "-M", "--stat", *rng) or "(отличий нет)", "```"]
+    if diff and len(diff) <= REVIEW_DIFF_MAX:
+        out += ["```diff", diff, "```"]
+    elif diff:
+        TMP.mkdir(parents=True, exist_ok=True)
+        path = TMP / f"review-{task_id}.diff"
+        path.write_text(diff + "\n")
+        out.append(f"Дифф {len(diff)} символов — не вставлен. Читай по файлам: `git diff {' '.join(rng)} -- <файл>` "
+                   f"(весь — `{path.relative_to(ROOT)}`).")
+    e2e = git("diff", "--name-only", f"{base}..HEAD", "--", "e2e/")
+    if e2e:
+        out.append(f"⚠ Ветка меняет e2e: {', '.join(e2e.splitlines())} — проверь, что сценарии не ослаблены.")
+    out += ["", "## Вердикт — запиши сам, лиду ответь 1–3 строками",
+            f"`scripts/hydrate verdict {task_id} approve {head[:10]} < /dev/null` или",
+            f"`scripts/hydrate verdict {task_id} reject {head[:10]} <<'EOF'` + список замечаний + `EOF`, где:",
+            "`- <пункт>: <файл:строка> — что не так и как исправить`; `- хвост: <отдельная задача>`; "
+            "`- не проверено: <что не запускалось: e2e, live, устройство>`.",
+            "", "---", "# Задача", worker_pack(t)]
+    emit("\n".join(out), f"review-{task_id}")
+    return 0
+
+
+TAIL = re.compile(r"^\s*[-*]\s*хвост[^:]*:\s*(.+)$", re.I | re.M)
+TAIL_DONE = re.compile(r"уже\s+(завед|есть|создан)|не\s+завожу|дубль", re.I)  # a line about an existing tail
+
+
+def open_tails(task_id):
+    """Open review tails of a task: [(id, text)] — verdict files them with the description «Хвост ревью <id>: …»."""
+    head = f"Хвост ревью {task_id}: "
+    data, _ = bd_json("list", "--label", "review-tail", "--status", "open,in_progress", "-n", "0")
+    return [(i["id"], i["description"][len(head):]) for i in data or []
+            if (i.get("description") or "").startswith(head)]
+
+
+def same_tail(a, b):
+    """A re-review repeats a tail in other words: shared word stems — at least 2 and half of the shorter text."""
+    # ponytail: stem overlap, tuned in Longhaul on real tails (repeats ≥ 0.53, distinct ≤ 0.48); misses a tail
+    # retold in another language — then there are two tasks for it
+    a, b = ({w[:4] for w in re.findall(r"\w{3,}", t.lower())} for t in (a, b))
+    n = len(a & b)
+    return n >= 2 and n >= min(len(a), len(b)) / 2
+
+
+def verdict(task_id, kind, sha, notes):
+    """The reviewer writes its verdict: status, review, review_sha, rejects, comment, tails (discovered-from)."""
+    head, notes = git("rev-parse", "HEAD"), notes.strip()
+    if kind not in ("approve", "reject") or len(sha) < 7 or not head.startswith(sha):
+        print(f"hydrate verdict: нужен approve|reject на HEAD этой ветки ({head[:10]}), а не {kind} {sha}", file=sys.stderr)
+        return 2
+    t, err = show(task_id)
+    if not t:
+        print(f"hydrate verdict: задача {task_id}: {err}", file=sys.stderr)
+        return 1
+    branch = find_branch(task_id, meta_of(t))
+    if current_branch() != branch:
+        print(f"hydrate verdict: здесь ветка {current_branch()}, а у задачи {branch}", file=sys.stderr)
+        return 2
+    if kind == "reject" and not notes:
+        print("hydrate verdict: reject без замечаний — воркеру нечего исправлять; список — в stdin", file=sys.stderr)
+        return 2
+    n = int(meta_of(t).get("review_rejects") or 0) + (kind == "reject")
+    args = ["--status", "approved", "--set-metadata", "review=approved"] if kind == "approve" else \
+        ["--status", "in_progress", "--set-metadata", "review=rejected", "--set-metadata", f"review_rejects={n}"]
+    rc, out = bd_run("update", task_id, *args, "--set-metadata", f"review_sha={head}")
+    if rc != 0:
+        print(f"hydrate verdict: bd update: {out.strip()[-300:]}", file=sys.stderr)
+        return 1
+    if notes:
+        rc, out = bd_run("comment", task_id, f"review: {kind} {head[:10]}\n{notes}")
+        if rc != 0:
+            print(f"hydrate verdict: замечания не записались, повтори: {out.strip()[-300:]}", file=sys.stderr)
+            return 1
+    labels = [l for l in t.get("labels") or [] if l.startswith("module:")] + ["review-tail"]
+    known = re.compile(rf"\b{re.escape(task_id.rsplit('-', 1)[0])}-[a-z0-9]+(\.\d+)*\b")
+    found, tails = TAIL.findall(notes), []
+    have = open_tails(task_id) if found else []  # a second reject repeats the tails of the first one
+    for text in found:
+        dup = next((i for i, old in have if same_tail(text, old)), "")
+        if known.search(text) or TAIL_DONE.search(text) or dup:
+            tails.append(f"не завожу (уже есть{' ' + dup if dup else ''}): {text.strip()[:60]}")
+            continue
+        deps = f"discovered-from:{task_id}" + (f",parent-child:{t['parent']}" if t.get("parent") else "")
+        rc, out = bd_run("create", text.strip()[:120], "-t", "task", "-l", ",".join(labels), "--deps", deps,
+                         "-d", f"Хвост ревью {task_id}: {text.strip()}", "--silent")
+        tails.append(out.strip().splitlines()[-1] if rc == 0 and out.strip() else f"НЕ СОЗДАН: {text.strip()[:60]}")
+    print(f"{task_id}: {kind} {head[:10]}" + (f", reject №{n}" if kind == "reject" else "")
+          + (f"; хвосты: {', '.join(tails)}" if tails else "")
+          + ("; второй reject — задача к лиду" if kind == "reject" and n >= 2 else ""))
+    return 0
+
+
+def review_model(task_id):
+    """A small diff that touches no contracts, ADR or protected paths gets models.reviewer_small."""
+    t, err = show(task_id)
+    branch = find_branch(task_id, meta_of(t)) if t else None
+    if not branch or not local_branch(branch):
+        print(f"hydrate review-model {task_id}: {err or 'у задачи нет ветки'}", file=sys.stderr)
+        return 2
+    fresh()
+    models, head = config()["models"], git("rev-parse", f"refs/heads/{branch}")
+    base = git("merge-base", head, main_ref())
+    since = since_approve(meta_of(t), base, head)  # approved before: the risk is only in what changed after that
+    base = since[0] if since else base
+    risky = [f for f in git("diff", "--name-only", base, head).splitlines() if worker_may_not_write(f) or under(f, HUMAN_ONLY)]
+    n = diff_lines(base, head)
+    small = not risky and n <= config()["review_small_lines"]
+    print(f"{models['reviewer_small'] if small else models['reviewer']}\t{n} строк" + (f", трогает {risky[0]}" if risky else ""))
+    return 0
+
+
+# ---------- maintenance ----------
+
+def gc(dry):
+    """Remove what is provably done: a branch whose patch is on main as `<id>: …`, or without commits of its own; its
+    worktree goes with it if the tree is clean. A branch without commits that has a worktree is a fresh worker's."""
+    fresh()
+    acts, wts = [], worktrees()
+    for b in git("for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines():
+        path = wts.get(b)
+        if b == "main" or path == main_root():
+            continue
+        landed = "/" in b and landed_commit(b.rsplit("/", 1)[1], b)
+        own = run(["git", "rev-list", "--count", b, "--not", f"--exclude=refs/heads/{b}", "--all"])[1].strip()
+        if not landed and (path or own != "0"):
+            continue
+        if path:
+            if git("status", "--porcelain", cwd=path):
+                acts.append(f"- оставлена {path} ({b}): есть незакоммиченное")
+                continue
+            acts.append(f"- worktree {path}")
+            if not dry:
+                run(["git", "worktree", "remove", "--force", "--force", str(path)])
+        acts.append(f"- ветка {b}" + (" (уже на main)" if landed else " (своих коммитов нет)"))
+        if not dry:
+            run(["git", "branch", "-D", b])
+    hook = stack().get("gc", {}).get("run")
+    if hook:
+        acts.append(f"- проектная уборка: {hook}")
+        if not dry:
+            acts += [f"  {x}" for x in run(hook, env=bd_env(), timeout=600)[1].strip().splitlines()[-5:]]
+    if not dry:
+        run(["git", "worktree", "prune"])
+    print(("Будет удалено:\n" if dry else "Удалено:\n") + ("\n".join(acts) or "- нечего"))
+    return 0
+
+
+def coverage():
+    acs = list(dict.fromkeys(re.findall(r"\bAC-[\w.-]*\d\b", re.sub(r"<!--.*?-->", "", doc("docs/spec/ACCEPTANCE.md"),
+                                                                   flags=re.S))))
+    data, err = bd_json("list", "--all", "-n", "0")
+    if err:
+        print(f"bd недоступен: {err}", file=sys.stderr)
+        return 1
+    text = " ".join(" ".join([i.get("title") or "", i.get("description") or "", " ".join(i.get("labels") or [])])
+                    for i in data if i.get("issue_type") != "gate")
+    miss = [a for a in acs if not re.search(rf"\b{re.escape(a)}\b", text)]
+    print(f"Сценариев приёмки: {len(acs)}, без задачи и эпика: {len(miss)}")
+    for a in miss:
+        print(f"- {a}")
+    return 1 if miss else 0
+
+
+def doctor():
+    conf, bad = config(), 0
+    pr = conf["merge"] == "pr"
+    for tool, need, why in [("git", True, ""), ("bd", True, "scripts/setup"), ("node", True, ""), ("gh", pr, "merge = \"pr\""),
+                            ("gitleaks", False, "секреты в коммитах не проверяются; scripts/setup"), ("rg", False, "")]:
+        ok = bool(shutil.which(tool))
+        bad += need and not ok
+        print(f"{'ok ' if ok else 'НЕТ' if need else 'нет'} {tool}" + (f" — {why}" if why and not ok else ""))
+    _, err = bd_json("list", "-n", "1")
+    fail = read(main_root() / ".longhaul" / "tmp" / "state-push.err").strip()
+    for ok, text in [(not err, "база задач" + (f": {err} — scripts/state restore" if err else "")),
+                     (has_origin(), "origin" + ("" if has_origin() else " — без него нет копии задач и посадки")),
+                     (not fail, "копия задач в git" + (f": {fail[:200]}" if fail else ""))]:
+        bad += not ok
+        print(f"{'ok ' if ok else 'НЕТ'} {text}")
+    if pr and has_origin():
+        rc, out = run(["gh", "api", f"repos/{slug()}", "--jq", ".permissions.push"], timeout=30)
+        ok = rc == 0 and out.strip() == "true"
+        bad += not ok
+        print(f"{'ok ' if ok else 'НЕТ'} GitHub API: запись в {slug()}" + ("" if ok else f" — {out.strip()[-200:]}"))
+    return 1 if bad else 0
+
+
+def snapshot():
+    data, err = bd_json("list", "--status", ",".join(ACTIVE), "-n", "0")
+    wip = "; ".join(f"{i['id']} [{i['status']}] {i.get('title', '')}" for i in data or []) or (f"bd: {err}" if err else "—")
+    TMP.mkdir(parents=True, exist_ok=True)
+    (TMP / "snapshot.md").write_text(
+        f"## Снимок (auto, перед компактом)\n- {NOW}; ветка {current_branch()}; изменённых файлов: "
+        f"{len(git('status', '--porcelain').splitlines())}; коммит: {git('log', '--oneline', '-1')}\n- в работе: {wip}\n")
+    return 0
+
+
+def env():
+    print('export PATH="$HOME/.local/bin:$PATH"')
+    e = bd_env()
+    for k in ("BEADS_ACTOR", "BD_NON_INTERACTIVE", "LC_ALL"):
+        print(f"export {k}={e[k]}")
+    return 0
+
+
+def stdin_text(wait=2):
+    """Piped text, or "" when nobody writes to stdin (an agent may forget `< /dev/null`; never hang on it)."""
+    import select
+    if sys.stdin.isatty() or not select.select([sys.stdin], [], [], wait)[0]:
+        return ""
+    return sys.stdin.read()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "status":
+        print("\n".join(status_lines()))
+        return 0
+    if cmd == "state":
+        if "--set" in rest:
+            return state_set(sys.stdin.read())
+        print("<!-- STATE: {1} -->\n{0}".format(*state_text()))
+        return 0
+    if cmd == "journal":
+        print("\n".join(journal_lines(int(rest[0]) if rest else 20)))
+        return 0
+    if cmd == "sync":
+        print("\n".join(sync()) or "нечего сверять")
+        return 0
+    if cmd == "gc":
+        return gc("--dry-run" in rest)
+    if cmd == "verdict" and len(rest) == 3:
+        return verdict(*rest, stdin_text())
+    plain = {"lead": lead, "coverage": coverage, "doctor": doctor, "--snapshot": snapshot, "env": env}
+    by_id = {"worker": worker, "worktree": worktree, "review": review, "review-model": review_model}
+    if cmd in plain:
+        return plain[cmd]()
+    if cmd in by_id and len(rest) == 1:
+        return by_id[cmd](rest[0])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OriginDown as e:
+        sys.exit(f"hydrate: {e}")

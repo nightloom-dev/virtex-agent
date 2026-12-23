@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Tasks live in an embedded bd database: .beads/ of the main checkout, no server. The cloud VM is temporary, so
+every change is copied to git: `bd export` → issues.jsonl on the branch claude/longhaul-state of origin.
+
+  scripts/state restore         a new machine: create the database and fill it from the branch (SessionStart hook);
+                                an existing one: take what another session has pushed since
+  scripts/state push [--hook]   copy the database to the branch; no commit when nothing changed (Stop hook, land)
+
+Two sessions at once do not lose tasks: a push over someone else's copy first merges it (`bd import`: the newer
+version of a task wins; comments, labels and links are united, so what one session removed may come back from the other).
+The database never becomes empty silently: no answer from origin —
+no new database; a restored one must hold every task of the copy.
+--hook: a failure is a message to the user, exit 0 (the Stop hook must not block the session); gives up on its own
+before the timeout of the hook, which would kill it silently.
+"""
+import fcntl
+import json
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lhlib import CUSTOM_STATUS, bd_run, common_dir, config, fetch, git, has_origin, is_template, main_root, run  # noqa: E402
+
+BRANCH = "claude/longhaul-state"  # claude/: the prefix cloud sessions may push to by default
+FILE = "issues.jsonl"
+MAIN = main_root()
+BEADS = MAIN / ".beads"
+MARK = BEADS / "longhaul-state"  # commits of the branch this database holds (two while a push runs); "new" — none yet
+HOOK_LIMIT = 170  # seconds; the Stop hook has 180 in .claude/settings.json
+FAIL = MAIN / ".longhaul" / "tmp" / "state-push.err"  # shown by `hydrate status` until a push succeeds
+
+
+class Failed(Exception):
+    pass
+
+
+def bd(*args):
+    rc, out = bd_run(*args, cwd=MAIN, timeout=180)
+    if rc != 0:
+        raise Failed(f"bd {args[0]}: {out.strip()[-300:]}")
+    return out
+
+
+def remote_tip():
+    """Commit of the branch on origin or None if there is no such branch; no answer — Failed."""
+    rc, out = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}"], timeout=60)
+    if rc != 0:
+        raise Failed(f"origin не отвечает: {out.strip()[-200:]}")
+    if not out.strip():
+        return None
+    tip = out.split()[0]
+    if git("cat-file", "-t", tip) != "commit":
+        if not fetch(BRANCH):
+            raise Failed(f"не скачалась ветка {BRANCH}")
+        tip = git("rev-parse", f"refs/remotes/origin/{BRANCH}")
+    return tip
+
+
+def copy_of(tip):
+    rc, out = run(["git", "show", f"{tip}:{FILE}"])
+    if rc != 0:
+        raise Failed(f"в {BRANCH} нет {FILE}: {out.strip()[-200:]}")
+    return out
+
+
+def ids(text):
+    """{task id: when it was created}"""
+    rows = [json.loads(line) for line in text.split("\n") if line.strip()]
+    return {r["id"]: r.get("created_at") for r in rows if r.get("id")}
+
+
+def export():
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / FILE
+        bd("export", "--all", "-o", str(f))
+        return f.read_text() if f.is_file() else ""
+
+
+def take(tip):
+    """Import the copy into the database and check that nothing of it is missing."""
+    text, had = copy_of(tip), ids(export())
+    theirs = ids(text)
+    twice = [i for i, made in theirs.items() if i in had and had[i] != made]
+    if twice:  # an import would replace one task with the other
+        raise Failed(f"{twice[0]}: в копии это другая задача, её завела другая сессия. Переименуй свою — "
+                     f"`bd rename {twice[0]} <новый id>` — и повтори scripts/state push")
+    if text.strip():
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / FILE
+            f.write_text(text)
+            bd("import", str(f))
+    missing = theirs.keys() - ids(export()).keys()
+    if missing:
+        raise Failed(f"после импорта нет задач: {', '.join(sorted(missing)[:5])} (всего {len(missing)})")
+    MARK.write_text(tip)
+
+
+def restore():
+    origin = has_origin()
+    if MARK.is_file():
+        tip = remote_tip() if origin else None
+        if tip and tip not in MARK.read_text().split():
+            take(tip)
+            return "задачи дополнены из копии другой сессии"
+        return "база задач на месте"
+    tip = remote_tip() if origin else None  # before anything is created: no answer — no empty database
+    if BEADS.exists():  # a restore that did not finish, or somebody's own database: keep it aside
+        BEADS.rename(MAIN / f".beads.{int(time.time())}.old")
+    bd("init", "-p", config()["name"] or "task", "--skip-agents", "--skip-hooks", "--non-interactive")
+    bd("config", "set", "status.custom", CUSTOM_STATUS)
+    if not tip:
+        MARK.write_text("new")
+        return "создана новая база задач" + (f": ветки {BRANCH} на origin нет" if origin else
+                                             " (origin нет — копии вне этой машины не будет)")
+    take(tip)
+    return f"база задач восстановлена из {BRANCH}: записей {len(ids(copy_of(tip)))}"
+
+
+def push():
+    if not MARK.is_file():
+        raise Failed("базы задач нет — scripts/state restore")
+    text = export()
+    if not has_origin():
+        return "origin нет — копия не нужна"
+    out = ""
+    for _ in range(3):
+        tip = remote_tip()
+        if tip and tip not in MARK.read_text().split():
+            take(tip)
+            text = export()
+        if tip and copy_of(tip) == text:
+            MARK.write_text(tip)
+            return "копия уже свежая"
+        blob = run(["git", "hash-object", "-w", "--stdin"], inp=text)[1].strip()
+        tree = run(["git", "mktree"], inp=f"100644 blob {blob}\t{FILE}\n")[1].strip()
+        rc, new = run(["git", "-c", "user.name=longhaul", "-c", "user.email=longhaul@localhost", "commit-tree", tree,
+                       *(["-p", tip] if tip else []), "-m", f"задачи: {len(ids(text))}"])
+        if rc != 0:
+            raise Failed(f"git commit-tree: {new.strip()[-200:]}")
+        new = new.strip()
+        MARK.write_text(f"{tip or 'new'}\n{new}")  # killed after the push: the copy on origin is our own, nothing to import
+        rc, out = run(["git", "push", "-q", "origin", f"{new}:refs/heads/{BRANCH}"], timeout=120)
+        if rc == 0:
+            MARK.write_text(new)
+            return f"копия задач → {BRANCH}"
+    raise Failed(f"git push {BRANCH}: {out.strip()[-300:]}")  # not a race any more: three attempts in a row
+
+
+def main(argv):
+    cmd, hook = (argv or [""])[0], "--hook" in argv
+    if cmd not in ("restore", "push"):
+        print(__doc__, file=sys.stdout if cmd in ("-h", "--help") else sys.stderr)
+        return 0 if cmd in ("-h", "--help") else 2
+    if is_template():  # no project, no tasks
+        return 0
+    if hook:
+        def late(*_):
+            raise Failed(f"не успел за {HOOK_LIMIT} с")
+        signal.signal(signal.SIGALRM, late)
+        signal.alarm(HOOK_LIMIT)
+    lock = common_dir() / "longhaul"
+    lock.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(lock / "state.lock", "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            msg = restore() if cmd == "restore" else push()
+    except (Failed, OSError, ValueError) as e:
+        FAIL.parent.mkdir(parents=True, exist_ok=True)
+        FAIL.write_text(f"{cmd}: {e}\n")
+        if hook:
+            print(json.dumps({"systemMessage": f"Longhaul: копия задач не сохранена в git — {e}"}, ensure_ascii=False))
+            return 0
+        print(f"state {cmd}: {e}", file=sys.stderr)
+        return 1
+    if cmd == "push" or (FAIL.is_file() and FAIL.read_text().startswith("restore:")):
+        FAIL.unlink(missing_ok=True)  # a failed push stays visible until a push succeeds
+    if not hook:
+        print(f"state: {msg}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

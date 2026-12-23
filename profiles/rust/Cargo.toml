@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+# Внутренние крейты подключаются как `contracts.workspace = true`. Внешние — только через deps.allow + ADR.
+[workspace.dependencies]
+contracts = { path = "crates/contracts" }

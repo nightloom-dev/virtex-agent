@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Turn a copy of the template into a project, in place. Runs once: it removes profiles/ and itself.
+
+  scripts/init --name <prefix> [--profile ts|rust] [--spec FILE] [--sources DIR] [--no-install]
+
+--name: prefix of task ids, [a-z][a-z0-9_]*. --spec: the requirements → docs/spec/SPEC.md. --sources: a folder with
+their originals → docs/spec/sources/, byte for byte. Both live outside this folder. Then: the stack of the profile (exactly deps.allow), the task
+database, scripts/verify, a commit. Nothing is pushed: the last line says how. Any failure brings the template back.
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE_ONLY = ["profiles", "tests/selftest.py", "docs/DECISIONS.md", "scripts/init"]
+
+
+def sh(*cmd, **env):
+    print(f"  $ {' '.join(map(str, cmd))}", flush=True)
+    if subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env}).returncode:
+        sys.exit(f"init: команда упала: {' '.join(cmd)[:80]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--profile", default="ts")
+    ap.add_argument("--spec", type=Path)
+    ap.add_argument("--sources", type=Path)
+    ap.add_argument("--no-install", action="store_true")
+    a = ap.parse_args()
+    profile = ROOT / "profiles" / a.profile
+    # every check goes before the first change
+    if not (ROOT / "profiles").is_dir():
+        sys.exit("init: проект уже создан (нет profiles/)")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", a.name):
+        sys.exit("init: --name — [a-z][a-z0-9_]*")
+    if not profile.is_dir():
+        sys.exit(f"init: нет профиля {a.profile} (есть: {', '.join(sorted(p.name for p in profile.parent.iterdir()))})")
+    if a.spec and not a.spec.is_file():
+        sys.exit(f"init: --spec {a.spec} — не файл")
+    if a.sources and not a.sources.is_dir():
+        sys.exit(f"init: --sources {a.sources} — не папка")
+    extra = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout
+    if extra:  # it would get into the commit, or be lost in the rollback
+        sys.exit(f"init: в папке шаблона есть незакоммиченное — убери его (файлам с ТЗ место вне её, например в /tmp):\n{extra}")
+    spec = a.spec.read_text() if a.spec else None
+    had_tasks = (ROOT / ".beads").exists()
+    try:
+        build(a, profile, spec)
+    except BaseException:
+        subprocess.run(["git", "reset", "-q", "--hard"], cwd=ROOT)
+        subprocess.run(["git", "clean", "-fdq"], cwd=ROOT)
+        if not had_tasks:
+            shutil.rmtree(ROOT / ".beads", ignore_errors=True)
+        print("init: не получилось, папка возвращена к чистому шаблону. Исправь причину и запусти снова.", file=sys.stderr)
+        raise
+
+
+def build(a, profile, spec):
+    print(f"→ профиль {a.profile}")
+    shutil.copytree(profile, ROOT, dirs_exist_ok=True, ignore=shutil.ignore_patterns("init.sh"))
+    install = (profile / "init.sh").read_text()
+    for rel in TEMPLATE_ONLY:
+        p = ROOT / rel
+        shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
+    (ROOT / "README.md").write_text(f"# {a.name}\n\nПроект на Longhaul Solo: правила для Claude — `CLAUDE.md`, ТЗ — "
+                                    "`docs/spec/SPEC.md`,\nвехи и как запустить демо — `docs/state/MILESTONES.md`.\n")
+    files = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT,
+                           capture_output=True, text=True, check=True).stdout.split("\0")
+    for f in {ROOT / rel for rel in files if rel}:
+        if f.is_file():
+            try:
+                text = f.read_text()
+            except UnicodeDecodeError:
+                continue
+            new = text.replace("{{PROJECT}}", a.name).replace("{{DATE}}", date.today().isoformat())
+            if new != text:
+                f.write_text(new)
+    if spec:  # after the placeholders: what the human gave stays as it is
+        (ROOT / "docs/spec/SPEC.md").write_text(f"# ТЗ: {a.name}\n\n> Меняет только человек.\n\n{spec}")
+    if a.sources:
+        shutil.copytree(a.sources, ROOT / "docs/spec/sources", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+
+    if not a.no_install:
+        print("→ стек профиля")
+        sh("sh", "-c", install)
+    print("→ инструменты и база задач")
+    sh("scripts/setup")
+    sh("scripts/state", "restore")
+    if not a.no_install:
+        print("→ scripts/verify")
+        # on a cloud session's claude/… branch the requirements would look changed by an agent
+        sh("scripts/verify", LONGHAUL_BRANCH="main")
+    sh("git", "add", "-A")
+    sh("git", "commit", "-q", "-m", f"Проект {a.name} из шаблона Longhaul Solo (профиль {a.profile})")
+    print(f"""
+Готово. Дальше:
+  1. {'ТЗ на месте: docs/spec/SPEC.md.' if spec else 'Человек кладёт ТЗ в docs/spec/SPEC.md (на GitHub, в main).'}
+  2. git push origin HEAD:main — воркеры ветвятся от origin/main, без этого шага им не от чего.
+  3. scripts/hydrate lead — ты лид; первое дело — фаза 0 и план M0 (скилл plan-milestone).""")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+{
+  "name": "{{PROJECT}}",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "lint": "eslint .",
+    "arch": "depcruise src --config .dependency-cruiser.cjs",
+    "test": "vitest run --passWithNoTests",
+    "e2e": "playwright test"
+  }
+}
