@@ -1,11 +1,12 @@
 // Контракт агента: lazarus-guest отвечает, lazarus-host вызывает через Hosted.Call по команде lazarus-ctrl; запасной путь
-// контроллера — те же сообщения через Inside/Call. Исходник — SPEC §3.6, дополнен ADR-0013; правда здесь, меняется только
-// через ADR. Код — crates/contracts.
+// контроллера — те же сообщения через Inside/Call. Исходник — SPEC §3.6, дополнен ADR-0013 и ADR-0016; правда здесь,
+// меняется только через ADR. Код — crates/contracts.
 //
-// Правила агента (ADR-0004, ADR-0013):
+// Правила агента (ADR-0004, ADR-0013, ADR-0016):
 //   - term только растёт. Меньший term — ABORTED. Больший агент принимает в Seal и Promote;
 //   - Seal с теми же term и epoch повторять можно, граница не сдвигается; эпоха меньше запечатанной — FAILED_PRECONDITION;
-//   - Release выпускает всё до границы эпохи. Эпоха не запечатана — FAILED_PRECONDITION. Уже выпущена — успех, released = 0;
+//   - Release выпускает всё до границы эпохи. Эпоха не запечатана или запечатана другим запуском агента (run) —
+//     FAILED_PRECONDITION. Уже выпущена — успех, released = 0;
 //   - Promote выпускает только запечатанное и только если последняя запечатанная эпоха — названная, иначе
 //     FAILED_PRECONDITION; повтор с тем же term — успех;
 //   - после старта, рестарта и любого хука агент держит всё, пока не получит Release или Promote;
@@ -25,9 +26,14 @@ service Guard {
 message SealRequest    { uint64 term = 1; uint64 epoch = 2; }
 message SealAnswer {
   uint32 held = 1;       // удержано до границы и ещё не выпущено; 0 — снимать нечего
-  string boot_id = 2;    // /proc/sys/kernel/random/boot_id
+  string boot_id = 2;    // /proc/sys/kernel/random/boot_id, прочитан при старте агента: ядро создаёт его при первом чтении
+  string run = 3;        // запуск агента: /proc/sys/kernel/random/uuid, прочитан при старте; после рестарта другой
 }
-message ReleaseRequest { uint64 term = 1; uint64 epoch = 2; }
+message ReleaseRequest {
+  uint64 term = 1;
+  uint64 epoch = 2;
+  string run = 3;        // SealAnswer.run этой эпохи; пустой или чужой — FAILED_PRECONDITION
+}
 message ReleaseAnswer  { uint32 released = 1; }
 message PromoteRequest {
   uint64 term = 1;

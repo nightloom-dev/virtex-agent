@@ -119,8 +119,8 @@ fn every_message_and_field_survives_the_wire() {
 
     // guard-guest-host-ctrl.proto
     seen.trip(l::SealRequest { term: 1, epoch: u64::MAX })
-        .trip(l::SealAnswer { held: 3, boot_id: "b".into() })
-        .trip(l::ReleaseRequest { term: 1, epoch: 2 })
+        .trip(l::SealAnswer { held: 3, boot_id: "b".into(), run: "r".into() })
+        .trip(l::ReleaseRequest { term: 1, epoch: 2, run: "r".into() })
         .trip(l::ReleaseAnswer { released: 3 })
         .trip(l::PromoteRequest { term: 2, epoch: 2 })
         .trip(l::PromoteAnswer { released: 3 })
@@ -247,7 +247,7 @@ type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 #[tonic::async_trait]
 impl l::guard_server::Guard for Echo {
     async fn seal(&self, r: Request<l::SealRequest>) -> Result<Response<l::SealAnswer>, Status> {
-        Ok(Response::new(l::SealAnswer { held: r.into_inner().epoch as u32, boot_id: "b".into() }))
+        Ok(Response::new(l::SealAnswer { held: r.into_inner().epoch as u32, ..Default::default() }))
     }
     async fn release(&self, r: Request<l::ReleaseRequest>) -> Result<Response<l::ReleaseAnswer>, Status> {
         Ok(Response::new(l::ReleaseAnswer { released: r.into_inner().epoch as u32 }))
@@ -338,7 +338,15 @@ async fn every_call_reaches_its_method() {
 
     let mut guard = l::guard_client::GuardClient::with_interceptor(channel.clone(), note.clone());
     assert_eq!(guard.seal(l::SealRequest { term: 1, epoch: 5 }).await.unwrap().into_inner().held, 5);
-    assert_eq!(guard.release(l::ReleaseRequest { term: 1, epoch: 6 }).await.unwrap().into_inner().released, 6);
+    assert_eq!(
+        guard
+            .release(l::ReleaseRequest { term: 1, epoch: 6, ..Default::default() })
+            .await
+            .unwrap()
+            .into_inner()
+            .released,
+        6
+    );
     let refused = guard.promote(l::PromoteRequest { term: 2, epoch: 7 }).await.unwrap_err();
     assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, "эпоха 7"));
     assert_eq!(guard.status(l::StatusRequest {}).await.unwrap().into_inner().sealed, 4);
