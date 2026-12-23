@@ -96,10 +96,22 @@ fn one_epoch_at_a_time_and_empty_seal_takes_no_point() {
     assert_eq!(m.handle(ms(30), dirty()), []);
     assert_eq!(m.deadline(), None);
     confirm(&mut m, 2, "p2");
-    assert_eq!(m.handle(ms(50), Event::Released { epoch: 2 }), []);
-    assert_eq!(m.handle(ms(70), Event::Tick), [seal(3)]);
-    assert_eq!(m.handle(ms(70), sealed(3, 0)), []);
+    // Окно идёт от первого Dirty (30 мс), а не от конца эпохи.
+    assert_eq!(m.handle(ms(35), dirty()), []);
+    assert_eq!(m.handle(ms(40), Event::Released { epoch: 2 }), []);
+    assert_eq!(m.deadline(), Some(ms(50)));
+    assert_eq!(m.handle(ms(50), Event::Tick), [seal(3)]);
+    assert_eq!(m.handle(ms(50), sealed(3, 0)), []);
     assert_eq!((m.deadline(), m.e_last()), (None, Some((2, &point("p2")))));
+}
+
+#[test]
+fn window_that_ran_out_during_epoch_seals_at_once() {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    assert_eq!(m.handle(ms(30), dirty()), []);
+    confirm(&mut m, 2, "p2");
+    assert_eq!(m.handle(ms(70), Event::Released { epoch: 2 }), [seal(3)]);
 }
 
 #[test]
@@ -138,6 +150,40 @@ fn failed_point_is_removed_and_captured_again() {
 }
 
 #[test]
+fn late_answer_about_failed_point_does_not_stop_retries() {
+    let failed = |name| Event::PointFailed { epoch: 2, point: point(name) };
+    let captured = |name| Event::Captured { epoch: 2, point: point(name) };
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    m.handle(ms(0), sealed(2, 1));
+    m.handle(ms(0), failed("a"));
+    assert_eq!(m.handle(ms(100), Event::Tick), [capture(2)]);
+    assert_eq!(m.handle(ms(100), failed("b")), [Action::RemovePoint(point("b"))]);
+    assert_eq!(m.handle(ms(100), captured("a")), []);
+    assert_eq!(m.handle(ms(100), ready(2, "a")), []);
+    assert_eq!(m.deadline(), Some(ms(200)));
+    assert_eq!(m.handle(ms(200), Event::Tick), [capture(2)]);
+
+    // Отказ второй точки пришёл, пока ждали первую.
+    assert_eq!(m.handle(ms(200), captured("c")), []);
+    assert_eq!(m.handle(ms(200), failed("d")), []);
+    assert_eq!(m.handle(ms(200), failed("c")), [Action::RemovePoint(point("c"))]);
+    assert_eq!(m.handle(ms(200), captured("d")), []);
+    assert_eq!(m.handle(ms(300), Event::Tick), [capture(2)]);
+}
+
+#[test]
+fn any_ready_point_of_the_epoch_is_taken() {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    m.handle(ms(0), sealed(2, 1));
+    m.handle(ms(0), Event::Captured { epoch: 2, point: point("a") });
+    assert_eq!(m.handle(ms(0), ready(2, "b")), [Action::Status { epoch: 2 }]);
+    assert_eq!(m.handle(ms(0), status(2)), [release(2)]);
+    assert_eq!(m.e_last(), Some((2, &point("b"))));
+}
+
+#[test]
 fn suspect_holds_release_until_heartbeat_returns() {
     let mut m = protected();
     open_epoch(&mut m, 0, 2);
@@ -167,14 +213,27 @@ fn dead_node_and_reboot_lead_to_fencing() {
     m.handle(ms(0), ready(2, "p2"));
     assert_eq!(m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into() }), []);
     assert_eq!((m.state(), m.e_last(), m.deadline()), (State::Fencing, Some((1, &point("base"))), None));
+}
 
-    for event in
-        [Event::Dirty { boot_id: "boot-2".into() }, Event::Sealed { epoch: 1, held: 1, boot_id: "boot-2".into() }]
-    {
+#[test]
+fn lost_machine_without_ready_point_fails() {
+    let new_boot = || "boot-2".to_string();
+    for event in [
+        Event::NodeDead,
+        Event::Dirty { boot_id: new_boot() },
+        Event::Sealed { epoch: 1, held: 1, boot_id: new_boot() },
+    ] {
         let mut m = arming();
         assert_eq!(m.handle(ms(0), event), []);
-        assert_eq!(m.state(), State::Fencing);
+        assert_eq!((m.state(), m.deadline()), (State::Failed, None));
     }
+
+    // Базовая точка готова, но не подтверждена — поднимать всё ещё не из чего.
+    let mut m = arming();
+    m.handle(ms(0), sealed(1, 1));
+    m.handle(ms(0), ready(1, "base"));
+    m.handle(ms(0), Event::NodeDead);
+    assert_eq!(m.state(), State::Failed);
 }
 
 #[test]
@@ -191,7 +250,8 @@ fn refused_release_goes_on_and_rejected_machine_fails() {
 }
 
 /// Окружение отвечает на действия; ответы приходят в случайном порядке, повторяются, вызовы отказывают,
-/// heartbeat пропадает, машина иногда перезагружается.
+/// heartbeat пропадает, машина иногда перезагружается. Затем тихая фаза: всё доставляется, отказов нет — автомат
+/// обязан дойти до Idle, если не стоит в FENCING или FAILED.
 #[test]
 fn release_never_precedes_ready_and_confirmation() {
     let mut releases = 0;
@@ -201,11 +261,28 @@ fn release_never_precedes_ready_and_confirmation() {
         let (mut now, mut boot_id, mut silent) = (0, 1, false);
         let mut pool: Vec<Event> = Vec::new();
         let mut known = None;
+        // Готовые и подтверждённые точки, каждая с номером своей эпохи.
         let (mut ready_seen, mut confirmed) = (HashSet::new(), HashSet::new());
-        for _ in 0..600 {
+        // Доля проваленных точек — от 0 до 50% в зависимости от seed.
+        let failures = (seed % 6) as u32;
+        let mut settled = false;
+        for step in 0..1500 {
+            let quiet = step >= 600;
             now += rng.u64(0..30);
             let current = format!("boot-{boot_id}");
             let event = match rng.u32(0..100) {
+                _ if step == 600 => Event::HeartbeatBack,
+                _ if quiet && !pool.is_empty() => pool.swap_remove(rng.usize(..pool.len())),
+                _ if quiet => match m.deadline() {
+                    Some(at) => {
+                        now = now.max(at.as_millis() as u64);
+                        Event::Tick
+                    }
+                    None => {
+                        settled = true;
+                        break;
+                    }
+                },
                 0..8 => Event::Tick,
                 8..16 => Event::Dirty { boot_id: current },
                 16 => Event::HeartbeatLost,
@@ -223,16 +300,16 @@ fn release_never_precedes_ready_and_confirmation() {
             match &event {
                 Event::HeartbeatLost => silent = true,
                 Event::HeartbeatBack => silent = false,
-                Event::PointReady { epoch, .. } => drop(ready_seen.insert(*epoch)),
+                Event::PointReady { epoch, point } => drop(ready_seen.insert((*epoch, point.clone()))),
                 Event::Prepared { boot_id } => drop(known.get_or_insert_with(|| boot_id.clone())),
                 // Подтверждение — только после PointReady и с тем boot_id, что узнали на Prepare.
-                Event::Status { epoch, boot_id } if Some(boot_id) == known.as_ref() && ready_seen.contains(epoch) => {
-                    confirmed.insert(*epoch);
+                Event::Status { epoch, boot_id } if Some(boot_id) == known.as_ref() => {
+                    confirmed.extend(ready_seen.iter().filter(|(e, _)| e == epoch).cloned());
                 }
                 _ => {}
             }
             for action in m.handle(ms(now), event) {
-                if rng.u32(0..10) == 0 {
+                if !quiet && rng.u32(0..10) == 0 {
                     pool.push(Event::Failed(action.clone()));
                     continue;
                 }
@@ -243,15 +320,19 @@ fn release_never_precedes_ready_and_confirmation() {
                     Action::Capture { epoch, .. } => {
                         let point = point(&format!("p{epoch}-{}", rng.u32(..)));
                         pool.push(Event::Captured { epoch, point: point.clone() });
-                        pool.push(match rng.u32(0..10) {
-                            0 => Event::PointFailed { epoch, point },
-                            _ => Event::PointReady { epoch, point },
+                        pool.push(if !quiet && rng.u32(0..10) < failures {
+                            Event::PointFailed { epoch, point }
+                        } else {
+                            Event::PointReady { epoch, point }
                         });
                     }
                     Action::Status { epoch } => pool.push(Event::Status { epoch, boot_id }),
                     Action::Release { epoch, .. } => {
                         assert!(!silent, "seed {seed}: Release без heartbeat");
-                        assert!(confirmed.contains(&epoch), "seed {seed}: Release({epoch}) без подтверждения");
+                        assert!(
+                            confirmed.iter().any(|(e, _)| *e == epoch),
+                            "seed {seed}: Release({epoch}) без подтверждения"
+                        );
                         releases += 1;
                         pool.push(Event::Released { epoch });
                     }
@@ -260,9 +341,16 @@ fn release_never_precedes_ready_and_confirmation() {
                     }
                 }
             }
-            if let Some((epoch, _)) = m.e_last() {
-                assert!(confirmed.contains(&epoch), "seed {seed}: E_last={epoch} без подтверждения");
+            if let Some((epoch, point)) = m.e_last() {
+                let last = (epoch, point.clone());
+                assert!(confirmed.contains(&last), "seed {seed}: E_last={last:?} без подтверждения");
             }
+        }
+        assert!(settled, "seed {seed}: тихая фаза не кончилась");
+        if !matches!(m.state(), State::Fencing | State::Failed) {
+            // Из Idle новый Dirty открывает окно; застрявшая эпоха срока не даст.
+            m.handle(ms(now), Event::Dirty { boot_id: format!("boot-{boot_id}") });
+            assert!(m.deadline().is_some() || m.state() == State::Fencing, "seed {seed}: застрял, {m:?}");
         }
     }
     assert!(releases > 5000, "тест пустой: {releases}");

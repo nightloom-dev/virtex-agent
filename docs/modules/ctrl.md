@@ -21,10 +21,12 @@ fencing, failover, удаление старых точек, метрики и �
 
 - шлёт `Tick`, когда наступил `deadline()` (первый — сразу);
 - на отказ или тайм-аут вызова отвечает `Failed(действие)`; отказ `Release` с `FAILED_PRECONDITION` — `ReleaseRefused`;
-- пропуск трёх heartbeat и возврат переводит в `HeartbeatLost` и `HeartbeatBack`;
+- пропуск трёх heartbeat и возврат переводит в `HeartbeatLost` и `HeartbeatBack`; `HeartbeatBack` шлёт и тогда, когда
+  агент ответил по запасному пути (`Inside/Call`) с тем же `boot_id` (ADR-0013);
 - `Capture` повторяется с теми же `term` и `epoch`: прежде чем снимать, искать точку с этими метками.
 
 Есть `ARMING`, `PROTECTED`, `SUSPECT`, `FAILED` и цикл эпох. `FENCING` — только вход: автомат в нём стоит.
+Смерть узла или новый `boot_id` ведут в `FENCING`, только если есть подтверждённая точка, иначе в `FAILED`.
 
 ## Зависит от
 
