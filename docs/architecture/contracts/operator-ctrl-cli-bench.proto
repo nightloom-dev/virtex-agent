@@ -1,0 +1,151 @@
+// Контракт оператора: lazarus-ctrl отвечает, cli, дашборд и bench спрашивают (ADR-0014). Тот же TLS-порт 7600, что у Link, но
+// свой токен оператора в authorization: Bearer; токен хоста сюда не подходит, и наоборот. Код — crates/contracts.
+//
+// Время — часы control-узла, микросекунды Unix. Числа и времена — то, что видел контроллер; потерял ли клиент запись, он не
+// знает, это решает bench по ответам клиентам.
+
+syntax = "proto3";
+package lazarus.v1;
+
+service Operator {
+  // Начать защиту. Отвечает, когда агент в машине ответил и держит вывод; базовая точка готовится дальше, конец —
+  // состояние PROTECTED. Повтор для той же машины — успех, другой standby — меняет резервный воркер.
+  // Отказы: нет машины — NOT_FOUND; не oci, не работает, агент молчит, standby негоден — FAILED_PRECONDITION с причиной.
+  rpc Protect(ProtectRequest) returns (ProtectAnswer);
+  rpc Status(UnitsRequest) returns (UnitsAnswer);
+  // Журнал: сначала то, что помнит контроллер после места after, потом, если follow, новое по мере появления.
+  rpc Events(EventsRequest) returns (stream Event);
+}
+
+message ProtectRequest {
+  string machine = 1;
+  string standby = 2;          // воркер, на котором поднимать после отказа
+}
+message ProtectAnswer { Unit unit = 1; }
+
+message UnitsRequest { string unit = 1; }   // пусто — все; можно id текущей машины
+message UnitsAnswer {
+  repeated Unit units = 1;
+  repeated Worker workers = 2;
+  string run = 3;              // запуск контроллера; сменился — журнал начат заново
+  uint64 now_us = 4;           // часы контроллера в момент ответа: по ним bench считает расхождение
+}
+
+enum State {                   // SPEC §3.5
+  STATE_UNSPECIFIED = 0;
+  STATE_ARMING = 1;
+  STATE_PROTECTED = 2;
+  STATE_COMPACTING = 3;
+  STATE_SUSPECT = 4;
+  STATE_FENCING = 5;
+  STATE_RESTORING = 6;
+  STATE_FAILED = 7;
+}
+
+message Unit {
+  string unit = 1;             // id первой защищённой машины, при failover не меняется
+  string machine = 2;          // машина сейчас
+  string name = 3;
+  State state = 4;
+  string worker = 5;
+  string standby = 6;
+  uint64 term = 7;
+  uint64 epoch = 8;            // последняя подтверждённая эпоха, E_last
+  string point = 9;            // её точка
+  uint32 chain = 10;           // точек в поколении после базовой, по счёту контроллера
+  uint32 generation = 11;      // поколений после полной компактификации
+  Window window = 12;          // открытое окно без гарантии; нет поля — окна нет
+  string alarm = 13;           // пусто — тревоги нет
+  Counters counters = 14;
+}
+message Window {
+  WindowKind kind = 1;
+  WindowReason reason = 2;
+  uint64 since_us = 3;
+}
+enum WindowKind {
+  WINDOW_KIND_UNSPECIFIED = 0;
+  WINDOW_KIND_GENERATION = 1;  // отказ откатывает к базовой точке
+  WINDOW_KIND_FULL = 2;        // полная компактификация: отказ теряет память
+}
+enum WindowReason {
+  WINDOW_REASON_UNSPECIFIED = 0;
+  WINDOW_REASON_EPOCHS = 1;    // поколение кончилось
+  WINDOW_REASON_IDLE = 2;      // простой
+}
+message Counters {             // с начала этого запуска контроллера
+  uint64 epochs = 1;           // подтверждённых
+  uint64 captures_refused = 2;
+  uint64 points_failed = 3;
+  uint64 packets_released = 4;
+  uint64 packets_dropped = 5;  // переполнение очереди, со слов агента
+  uint64 windows = 6;
+  uint64 window_us = 7;        // сумма длин закрытых окон
+  uint64 failovers = 8;
+}
+message Worker {
+  string name = 1;
+  bool alive = 2;              // со слов virtax
+  bool linked = 3;             // поток lazarus-host открыт
+  uint32 silent_ms = 4;        // сколько нет heartbeat
+}
+
+message EventsRequest {
+  uint64 after = 1;            // 0 — с начала журнала
+  bool follow = 2;
+  string run = 3;              // запуск, к которому относится after; другой — отдаём с начала
+}
+message Event {
+  uint64 at = 1;               // место в журнале запуска, с 1 без пропусков
+  uint64 time_us = 2;
+  string run = 3;
+  string unit = 4;
+  oneof what {
+    StateChanged state = 5;
+    EpochDone epoch = 6;
+    WindowOpened window_opened = 7;
+    WindowClosed window_closed = 8;
+    FailoverStep failover = 9;
+    PointFailed point_failed = 10;
+    Alarm alarm = 11;
+    Missed missed = 12;
+  }
+}
+message StateChanged { State from = 1; State to = 2; string why = 3; }
+message EpochDone {            // эпоха подтверждена и выпущена; длительности — по часам контроллера
+  uint64 term = 1;
+  uint64 epoch = 2;
+  uint32 packets = 3;
+  uint32 seal_us = 4;          // от Seal до ответа агента
+  uint32 capture_us = 5;       // от Capture до ответа API; паузу самой машины API не говорит
+  uint32 ready_us = 6;         // от ответа API до готовности точки
+  uint32 confirm_us = 7;       // сверка boot_id
+  uint32 release_us = 8;       // от Release до ответа агента
+  uint32 chain = 9;
+  bool base = 10;              // точка стала базовой
+}
+message WindowOpened {         // записано до удаления первой точки
+  WindowKind kind = 1;
+  WindowReason reason = 2;
+  uint64 base_epoch = 3;       // куда откатит отказ; 0 — некуда
+}
+message WindowClosed { WindowKind kind = 1; uint64 base_epoch = 2; }   // новая базовая точка подтверждена
+message FailoverStep {
+  enum Step {
+    STEP_UNSPECIFIED = 0;
+    STEP_VERDICT = 1;          // узел dead или у машины другой boot_id
+    STEP_FENCED = 2;           // старая машина удалена
+    STEP_DISKS = 3;            // копии дисков готовы
+    STEP_CREATED = 4;          // Create принят
+    STEP_RUNNING = 5;          // агент новой машины ответил
+    STEP_PORTS = 6;            // порты переведены
+    STEP_PROMOTED = 7;         // удержанное выпущено
+  }
+  Step step = 1;
+  uint64 term = 2;
+  uint64 epoch = 3;            // E_last
+  string machine = 4;          // новая машина, с шага CREATED
+}
+message PointFailed { uint64 epoch = 1; string point = 2; string why = 3; }
+message Alarm  { string text = 1; bool raised = 2; }                   // raised = false — снята
+message Missed { uint64 first = 1; }   // журнал старше first уже вытеснен
