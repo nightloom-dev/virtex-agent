@@ -9,6 +9,8 @@
    На этом сервере: `sudo ip addr add <адрес>/32 dev <интерфейс>`; после перезагрузки адрес пропадёт, если не
    записать его в настройку сети. Воркеры должны до него доходить (на GCP это alias IP range, см.
    docs.virtax.dev, install/google-cloud).
+   `LAZARUS_INGRESS_IF` — интерфейс, на котором стоит `LAZARUS_PUBLIC_ADDRESS`: без него публичные порты выделяются, но
+   не отвечают.
 2. `just first-day` — узлы: ssh, `sudo` без пароля, systemd; на воркерах ядро 6.17+, `/dev/kvm` и списки пакетов
    apt. На воркерах GCP ещё выставить `net.ipv4.conf.all.rp_filter = 2`.
 3. `just secrets`.
