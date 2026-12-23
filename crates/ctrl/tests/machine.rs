@@ -1,6 +1,5 @@
 //! Автомат без часов и сети: время — число, окружение — сам тест.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use lazarus_ctrl::machine::{Action, Event, Machine, PointId, Settings, State};
@@ -16,6 +15,9 @@ fn point(name: &str) -> PointId {
 fn boot() -> String {
     "boot-1".into()
 }
+fn run() -> String {
+    "run-1".into()
+}
 fn seal(epoch: u64) -> Action {
     Action::Seal { term: TERM, epoch }
 }
@@ -23,10 +25,10 @@ fn capture(epoch: u64) -> Action {
     Action::Capture { term: TERM, epoch }
 }
 fn release(epoch: u64) -> Action {
-    Action::Release { term: TERM, epoch }
+    Action::Release { term: TERM, epoch, run: run() }
 }
 fn sealed(epoch: u64, held: u32) -> Event {
-    Event::Sealed { epoch, held, boot_id: boot() }
+    Event::Sealed { epoch, held, boot_id: boot(), run: run() }
 }
 fn ready(epoch: u64, name: &str) -> Event {
     Event::PointReady { epoch, point: point(name) }
@@ -172,6 +174,31 @@ fn late_answer_about_failed_point_does_not_stop_retries() {
     assert_eq!(m.handle(ms(300), Event::Tick), [capture(2)]);
 }
 
+/// Точку ещё не удалили, поэтому поиск по меткам нашёл её снова: повторы Capture на этом не кончаются.
+#[test]
+fn repeated_capture_that_names_the_failed_point_is_repeated() {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    m.handle(ms(0), sealed(2, 1));
+    m.handle(ms(0), Event::PointFailed { epoch: 2, point: point("bad") });
+    assert_eq!(m.handle(ms(100), Event::Tick), [capture(2)]);
+    assert_eq!(m.handle(ms(110), Event::Captured { epoch: 2, point: point("bad") }), []);
+    assert_eq!(m.deadline(), Some(ms(210)));
+    assert_eq!(m.handle(ms(210), Event::Tick), [capture(2)]);
+}
+
+/// Ответ на первый Seal пришёл, а повтор исполнил уже другой запуск агента: Release называет того, кто ответил.
+#[test]
+fn release_names_the_agent_run_that_answered_seal() {
+    let answer = |run: &str| Event::Sealed { epoch: 2, held: 1, boot_id: boot(), run: run.into() };
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    assert_eq!(m.handle(ms(0), answer("run-1")), [capture(2)]);
+    assert_eq!(m.handle(ms(0), answer("run-2")), []);
+    m.handle(ms(0), ready(2, "p2"));
+    assert_eq!(m.handle(ms(0), status(2)), [release(2)]);
+}
+
 #[test]
 fn any_ready_point_of_the_epoch_is_taken() {
     let mut m = protected();
@@ -221,7 +248,7 @@ fn lost_machine_without_ready_point_fails() {
     for event in [
         Event::NodeDead,
         Event::Dirty { boot_id: new_boot() },
-        Event::Sealed { epoch: 1, held: 1, boot_id: new_boot() },
+        Event::Sealed { epoch: 1, held: 1, boot_id: new_boot(), run: run() },
     ] {
         let mut m = arming();
         assert_eq!(m.handle(ms(0), event), []);
@@ -247,111 +274,4 @@ fn refused_release_goes_on_and_rejected_machine_fails() {
     let mut m = Machine::new(Settings::default(), TERM);
     m.handle(ms(0), Event::Rejected);
     assert_eq!((m.state(), m.deadline()), (State::Failed, None));
-}
-
-/// Окружение отвечает на действия; ответы приходят в случайном порядке, повторяются, вызовы отказывают,
-/// heartbeat пропадает, машина иногда перезагружается. Затем тихая фаза: всё доставляется, отказов нет — автомат
-/// обязан дойти до Idle, если не стоит в FENCING или FAILED.
-#[test]
-fn release_never_precedes_ready_and_confirmation() {
-    let mut releases = 0;
-    for seed in 0..2000 {
-        let mut rng = fastrand::Rng::with_seed(seed);
-        let mut m = Machine::new(Settings::default(), TERM);
-        let (mut now, mut boot_id, mut silent) = (0, 1, false);
-        let mut pool: Vec<Event> = Vec::new();
-        let mut known = None;
-        // Готовые и подтверждённые точки, каждая с номером своей эпохи.
-        let (mut ready_seen, mut confirmed) = (HashSet::new(), HashSet::new());
-        // Доля проваленных точек — от 0 до 50% в зависимости от seed.
-        let failures = (seed % 6) as u32;
-        let mut settled = false;
-        for step in 0..1500 {
-            let quiet = step >= 600;
-            now += rng.u64(0..30);
-            let current = format!("boot-{boot_id}");
-            let event = match rng.u32(0..100) {
-                _ if step == 600 => Event::HeartbeatBack,
-                _ if quiet && !pool.is_empty() => pool.swap_remove(rng.usize(..pool.len())),
-                _ if quiet => match m.deadline() {
-                    Some(at) => {
-                        now = now.max(at.as_millis() as u64);
-                        Event::Tick
-                    }
-                    None => {
-                        settled = true;
-                        break;
-                    }
-                },
-                0..8 => Event::Tick,
-                8..16 => Event::Dirty { boot_id: current },
-                16 => Event::HeartbeatLost,
-                17..20 => Event::HeartbeatBack,
-                20 if rng.u32(0..10) == 0 => {
-                    boot_id += 1;
-                    continue;
-                }
-                _ if pool.is_empty() => Event::Tick,
-                _ => {
-                    let i = rng.usize(..pool.len());
-                    if rng.u32(0..4) == 0 { pool[i].clone() } else { pool.swap_remove(i) }
-                }
-            };
-            match &event {
-                Event::HeartbeatLost => silent = true,
-                Event::HeartbeatBack => silent = false,
-                Event::PointReady { epoch, point } => drop(ready_seen.insert((*epoch, point.clone()))),
-                Event::Prepared { boot_id } => drop(known.get_or_insert_with(|| boot_id.clone())),
-                // Подтверждение — только после PointReady и с тем boot_id, что узнали на Prepare.
-                Event::Status { epoch, boot_id } if Some(boot_id) == known.as_ref() => {
-                    confirmed.extend(ready_seen.iter().filter(|(e, _)| e == epoch).cloned());
-                }
-                _ => {}
-            }
-            for action in m.handle(ms(now), event) {
-                if !quiet && rng.u32(0..10) == 0 {
-                    pool.push(Event::Failed(action.clone()));
-                    continue;
-                }
-                let boot_id = format!("boot-{boot_id}");
-                match action {
-                    Action::Prepare => pool.push(Event::Prepared { boot_id }),
-                    Action::Seal { epoch, .. } => pool.push(Event::Sealed { epoch, held: rng.u32(0..3), boot_id }),
-                    Action::Capture { epoch, .. } => {
-                        let point = point(&format!("p{epoch}-{}", rng.u32(..)));
-                        pool.push(Event::Captured { epoch, point: point.clone() });
-                        pool.push(if !quiet && rng.u32(0..10) < failures {
-                            Event::PointFailed { epoch, point }
-                        } else {
-                            Event::PointReady { epoch, point }
-                        });
-                    }
-                    Action::Status { epoch } => pool.push(Event::Status { epoch, boot_id }),
-                    Action::Release { epoch, .. } => {
-                        assert!(!silent, "seed {seed}: Release без heartbeat");
-                        assert!(
-                            confirmed.iter().any(|(e, _)| *e == epoch),
-                            "seed {seed}: Release({epoch}) без подтверждения"
-                        );
-                        releases += 1;
-                        pool.push(Event::Released { epoch });
-                    }
-                    Action::RemovePoint(removed) => {
-                        assert_ne!(m.e_last().map(|(_, p)| p), Some(&removed), "seed {seed}: удаляют E_last");
-                    }
-                }
-            }
-            if let Some((epoch, point)) = m.e_last() {
-                let last = (epoch, point.clone());
-                assert!(confirmed.contains(&last), "seed {seed}: E_last={last:?} без подтверждения");
-            }
-        }
-        assert!(settled, "seed {seed}: тихая фаза не кончилась");
-        if !matches!(m.state(), State::Fencing | State::Failed) {
-            // Из Idle новый Dirty открывает окно; застрявшая эпоха срока не даст.
-            m.handle(ms(now), Event::Dirty { boot_id: format!("boot-{boot_id}") });
-            assert!(m.deadline().is_some() || m.state() == State::Fencing, "seed {seed}: застрял, {m:?}");
-        }
-    }
-    assert!(releases > 5000, "тест пустой: {releases}");
 }

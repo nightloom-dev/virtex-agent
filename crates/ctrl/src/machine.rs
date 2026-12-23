@@ -1,4 +1,4 @@
-//! Автомат одной защищаемой машины (SPEC §3.5, ADR-0004, ADR-0013): «состояние + событие + время → состояние +
+//! Автомат одной защищаемой машины (SPEC §3.5, ADR-0004, ADR-0013, ADR-0016): «состояние + событие + время → состояние +
 //! действия». Ни часов, ни сети: время даёт вызывающий, действия он выполняет сам и отвечает событиями. События могут
 //! приходить с опозданием, не по порядку и повторно: то, что не относится к текущему шагу, автомат пропускает.
 
@@ -55,6 +55,8 @@ pub enum Action {
     Release {
         term: u64,
         epoch: u64,
+        /// Запуск агента, который запечатал эпоху: другой её не выпустит (ADR-0016).
+        run: String,
     },
     RemovePoint(PointId),
 }
@@ -76,6 +78,7 @@ pub enum Event {
         epoch: u64,
         held: u32,
         boot_id: String,
+        run: String,
     },
     /// Capture принят.
     Captured {
@@ -97,7 +100,7 @@ pub enum Event {
     Released {
         epoch: u64,
     },
-    /// Release отклонён с FAILED_PRECONDITION: агент упал и эпохи не помнит, точка при этом годна (ADR-0013).
+    /// Release отклонён с FAILED_PRECONDITION: агент упал, это другой его запуск. Точка при этом годна (ADR-0013).
     ReleaseRefused {
         epoch: u64,
     },
@@ -130,6 +133,8 @@ pub struct Machine {
     /// Одна незавершённая эпоха: шаг у машины один.
     step: Step,
     boot_id: Option<String>,
+    /// Кто запечатал текущую эпоху.
+    run: String,
     base: Option<PointId>,
     last: Option<(u64, PointId)>,
     /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
@@ -152,6 +157,7 @@ impl Machine {
             epoch: 0,
             step: Step::Prepare,
             boot_id: None,
+            run: String::new(),
             base: None,
             last: None,
             dirty: None,
@@ -212,8 +218,9 @@ impl Machine {
                     _ => drop(self.dirty.get_or_insert(now)),
                 }
             }
-            Event::Sealed { epoch, held, boot_id } => {
+            Event::Sealed { epoch, held, boot_id, run } => {
                 if !self.rebooted(&boot_id) && matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
+                    self.run = run;
                     // Базовая точка нужна и при пустой очереди; пустая эпоха в цикле закрывается без снимка.
                     return if held == 0 && self.base.is_some() {
                         self.next_epoch(now)
@@ -223,9 +230,12 @@ impl Machine {
                 }
             }
             Event::Captured { epoch, point } => {
-                let current = matches!(self.step, Step::Capture { epoch: e } if e == epoch);
-                if current && !self.failed_points.contains(&point) {
-                    return self.go(Step::Ready { epoch, point });
+                if matches!(self.step, Step::Capture { epoch: e } if e == epoch) {
+                    if !self.failed_points.contains(&point) {
+                        return self.go(Step::Ready { epoch, point });
+                    }
+                    // Названа уже проваленная точка: снимка нет, а этот вызов закончен — нужен следующий.
+                    self.retry_at.get_or_insert(now + self.settings.retry);
                 }
             }
             // PointReady может обогнать ответ Capture. Годится любая точка эпохи, и не та, что назвал Capture: все сняты
@@ -327,7 +337,7 @@ impl Machine {
             Step::Seal { epoch } => Some(Action::Seal { term, epoch }),
             Step::Capture { epoch } => Some(Action::Capture { term, epoch }),
             Step::Confirm { epoch, .. } => Some(Action::Status { epoch }),
-            Step::Release { epoch, .. } if !self.silent => Some(Action::Release { term, epoch }),
+            Step::Release { epoch, .. } if !self.silent => Some(Action::Release { term, epoch, run: self.run.clone() }),
             _ => None,
         }
     }
