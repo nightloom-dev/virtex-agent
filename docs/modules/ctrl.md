@@ -3,7 +3,7 @@
 - Пути: `crates/ctrl/`
 - Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`, `operator-ctrl-cli-bench.proto`
 - Связанные ADR: ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0012, ADR-0013,
-  ADR-0014
+  ADR-0014, ADR-0016
 
 ## Назначение
 
@@ -14,6 +14,23 @@ fencing, failover, удаление старых точек, метрики и �
 
 - Сервер потока `Link` для `lazarus-host`.
 - Сервер `Operator` для `cli` и `bench` на том же порту 7600, со своим токеном (ADR-0014).
+
+### Автомат — `lazarus_ctrl::machine`
+
+`Machine::handle(now, Event) -> Vec<Action>`, один экземпляр на защищаемую машину, без ввода-вывода. Исполнитель:
+
+- шлёт `Tick`, когда наступил `deadline()` (первый — сразу);
+- на отказ или тайм-аут вызова отвечает `Failed(действие)`; отказ `Release` с `FAILED_PRECONDITION` — `ReleaseRefused`;
+- `run` из `SealAnswer` кладёт в `Sealed`; `Release` несёт его обратно агенту (ADR-0016);
+- пропуск трёх heartbeat и возврат переводит в `HeartbeatLost` и `HeartbeatBack`; `HeartbeatBack` шлёт и тогда, когда
+  агент ответил по запасному пути (`Inside/Call`) с тем же `boot_id` (ADR-0013);
+- `Capture` повторяется с теми же `term` и `epoch`: прежде чем снимать, искать точку с этими метками, кроме проваленных;
+- `PointReady` и `PointFailed` шлёт по **каждой** точке с метками текущих `term` и `epoch`, а не только по названной в
+  `Captured`: автомат берёт первую готовую. Нашёл по меткам точку, которая уже готова, — `PointReady` сразу после
+  `Captured`. Пропустить нельзя: срока у ожидания готовности нет.
+
+Есть `ARMING`, `PROTECTED`, `SUSPECT`, `FAILED` и цикл эпох. `FENCING` — только вход: автомат в нём стоит.
+Смерть узла или новый `boot_id` ведут в `FENCING`, только если есть подтверждённая точка, иначе в `FAILED`.
 
 ## Зависит от
 
