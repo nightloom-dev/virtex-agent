@@ -338,7 +338,15 @@ async fn every_call_reaches_its_method() {
 
     let mut guard = l::guard_client::GuardClient::with_interceptor(channel.clone(), note.clone());
     assert_eq!(guard.seal(l::SealRequest { term: 1, epoch: 5 }).await.unwrap().into_inner().held, 5);
-    assert_eq!(guard.release(l::ReleaseRequest { term: 1, epoch: 6, ..Default::default() }).await.unwrap().into_inner().released, 6);
+    assert_eq!(
+        guard
+            .release(l::ReleaseRequest { term: 1, epoch: 6, ..Default::default() })
+            .await
+            .unwrap()
+            .into_inner()
+            .released,
+        6
+    );
     let refused = guard.promote(l::PromoteRequest { term: 2, epoch: 7 }).await.unwrap_err();
     assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, "эпоха 7"));
     assert_eq!(guard.status(l::StatusRequest {}).await.unwrap().into_inner().sealed, 4);
