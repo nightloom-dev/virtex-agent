@@ -53,6 +53,12 @@ name = "secrets"
 run = "if command -v gitleaks >/dev/null; then gitleaks git --no-banner --redact --log-opts=\"${LONGHAUL_BASE_SHA:+$LONGHAUL_BASE_SHA..}HEAD\" .; else echo 'longhaul:skip gitleaks не установлен'; fi"
 fast = true
 
+# Скрипты стенда и e2e запускают руками, поэтому ошибку в них ловим здесь. Чистая ветка без скриптов — зелёная.
+[[step]]
+name = "shell"
+run = "files=$(git ls-files 'deploy/*.sh' 'e2e/*.sh'); [ -n \"$files\" ] || exit 0; if command -v shellcheck >/dev/null; then shellcheck -x $files; else echo 'longhaul:skip shellcheck не установлен'; fi"
+fast = true
+
 [test_count]
 # База считается во временной worktree со своим target/ в $LONGHAUL_CACHE: общий с основным checkout
 # target/ даёт cargo устаревшие бинарники (свежесть по mtime, путь не учитывается).
