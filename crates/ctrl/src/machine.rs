@@ -227,22 +227,12 @@ impl Machine {
             }
             // PointReady может обогнать ответ Capture.
             Event::PointReady { epoch, point } => {
-                let current = match &self.step {
-                    Step::Capture { epoch: e } => *e == epoch,
-                    Step::Ready { epoch: e, point: p } => *e == epoch && *p == point,
-                    _ => false,
-                };
-                if current {
+                if self.awaits(epoch, &point) {
                     return self.go(Step::Confirm { epoch, point });
                 }
             }
             Event::PointFailed { epoch, point } => {
-                let current = match &self.step {
-                    Step::Capture { epoch: e } => *e == epoch,
-                    Step::Ready { epoch: e, point: p } => *e == epoch && *p == point,
-                    _ => false,
-                };
-                if current && self.failed_point.as_ref() != Some(&point) {
+                if self.awaits(epoch, &point) && self.failed_point.as_ref() != Some(&point) {
                     self.failed_point = Some(point.clone());
                     self.step = Step::Capture { epoch };
                     self.retry_at = Some(now + self.settings.retry);
@@ -293,6 +283,15 @@ impl Machine {
             Event::Prepared { .. } | Event::Rejected => {}
         }
         Vec::new()
+    }
+
+    /// Ждёт ли текущий шаг готовности этой точки. Пока ответа Capture нет, годится любая точка эпохи.
+    fn awaits(&self, epoch: u64, point: &PointId) -> bool {
+        match &self.step {
+            Step::Capture { epoch: e } => *e == epoch,
+            Step::Ready { epoch: e, point: p } => *e == epoch && p == point,
+            _ => false,
+        }
     }
 
     /// Другой boot_id где угодно — машина перезагрузилась, памяти эпохи больше нет (ADR-0013).
