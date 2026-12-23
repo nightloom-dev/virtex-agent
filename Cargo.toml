@@ -52,7 +52,9 @@ fastrand = "2.5"
 # только dev: сертификаты в тестах TLS
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
-# P1, крейты появятся вместе с модулями: stateright (model), ratatui и crossterm (дашборд)
+# P1: модель протокола (ADR-0011) и дашборд; события клавиш — через ratatui::crossterm
+stateright = "0.31"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 
 [profile.release]
 strip = true
