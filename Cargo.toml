@@ -30,6 +30,7 @@ tower = { version = "0.5", features = ["util"] }
 virtax = { version = "=0.1.18", features = ["tool"] }
 virtax-control-api = "=0.1.18"
 virtax-cluster-proto = "=0.1.18"
+virtax-machine = "=0.1.18"
 
 # данные, команды, журнал
 serde = { version = "1", features = ["derive"] }
