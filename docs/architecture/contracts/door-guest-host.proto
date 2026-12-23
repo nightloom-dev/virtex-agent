@@ -1,0 +1,17 @@
+// Контракт «гость → хост»: lazarus-host отвечает на адресе из --listen, порт 7601; lazarus-guest звонит (ADR-0013).
+// Этот адрес и порт — единственное исключение из правила NFQUEUE. Код — crates/contracts.
+//
+// Кто звонит, хост узнаёт через Hosted.WhoIs по адресу источника, каждый раз заново: после failover тот же IP у другой
+// машины. Адрес не с этого воркера — PERMISSION_DENIED. Нет потока к контроллеру — UNAVAILABLE.
+
+syntax = "proto3";
+package lazarus.v1;
+
+service Door {
+  // Есть удержанные пакеты новее последней границы. Агент зовёт, как только такой появился, и повторяет раз в 200 мс, пока
+  // они не запечатаны.
+  rpc Dirty(DirtyRequest) returns (DirtyAnswer);
+}
+
+message DirtyRequest { uint32 held = 1; string boot_id = 2; }
+message DirtyAnswer  {}
