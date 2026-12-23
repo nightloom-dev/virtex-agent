@@ -96,7 +96,7 @@ impl State {
                     return Err(refusal::not_ready(not_ready::What::Point(point.id.clone())));
                 }
                 let shape = point.shape.clone().unwrap_or_default();
-                // Каждое устройство точки, кроме загрузочного, называют явно: тем же именем, того же вида, в той же сети.
+                // Каждое устройство точки, кроме загрузочного, называют явно: тем же именем и того же вида, сеть может быть другой.
                 for device in shape.devices.iter().filter_map(|d| d.kind.as_ref()) {
                     let name = name_of(device);
                     if name != "boot" && !asked.iter().filter_map(|d| d.kind.as_ref()).any(|d| lines_up(device, d)) {
@@ -206,7 +206,7 @@ fn devices(machine: &Placed) -> impl Iterator<Item = &Device> {
 fn lines_up(kept: &Device, given: &Device) -> bool {
     match (kept, given) {
         (Device::Block(kept), Device::Block(given)) => kept.name == given.name,
-        (Device::Net(kept), Device::Net(given)) => kept.name == given.name && kept.network == given.network,
+        (Device::Net(kept), Device::Net(given)) => kept.name == given.name,
         _ => false,
     }
 }
@@ -286,7 +286,7 @@ impl Machine for Api {
             tokio::time::sleep(delays.ready).await;
             world.change(|state| state.keep(&id));
         });
-        Ok(Response::new(point))
+        Ok(Response::new(crate::storage::public(&point)))
     }
 
     async fn egress(&self, request: Request<api::EgressRequest>) -> Result<Response<Placed>, Status> {

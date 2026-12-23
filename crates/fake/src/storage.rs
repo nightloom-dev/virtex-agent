@@ -145,7 +145,7 @@ impl State {
 }
 
 /// Точка, как её отдаёт API: без того, что внутри машины.
-fn public(point: &Point) -> Point {
+pub(crate) fn public(point: &Point) -> Point {
     Point { inside: None, ..point.clone() }
 }
 

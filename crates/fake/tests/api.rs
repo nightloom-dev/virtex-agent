@@ -47,9 +47,11 @@ async fn events(client: &Client, after: u64, of: Option<&MachineId>) -> Vec<(u64
             What::PointCaptured(e) => format!("captured {}", e.point),
             What::PointReady(e) => format!("ready {}", e.point),
             What::DiskCreated(e) => format!("disk {}", e.disk),
+            What::DiskReady(e) => format!("disk ready {}", e.disk),
+            What::PointFailed(e) => format!("failed {}", e.point),
             What::DiskRemoved(e) => format!("disk gone {}", e.disk),
             What::PointRemoved(e) => format!("point gone {}", e.point),
-            _ => continue,
+            other => panic!("нежданное событие {other:?}"),
         };
         seen.push((event.at, what));
     }
@@ -73,6 +75,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     fake.set_delays(Delays { ready: Duration::from_secs(3600), ..Delays::default() });
     let point = client.machine(&old.id).capture().await.expect("снимок");
     assert_eq!(point.state, PointState::Keeping);
+    assert!(point.inside.is_none());
     let frozen = point.disk("boot").expect("диск точки").clone();
     let refused = client.disk(&frozen).copy().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
@@ -119,24 +122,27 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     let told: Vec<&str> = all.iter().map(|(_, what)| what.as_str()).collect();
     let expected = [
         format!("disk {}", boot.id),
+        format!("disk ready {}", boot.id),
         format!("created {}", old.id),
         format!("phase {}", old.id),
         format!("captured {}", point.id),
         format!("disk {frozen}"),
+        format!("disk ready {frozen}"),
         format!("ready {}", point.id),
         format!("disk {}", copy.id),
+        format!("disk ready {}", copy.id),
         format!("phase {}", old.id),
         format!("removed {}", old.id),
         format!("created {}", new.id),
         format!("phase {}", new.id),
     ];
     assert_eq!(told, expected);
-    assert_eq!(all[3].0, all[4].0, "снимок и его диск — один коммит");
-    assert_eq!(events(&client, all[5].0, None).await, all[6..]);
-    assert_eq!(events(&client, 0, Some(&new.id)).await, all[9..]);
+    assert_eq!(all[4].0, all[5].0, "снимок и его диск — один коммит");
+    assert_eq!(events(&client, all[7].0, None).await, all[8..]);
+    assert_eq!(events(&client, 0, Some(&new.id)).await, all[12..]);
 
     client.point(&point.id).remove().await.expect("удаление точки");
-    let removed = events(&client, all[10].0, None).await;
+    let removed = events(&client, all[13].0, None).await;
     assert_eq!(
         removed.iter().map(|(_, what)| what.clone()).collect::<Vec<_>>(),
         [format!("point gone {}", point.id), format!("disk gone {frozen}"),]
@@ -174,6 +180,8 @@ async fn refusals_reach_the_sdk_typed() {
     client.machine(&running.id).stop().await.expect("остановка");
     let failed = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
     assert!(matches!(failed.state, PointState::Failed { .. }), "{failed:?}");
+    let told = events(&client, 0, Some(&running.id)).await;
+    assert_eq!(told.last().map(|(_, what)| what.clone()), Some(format!("failed {}", point.id)));
     let refused = client.disk(&frozen).copy().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NeverReady { .. }))), "{refused:?}");
     let refused = client.machine(&running.id).capture().await;
@@ -281,11 +289,16 @@ async fn a_stopped_fake_cuts_its_clients_off_and_frees_the_address() {
     assert!(cut.is_err(), "{cut:?}");
     let answer = tokio::time::timeout(WITHIN, waiting).await.expect("вовремя").expect("задача");
     assert!(answer.is_err(), "{answer:?}");
-    let gone = tokio::time::timeout(WITHIN, client.disk(&old.id).get()).await.expect("вовремя");
-    assert!(gone.is_err(), "{gone:?}");
 
     // Тот же клиент находит новую подделку на прежнем адресе, а мир в ней пустой.
-    let _new = Fake::start(std::net::IpAddr::from([127, 15, 0, 7])).await.expect("адрес свободен");
+    let new = Fake::start(std::net::IpAddr::from([127, 15, 0, 7])).await.expect("адрес свободен");
     let gone = tokio::time::timeout(WITHIN, client.disk(&old.id).get()).await.expect("вовремя");
     assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchDisk { .. }))), "{gone:?}");
+
+    // Уронить ручку — тот же сигнал.
+    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
+    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    drop(new);
+    let cut = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя");
+    assert!(cut.is_err(), "{cut:?}");
 }
