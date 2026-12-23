@@ -6,7 +6,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
-    /// Окно коалесцинга: от первого OutputDirty до Seal.
+    /// Окно коалесцинга: от первого OutputDirty до Seal. Dirty пришёл во время эпохи — Seal следующей не раньше её
+    /// конца, а если окно к тому времени вышло, то сразу.
     pub window: Duration,
     /// Пауза перед повтором отказавшего вызова. Значение по умолчанию — догадка, не замер.
     pub retry: Duration,
@@ -18,10 +19,11 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PointId(pub String);
 
 /// Состояния SPEC §3.5. В Compacting и Restoring автомат пока не входит, в Fencing входит и стоит.
+/// Fencing — только когда есть готовая подтверждённая точка, иначе вместо него Failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Arming,
@@ -130,12 +132,13 @@ pub struct Machine {
     boot_id: Option<String>,
     base: Option<PointId>,
     last: Option<(u64, PointId)>,
-    /// Был вывод, который текущая эпоха могла не захватить.
-    dirty: bool,
+    /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
+    dirty: Option<Duration>,
     silent: bool,
     halted: Option<State>,
     retry_at: Option<Duration>,
-    failed_point: Option<PointId>,
+    /// Все проваленные точки текущей эпохи: их ответы и отказы могут прийти в любом порядке.
+    failed_points: Vec<PointId>,
     removals: Vec<PointId>,
     remove_at: Option<Duration>,
 }
@@ -151,11 +154,11 @@ impl Machine {
             boot_id: None,
             base: None,
             last: None,
-            dirty: false,
+            dirty: None,
             silent: false,
             halted: None,
             retry_at: Some(Duration::ZERO),
-            failed_point: None,
+            failed_points: Vec::new(),
             removals: Vec::new(),
             remove_at: None,
         }
@@ -206,7 +209,7 @@ impl Machine {
                 match self.step {
                     Step::Idle => self.step = Step::Window { until: now + self.settings.window },
                     Step::Window { .. } => {}
-                    _ => self.dirty = true,
+                    _ => drop(self.dirty.get_or_insert(now)),
                 }
             }
             Event::Sealed { epoch, held, boot_id } => {
@@ -221,19 +224,26 @@ impl Machine {
             }
             Event::Captured { epoch, point } => {
                 let current = matches!(self.step, Step::Capture { epoch: e } if e == epoch);
-                if current && self.failed_point.as_ref() != Some(&point) {
+                if current && !self.failed_points.contains(&point) {
                     return self.go(Step::Ready { epoch, point });
                 }
             }
-            // PointReady может обогнать ответ Capture.
+            // PointReady может обогнать ответ Capture. Годится любая точка эпохи, и не та, что назвал Capture: все сняты
+            // после одного Seal, а второго PointReady о ней может не быть.
             Event::PointReady { epoch, point } => {
-                if self.awaits(epoch, &point) {
+                let current =
+                    matches!(self.step, Step::Capture { epoch: e } | Step::Ready { epoch: e, .. } if e == epoch);
+                if current && !self.failed_points.contains(&point) {
                     return self.go(Step::Confirm { epoch, point });
                 }
             }
             Event::PointFailed { epoch, point } => {
-                if self.awaits(epoch, &point) && self.failed_point.as_ref() != Some(&point) {
-                    self.failed_point = Some(point.clone());
+                if epoch != self.epoch || self.failed_points.contains(&point) {
+                    return Vec::new();
+                }
+                // Запоминаем и ту, что сейчас не ждём: ответ Capture о ней может прийти позже.
+                self.failed_points.push(point.clone());
+                if self.awaits(epoch, &point) {
                     self.step = Step::Capture { epoch };
                     self.retry_at = Some(now + self.settings.retry);
                     return vec![Action::RemovePoint(point)];
@@ -279,7 +289,7 @@ impl Machine {
                     return self.call().into_iter().collect();
                 }
             }
-            Event::NodeDead => self.halted = Some(State::Fencing),
+            Event::NodeDead => self.lose_machine(),
             Event::Prepared { .. } | Event::Rejected => {}
         }
         Vec::new()
@@ -298,9 +308,15 @@ impl Machine {
     fn rebooted(&mut self, boot_id: &str) -> bool {
         let rebooted = self.boot_id.as_deref().is_some_and(|known| known != boot_id);
         if rebooted {
-            self.halted = Some(State::Fencing);
+            self.lose_machine();
         }
         rebooted
+    }
+
+    /// Памяти машины больше нет. Поднимать есть из чего — FENCING; нет готовой точки — FAILED: FENCING удалил бы
+    /// единственную машину.
+    fn lose_machine(&mut self) {
+        self.halted = Some(if self.last.is_some() { State::Fencing } else { State::Failed });
     }
 
     /// Вызов текущего шага. В SUSPECT вызова Release нет.
@@ -324,14 +340,17 @@ impl Machine {
 
     fn seal(&mut self) -> Vec<Action> {
         self.epoch += 1;
-        self.dirty = false;
+        self.dirty = None;
+        self.failed_points.clear();
         self.go(Step::Seal { epoch: self.epoch })
     }
 
     fn next_epoch(&mut self, now: Duration) -> Vec<Action> {
-        let step = if self.dirty { Step::Window { until: now + self.settings.window } } else { Step::Idle };
-        self.dirty = false;
-        self.go(step)
+        match self.dirty.take().map(|first| first + self.settings.window) {
+            Some(until) if until <= now => self.seal(),
+            Some(until) => self.go(Step::Window { until }),
+            None => self.go(Step::Idle),
+        }
     }
 
     fn tick(&mut self, now: Duration) -> Vec<Action> {
