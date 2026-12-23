@@ -63,6 +63,13 @@ fn address(machine: &Machine) -> String {
     machine.shape.nets().next().and_then(|net| net.address.clone()).expect("у машины есть адрес")
 }
 
+/// Машина, которой до запуска ещё час.
+async fn unstarted(fake: &Fake, client: &Client) -> Machine {
+    let boot = disk(client).await;
+    fake.set_delays(Delays { start: HOUR, ..Delays::default() });
+    client.machines().create_oci(&boot.id, Size::default()).await.expect("машина")
+}
+
 /// Машина и её точка, которой до готовности ещё час.
 async fn keeping(fake: &Fake, client: &Client) -> (Machine, Point) {
     let running = machine(client).await;
@@ -303,9 +310,7 @@ async fn an_open_stream_hears_of_what_happens_next() {
 #[tokio::test]
 async fn create_answers_before_the_machine_runs() {
     let (fake, client) = start().await;
-    let boot = disk(&client).await;
-    fake.set_delays(Delays { start: HOUR, ..Delays::default() });
-    let made = client.machines().create_oci(&boot.id, Size::default()).await.expect("машина");
+    let made = unstarted(&fake, &client).await;
     assert_eq!(made.phase, Phase::Stopped);
     a_second_later().await;
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
@@ -378,9 +383,7 @@ async fn a_machine_runs_on_until_the_stop_gets_through() {
 #[tokio::test]
 async fn a_machine_stopped_before_it_started_never_runs() {
     let (fake, client) = start().await;
-    let boot = disk(&client).await;
-    fake.set_delays(Delays { start: HOUR, ..Delays::default() });
-    let made = client.machines().create_oci(&boot.id, Size::default()).await.expect("машина");
+    let made = unstarted(&fake, &client).await;
     client.machine(&made.id).stop().await.expect("остановка");
     an_hour_later().await;
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
