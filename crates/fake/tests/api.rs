@@ -5,11 +5,13 @@ use std::time::Duration;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use virtax::{
     Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, Error, Machine, MachineId, Missing, Net,
-    Phase, PointState, Size, Unavailable, UsesService,
+    Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
 };
 use virtax_control_api::cluster::{EventsRequest, event::What};
 
 const WITHIN: Duration = Duration::from_secs(20);
+
+type Events = tonic::Streaming<virtax_control_api::cluster::Event>;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -50,6 +52,25 @@ async fn machine(client: &Client) -> Machine {
 
 fn address(machine: &Machine) -> String {
     machine.shape.nets().next().and_then(|net| net.address.clone()).expect("у машины есть адрес")
+}
+
+/// Машина и её точка, которой до готовности ещё час.
+async fn keeping(fake: &Fake, client: &Client) -> (Machine, Point) {
+    let running = machine(client).await;
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let point = client.machine(&running.id).capture().await.expect("снимок");
+    (running, point)
+}
+
+/// Точка, когда она готова или провалена.
+async fn settled(client: &Client, point: &PointId) -> Point {
+    tokio::time::timeout(WITHIN, client.point(point).ready()).await.expect("вовремя").expect("точка")
+}
+
+/// Поток, который ждёт новых событий.
+async fn follow(client: &Client, after: Option<u64>) -> Events {
+    let request = EventsRequest { after, follow: Some(true), machine: None, node: None };
+    client.services().cluster.clone().events(request).await.expect("события").into_inner()
 }
 
 /// История событий с места `after`: номер и краткая запись.
@@ -99,7 +120,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
 
     an_hour_later().await;
-    let kept = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
+    let kept = settled(&client, &point.id).await;
     assert_eq!(kept.state, PointState::Ready);
 
     let copy = client.disk(&frozen).copy().wait().await.expect("копия диска точки");
@@ -197,7 +218,7 @@ async fn refusals_reach_the_sdk_typed() {
     let held = client.disk(&frozen).remove().await;
     assert!(matches!(held, Err(Error::Conflict(Conflict::DiskHeld { .. }))), "{held:?}");
     arrived(client.machine(&running.id).stop().wait()).await;
-    let failed = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
+    let failed = settled(&client, &point.id).await;
     assert!(matches!(failed.state, PointState::Failed { .. }), "{failed:?}");
     // Срок готовности прошёл: проваленная точка такой и остаётся.
     an_hour_later().await;
@@ -236,7 +257,7 @@ async fn the_rest_of_the_calls_answer() {
     assert_eq!(served.inside.map(|inside| inside.services.len()), Some(1));
 
     let point = client.machine(&other.id).capture().name("base").await.expect("снимок");
-    let point = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
+    let point = settled(&client, &point.id).await;
     assert_eq!((point.state.clone(), point.disks.len()), (PointState::Ready, 2));
     let listed = client.points().list().of(&other.id).await.expect("точки машины");
     assert_eq!(listed.len(), 1);
@@ -255,7 +276,7 @@ async fn the_rest_of_the_calls_answer() {
 }
 
 /// Следующее событие потока вовремя.
-async fn told(stream: &mut tonic::Streaming<virtax_control_api::cluster::Event>) -> What {
+async fn told(stream: &mut Events) -> What {
     let event = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя").expect("поток");
     event.expect("поток открыт").what.expect("событие с содержимым")
 }
@@ -264,8 +285,7 @@ async fn told(stream: &mut tonic::Streaming<virtax_control_api::cluster::Event>)
 async fn an_open_stream_hears_of_what_happens_next() {
     let (_fake, client) = start().await;
     let before = disk(&client).await;
-    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
-    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let mut stream = follow(&client, None).await;
     let after = disk(&client).await;
     let first = told(&mut stream).await;
     assert!(matches!(&first, What::DiskCreated(e) if e.disk == after.id.to_string()), "{first:?} после {before:?}");
@@ -333,13 +353,13 @@ async fn capture_answers_before_the_point_is_taken() {
     an_hour_later().await;
     assert_eq!(client.point(&point.id).get().await.expect("точка").state, PointState::Keeping);
     an_hour_later().await;
-    let kept = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя").expect("точка");
+    let kept = settled(&client, &point.id).await;
     assert_eq!(kept.state, PointState::Ready);
 
     // Остановка между ответом и снимком проваливает точку.
     let lost = client.machine(&running.id).capture().await.expect("снимок");
     client.machine(&running.id).stop().await.expect("остановка");
-    let failed = tokio::time::timeout(WITHIN, client.point(&lost.id).ready()).await.expect("вовремя").expect("точка");
+    let failed = settled(&client, &lost.id).await;
     assert!(matches!(failed.state, PointState::Failed { .. }), "{failed:?}");
 }
 
@@ -354,13 +374,10 @@ fn no_delay_is_zero_by_default() {
 #[tokio::test]
 async fn a_cut_client_goes_on_after_the_last_event_it_saw() {
     let (fake, client) = start().await;
-    let running = machine(&client).await;
-    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    let point = client.machine(&running.id).capture().await.expect("снимок");
+    let (running, point) = keeping(&fake, &client).await;
     let mut seen = events(&client, 0, None).await;
     let last = seen.last().expect("события были").0;
-    let request = EventsRequest { after: Some(last), follow: Some(true), machine: None, node: None };
-    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let mut stream = follow(&client, Some(last)).await;
 
     fake.cut();
     let cut = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя");
@@ -392,11 +409,8 @@ async fn a_stopped_fake_cuts_its_clients_off_and_frees_the_address() {
     let (fake, client) = start().await;
     let ip = fake.ip();
     let old = disk(&client).await;
-    let running = machine(&client).await;
-    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    let point = client.machine(&running.id).capture().await.expect("снимок");
-    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
-    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let (running, point) = keeping(&fake, &client).await;
+    let mut stream = follow(&client, None).await;
     let waiter = client.clone();
     let waiting = tokio::spawn(async move { waiter.point(&point.id).ready().await });
 
@@ -412,8 +426,7 @@ async fn a_stopped_fake_cuts_its_clients_off_and_frees_the_address() {
     assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchDisk { .. }))), "{gone:?}");
 
     // Уронить ручку — тот же сигнал.
-    let request = EventsRequest { after: None, follow: Some(true), machine: None, node: None };
-    let mut stream = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let mut stream = follow(&client, None).await;
     drop(new);
     let cut = tokio::time::timeout(WITHIN, stream.message()).await.expect("вовремя");
     assert!(cut.is_err(), "{cut:?}");
