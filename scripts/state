@@ -76,7 +76,10 @@ def export():
     with tempfile.TemporaryDirectory() as d:
         f = Path(d) / FILE
         bd("export", "--all", "-o", str(f))
-        return f.read_text() if f.is_file() else ""
+        rows = [json.loads(line) for line in (f.read_text() if f.is_file() else "").split("\n") if line.strip()]
+    for r in rows:  # bd puts the email of git config into `owner`; the repo may be public, nobody here reads the field
+        r.pop("owner", None)
+    return "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in rows)
 
 
 def take(tip):
