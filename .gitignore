@@ -19,3 +19,15 @@ __pycache__/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Стенд: ключи, адреса и состояние установщиков в репозиторий не попадают (ADR-0010)
+.virtax-state/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+cluster.toml
+stand.env
+*.pem
+*.key

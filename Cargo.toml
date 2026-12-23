@@ -4,8 +4,54 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.100"
 publish = false
 
 # Внутренние крейты подключаются как `contracts.workspace = true`. Внешние — только через deps.allow + ADR.
+# Версии всех внешних крейтов живут здесь (ADR-0012), модуль пишет `<крейт>.workspace = true`.
 [workspace.dependencies]
 contracts = { path = "crates/contracts" }
+# Только для [dev-dependencies] ctrl и host (ADR-0015).
+lazarus-fake-virtax = { path = "crates/fake" }
+
+# gRPC и рантайм
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
+tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
+tonic = { version = "0.14.11", features = ["tls-ring"] }
+tonic-prost = "0.14.11"
+tonic-prost-build = "0.14.11"
+prost = "0.14.6"
+prost-types = "0.14.6"
+protox = "0.10"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
+
+# virtax: версия ровно 0.1.18 (ADR-0008)
+virtax = { version = "=0.1.18", features = ["tool"] }
+virtax-control-api = "=0.1.18"
+virtax-cluster-proto = "=0.1.18"
+
+# данные, команды, журнал
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+clap = { version = "4.6", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+# ядро и сокеты
+libc = "0.2"
+socket2 = "0.6"
+
+# bench
+tokio-postgres = "0.7"
+fastrand = "2.5"
+
+# только dev: сертификаты в тестах TLS
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+# P1, крейты появятся вместе с модулями: stateright (model), ratatui и crossterm (дашборд)
+
+[profile.release]
+strip = true

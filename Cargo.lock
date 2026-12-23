@@ -9,3 +9,27 @@ version = "0.0.0"
 [[package]]
 name = "contracts"
 version = "0.0.0"
+
+[[package]]
+name = "lazarus-bench"
+version = "0.0.0"
+
+[[package]]
+name = "lazarus-cli"
+version = "0.0.0"
+
+[[package]]
+name = "lazarus-ctrl"
+version = "0.0.0"
+
+[[package]]
+name = "lazarus-fake-virtax"
+version = "0.0.0"
+
+[[package]]
+name = "lazarus-guest"
+version = "0.0.0"
+
+[[package]]
+name = "lazarus-host"
+version = "0.0.0"

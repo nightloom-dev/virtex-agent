@@ -1,0 +1,5 @@
+[package]
+name = "lazarus-guest"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
