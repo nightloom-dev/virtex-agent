@@ -15,6 +15,17 @@ fencing, failover, удаление старых точек, метрики и �
 - Сервер потока `Link` для `lazarus-host`.
 - Сервер `Operator` для `cli` и `bench` на том же порту 7600, со своим токеном (ADR-0014).
 
+### Автомат — `lazarus_ctrl::machine`
+
+`Machine::handle(now, Event) -> Vec<Action>`, один экземпляр на защищаемую машину, без ввода-вывода. Исполнитель:
+
+- шлёт `Tick`, когда наступил `deadline()` (первый — сразу);
+- на отказ или тайм-аут вызова отвечает `Failed(действие)`; отказ `Release` с `FAILED_PRECONDITION` — `ReleaseRefused`;
+- пропуск трёх heartbeat и возврат переводит в `HeartbeatLost` и `HeartbeatBack`;
+- `Capture` повторяется с теми же `term` и `epoch`: прежде чем снимать, искать точку с этими метками.
+
+Есть `ARMING`, `PROTECTED`, `SUSPECT`, `FAILED` и цикл эпох. `FENCING` — только вход: автомат в нём стоит.
+
 ## Зависит от
 
 `contracts`, крейт `virtax` (Control API). Больше никто в проекте Control API не вызывает.
