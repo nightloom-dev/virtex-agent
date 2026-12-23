@@ -8,6 +8,7 @@ for node in $list; do
     var=LAZARUS_${node^^}_SSH
     need "$var"
 done
+[[ $LAZARUS_LAYOUT == single ]] || need LAZARUS_INGRESS_AT
 need_cmd ssh
 workers_list=$(workers)
 
@@ -17,6 +18,15 @@ for node in $list; do
     if [[ " $workers_list " == *" $node "* ]]; then
         printf '6.17\n%s\n' "$kernel" | sort -V -C || die "$node: ядро $kernel старше 6.17"
         ssh_node "$node" 'test -e /dev/kvm' || die "$node: нет /dev/kvm"
+        # Свежий облачный образ: без списков пакетов virtax-install откажет («apt has no lists of packages»).
+        ssh_node "$node" '! command -v apt-get >/dev/null || ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1' ||
+            die "$node: у apt нет списков пакетов, выполни там sudo apt-get update"
     fi
     echo "$node: годится, ядро $kernel"
 done
+
+if [[ $LAZARUS_LAYOUT == cluster ]]; then
+    addresses=$(ssh_node control 'ip -o -4 addr show')
+    [[ $addresses == *" $LAZARUS_INGRESS_AT/"* ]] ||
+        die "control: на карте нет LAZARUS_INGRESS_AT, выполни там sudo ip addr add <адрес>/32 dev <интерфейс>"
+fi

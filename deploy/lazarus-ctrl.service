@@ -2,6 +2,8 @@
 Description=lazarus-ctrl
 After=network-online.target virtax-control.service
 Wants=network-online.target
+# Перезапускать всегда: без этого после пяти быстрых падений systemd оставит юнит лежать.
+StartLimitIntervalSec=0
 
 [Service]
 User=lazarus

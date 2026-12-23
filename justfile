@@ -1,5 +1,7 @@
 set dotenv-load
 
+export LAZARUS_CA := env_var_or_default("LAZARUS_CA", justfile_directory() / ".lazarus-state/ca.pem")
+
 # список команд
 help:
     @just --list --unsorted

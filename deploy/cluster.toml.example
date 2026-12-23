@@ -21,8 +21,9 @@ outside = "${LAZARUS_OUTSIDE_IF}"
 
 # Пул — NVMe over TCP. Расход: каждая эпоха защиты занимает не меньше 64 МиБ на диск машины и не отдаёт их, пока
 # диск жив (A-37): при 4 эпохах в секунду около 15 ГиБ в минуту. Запас virtax — 5 %, но не меньше 64 ГиБ и не
-# больше половины пула. Размер namespace выбирает человек. Вместо target и nguid можно бакет:
-# [cluster.worker.storage.pools.data] со store = "gcs", bucket, prefix, size.
+# больше половины пула. Размер namespace выбирает человек. Вместо NVMe можно бакет: убрать отсюда
+# [cluster.worker.storage.target] и [cluster.worker.storage.pools.storage-1], у обоих воркеров —
+# [worker.storage.target], и добавить [cluster.worker.storage.pools.data] со store = "gcs", bucket, prefix, size.
 [cluster.worker.storage.target]
 paths = ["${LAZARUS_NVME_PATH}"]
 subsystem = "${LAZARUS_NVME_SUBSYSTEM}"
@@ -56,7 +57,9 @@ host_id = "${LAZARUS_WORKER2_HOST_ID}"
 [[ingress]]
 name = "ingress-0"
 ssh = "${LAZARUS_CONTROL_SSH}"
-at = "${LAZARUS_CONTROL_AT}"
+# Сервер тот же, что у ctl-0, а адрес нужен свой: оба узла занимают на нём порты 7401 и 7402. Установщик его на карту
+# не вешает: sudo ip addr add <адрес>/32 dev <интерфейс> (deploy/README.md).
+at = "${LAZARUS_INGRESS_AT}"
 addresses = ["${LAZARUS_PUBLIC_ADDRESS}"]
 
 # >>> services: подставляются только при `just install full` — нужны образы и секрет в хранилище
@@ -65,8 +68,8 @@ name = "lazarus-host"
 at = "10.64.255.201" # адрес из блока машин; меняешь [cluster] addresses — меняй и его
 image = "${LAZARUS_HOST_IMAGE}"
 command = ["/lazarus-host"]
-# Имена в config читает lazarus-host: адрес контроллера и CA, которому он верит.
-config = { ctrl = "https://${LAZARUS_CTRL}", ca = "${LAZARUS_CA_PEM}" }
+# Имена в config читает lazarus-host: адрес контроллера (на control-узле, виден с узлов) и CA, которому он верит.
+config = { ctrl = "https://${LAZARUS_CONTROL_AT}:7600", ca = "${LAZARUS_CA_PEM}" }
 variables = { LAZARUS_TOKEN = { store = "${LAZARUS_STORE_ID}", name = "host-token" } }
 
 [[cluster.guest_services]]

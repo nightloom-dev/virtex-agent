@@ -3,7 +3,13 @@
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "$0")/run/lib.sh"
 
-need LAZARUS_LAYOUT LAZARUS_CONTROL_SSH LAZARUS_CTRL_BIN VIRTAX_API VIRTAX_API_KEY
+need LAZARUS_LAYOUT LAZARUS_CONTROL_SSH LAZARUS_CONTROL_AT LAZARUS_CTRL_BIN VIRTAX_API_KEY
+# Один сервер: в Cluster/Nodes у воркера адрес, выданный установщиком, а не адрес сервера, и контроллеру нужна таблица.
+case $LAZARUS_LAYOUT in
+    single) worker_addrs=worker-0=$LAZARUS_CONTROL_AT ;;
+    cluster) worker_addrs= ;;
+    *) die "LAZARUS_LAYOUT: single или cluster, а не '$LAZARUS_LAYOUT'" ;;
+esac
 need_cmd ssh tar
 [[ -x $LAZARUS_CTRL_BIN ]] || die "LAZARUS_CTRL_BIN: нет исполняемого файла $LAZARUS_CTRL_BIN"
 for file in ctrl.pem ctrl.key host-token operator-token; do
@@ -17,7 +23,8 @@ cp "$LAZARUS_CTRL_BIN" "$stage/lazarus-ctrl"
 cp "$SECRETS/ctrl.pem" "$SECRETS/ctrl.key" "$ROOT/deploy/lazarus-ctrl.service" "$stage/"
 host=$(<"$SECRETS/host-token")
 operator=$(<"$SECRETS/operator-token")
-printf '%s\n' "VIRTAX_API=$VIRTAX_API" "VIRTAX_API_KEY=$VIRTAX_API_KEY" \
+# Контроллер ходит в API с control-узла: VIRTAX_API оператора (туннель, внешний адрес) оттуда не годится.
+printf '%s\n' "VIRTAX_API=$LAZARUS_CONTROL_AT" "LAZARUS_WORKER_ADDRS=$worker_addrs" "VIRTAX_API_KEY=$VIRTAX_API_KEY" \
     "LAZARUS_TLS_CERT=/etc/lazarus/ctrl.pem" "LAZARUS_TLS_KEY=/etc/lazarus/ctrl.key" \
     "LAZARUS_HOST_TOKEN=$host" "LAZARUS_OPERATOR_TOKEN=$operator" >"$stage/ctrl.env"
 

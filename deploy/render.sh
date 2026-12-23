@@ -24,6 +24,7 @@ else
     if [[ -z ${LAZARUS_STORE_ID:-} && -r $SECRETS/store-id ]]; then
         LAZARUS_STORE_ID=$(<"$SECRETS/store-id")
     fi
+    [[ -n ${LAZARUS_STORE_ID:-} ]] || die "нет LAZARUS_STORE_ID: сначала just virtax-secrets"
 fi
 
 # shellcheck disable=SC2016
