@@ -8,7 +8,7 @@ for node in $list; do
     var=LAZARUS_${node^^}_SSH
     need "$var"
 done
-[[ $LAZARUS_LAYOUT == single ]] || need LAZARUS_INGRESS_AT
+[[ $LAZARUS_LAYOUT == single ]] || need LAZARUS_INGRESS_AT LAZARUS_INGRESS_IF LAZARUS_PUBLIC_ADDRESS
 need_cmd ssh
 workers_list=$(workers)
 
@@ -29,4 +29,6 @@ if [[ $LAZARUS_LAYOUT == cluster ]]; then
     addresses=$(ssh_node control 'ip -o -4 addr show')
     [[ $addresses == *" $LAZARUS_INGRESS_AT/"* ]] ||
         die "control: на карте нет LAZARUS_INGRESS_AT, выполни там sudo ip addr add <адрес>/32 dev <интерфейс>"
+    grep -qF " $LAZARUS_PUBLIC_ADDRESS/" <<<"$(grep -E "^[0-9]+: $LAZARUS_INGRESS_IF " <<<"$addresses")" ||
+        die "control: на интерфейсе LAZARUS_INGRESS_IF нет адреса LAZARUS_PUBLIC_ADDRESS, публичные порты не заработают"
 fi

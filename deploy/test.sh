@@ -50,6 +50,9 @@ case $last in
     *'echo "ядро'*) [ -z "${STUB_NO_KVM:-}" ] || exit 1
         echo "ядро 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.example, время 12:34:56" ;;
     *apt-get*) [ -z "${STUB_NO_LISTS:-}" ] ;;
+    *'ip -o -4 addr'*) echo "2: eth0    inet 192.0.2.10/24 scope global eth0"
+        echo "3: eth1    inet 192.0.2.11/32 scope global eth1"
+        echo "3: eth1    inet 192.0.2.12/32 scope global eth1" ;;
 esac
 EOF
 chmod +x "$copy/stub/vx" "$copy/stub/ssh"
@@ -112,6 +115,11 @@ refuses "а не 0.1.18" STUB_RELEASE=0.1.17
 refuses "control: нет /dev/kvm" STUB_NO_KVM=1
 
 clean "${stubbed[@]}" "$copy/deploy/run/first-day.sh" >/dev/null || die "first-day не прошёл на годных узлах"
+cluster=(LAZARUS_LAYOUT=cluster LAZARUS_WORKER1_SSH=u@w1 LAZARUS_WORKER2_SSH=u@w2 LAZARUS_INGRESS_AT=192.0.2.11
+    LAZARUS_PUBLIC_ADDRESS=192.0.2.12)
+clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth1 "$copy/deploy/run/first-day.sh" >/dev/null ||
+    die "first-day не прошёл на годном кластере"
+fails_naming LAZARUS_INGRESS_IF "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth0 "$copy/deploy/run/first-day.sh"
 if out=$(clean "${stubbed[@]}" STUB_NO_LISTS=1 "$copy/deploy/run/first-day.sh" 2>&1); then die "first-day без списков apt"; fi
 [[ $out == *"apt-get update"* ]] || die "first-day не назвал команду: $out"
 
@@ -125,6 +133,7 @@ done
 # Выдуманные значения: адреса из блоков для документации.
 values=(LAZARUS_PUBLIC_ADDRESS=203.0.113.10 LAZARUS_OUTSIDE_IF=eth0 LAZARUS_DNS=192.0.2.53 LAZARUS_POOL_SIZE=200GiB
     LAZARUS_CONTROL_SSH=u@192.0.2.10 LAZARUS_CONTROL_AT=192.0.2.10 LAZARUS_INGRESS_AT=192.0.2.11
+    LAZARUS_INGRESS_IF=eth1
     LAZARUS_WORKER1_SSH=u@192.0.2.20 LAZARUS_WORKER1_AT=192.0.2.20
     LAZARUS_WORKER2_SSH=u@192.0.2.21 LAZARUS_WORKER2_AT=192.0.2.21
     LAZARUS_WORKER1_HOST_ID=00000000-0000-4000-8000-000000000001
@@ -154,9 +163,12 @@ for layout in single cluster; do
     for mode in base full; do
         clean "${values[@]}" LAZARUS_LAYOUT=$layout "$copy/deploy/install.sh" $mode --dry-run >"$copy/log" 2>&1 ||
             { cat "$copy/log" >&2; die "$layout $mode: установщик не принял файл"; }
-        python3 -I - "$copy/cluster.toml" "$dir/ca.pem" $mode <<'PY'
+        python3 -I - "$copy/cluster.toml" "$dir/ca.pem" $mode $layout <<'PY'
 import sys, tomllib
-cluster = tomllib.load(open(sys.argv[1], "rb"))["cluster"]
+file = tomllib.load(open(sys.argv[1], "rb"))
+cluster = file["cluster"]
+# Без edge порты молча не работают, а на одном сервере карту ingress настраивает сам установщик.
+assert file["ingress"][0].get("edge") == (["eth1"] if sys.argv[4] == "cluster" else None)
 if sys.argv[3] == "full":
     config = cluster["host_services"][0]["config"]
     assert config["ca"] == open(sys.argv[2]).read(), "CA исказился"

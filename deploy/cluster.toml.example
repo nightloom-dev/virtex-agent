@@ -61,6 +61,7 @@ ssh = "${LAZARUS_CONTROL_SSH}"
 # не вешает: sudo ip addr add <адрес>/32 dev <интерфейс> (deploy/README.md).
 at = "${LAZARUS_INGRESS_AT}"
 addresses = ["${LAZARUS_PUBLIC_ADDRESS}"]
+edge = ["${LAZARUS_INGRESS_IF}"] # без edge порты выделяются, но соединения не проходят: программы на карте нет
 
 # >>> services: подставляются только при `just install full` — нужны образы и секрет в хранилище
 [[cluster.host_services]]
