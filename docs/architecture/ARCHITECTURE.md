@@ -5,11 +5,11 @@
 
 ## Стек
 
-- Rust 2024, один воркспейс, `lazarus-guest` и `lazarus-host` — статические под musl.
-- Платформа — virtax `0.1.18` через Rust SDK `virtax` (ADR-0008). Своих правок в virtax нет.
-- Между своими процессами — gRPC, протокол `lazarus.v1` в `contracts/`. Крейты для gRPC, netlink, рантайма и TUI ещё не
-  выбраны: решение `lazarus-jnl`.
-- Внутри гостя — `iptables` (статический бинарь в образе) и `NFQUEUE`.
+- Rust 2024, один воркспейс, версия 1.100.1; `lazarus-guest` и `lazarus-host` — статические под musl (ADR-0012).
+- Платформа — virtax `0.1.18` через Rust SDK `virtax` (ADR-0008). Своих правок в virtax нет. Что о нём прочитано и что
+  проверено — `virtax-0.1.18.md`.
+- Между своими процессами — gRPC (`tonic`), протокол `lazarus.v1` в `contracts/`, рантайм `tokio` (ADR-0012).
+- Внутри гостя — `iptables-legacy` (статический бинарь в образе) и `NFQUEUE`; netlink — свой код на `libc` (ADR-0012).
 
 ## Модули
 

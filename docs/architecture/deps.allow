@@ -1,6 +1,38 @@
 # Разрешённые зависимости: <крейт> <ADR-NNNN>
 # verify сверяет манифесты (Cargo.toml) с этим списком; ADR-файл должен существовать.
 # Внутренние крейты (path / workspace = true) сюда не пишутся.
-# Только крейты, названные в ТЗ. gRPC, netlink, рантайм, TUI — отдельным ADR (решение лида в M0).
 virtax ADR-0008
 stateright ADR-0011
+# gRPC и рантайм
+tokio ADR-0012
+tokio-stream ADR-0012
+tonic ADR-0012
+tonic-prost ADR-0012
+tonic-prost-build ADR-0012
+prost ADR-0012
+prost-types ADR-0012
+protox ADR-0012
+hyper-util ADR-0012
+tower ADR-0012
+# proto virtax: типы, сокет воркера, серверные трейты подделки
+virtax-control-api ADR-0012
+virtax-cluster-proto ADR-0012
+# данные, команды, журнал
+serde ADR-0012
+serde_json ADR-0012
+toml ADR-0012
+clap ADR-0012
+tracing ADR-0012
+tracing-subscriber ADR-0012
+anyhow ADR-0012
+# ядро и сокеты: только guest (netlink), bench и ctrl (keepalive)
+libc ADR-0012
+socket2 ADR-0012
+# bench
+tokio-postgres ADR-0012
+fastrand ADR-0012
+# дашборд (P1)
+ratatui ADR-0012
+crossterm ADR-0012
+# только dev: сертификаты в тестах TLS
+rcgen ADR-0012
