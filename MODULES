@@ -8,6 +8,8 @@ ctrl    crates/ctrl/
 cli     crates/cli/
 bench   crates/bench/
 deploy  deploy/ justfile
+# подделка virtax для тестов ctrl и host — ADR-0015
+fake    crates/fake/
 # P1: крейт появится, когда возьмём в работу
 model   crates/model/
 edge    crates/edge/

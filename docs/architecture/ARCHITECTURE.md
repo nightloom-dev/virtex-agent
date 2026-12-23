@@ -21,6 +21,7 @@
 | `cli` | команда `lazarus`, дашборд (P1) | у оператора | P0 | `docs/modules/cli.md` |
 | `bench` | нагрузка и верификатор | отдельная машина с нагрузкой | P0 | `docs/modules/bench.md` |
 | `deploy` | кластер, образы, demo, bench, chaos, эксперименты | машина оператора | P0 | `docs/modules/deploy.md` |
+| `fake` | подделка virtax для тестов `ctrl` и `host` | `cargo test`, `e2e/sim.sh` | P0 | `docs/modules/fake.md` |
 | `model` | модель протокола | `cargo test` | P1 | `docs/modules/model.md` |
 | `edge` | прокси Redis и HTTP, журнал | ingress или control-узел | P1 | `docs/modules/edge.md` |
 
@@ -28,7 +29,8 @@
 
 ## Границы и контракты
 
-- Модули общаются только через `docs/architecture/contracts/` (в коде — `crates/contracts`), ADR-0003.
+- Модули общаются только через `docs/architecture/contracts/` (в коде — `crates/contracts`), ADR-0003. Исключение одно:
+  `ctrl` и `host` берут подделку `fake` в `[dev-dependencies]` (ADR-0015).
 - С Control API virtax говорит только `ctrl`; ключ есть только у него. `cli` и `bench` ходят через `ctrl`: gRPC `Operator`
   на том же порту 7600, что и поток хостов, со своим токеном (ADR-0007, ADR-0014).
   Скрипты `deploy/` пользуются `vx` с ключом оператора на его машине — это обслуживание стенда, а не часть системы.
