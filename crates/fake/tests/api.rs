@@ -374,7 +374,7 @@ fn no_delay_is_zero_by_default() {
 #[tokio::test]
 async fn a_cut_client_goes_on_after_the_last_event_it_saw() {
     let (fake, client) = start().await;
-    let (running, point) = keeping(&fake, &client).await;
+    let (_, point) = keeping(&fake, &client).await;
     let mut seen = events(&client, 0, None).await;
     let last = seen.last().expect("события были").0;
     let mut stream = follow(&client, Some(last)).await;
@@ -409,7 +409,7 @@ async fn a_stopped_fake_cuts_its_clients_off_and_frees_the_address() {
     let (fake, client) = start().await;
     let ip = fake.ip();
     let old = disk(&client).await;
-    let (running, point) = keeping(&fake, &client).await;
+    let (_, point) = keeping(&fake, &client).await;
     let mut stream = follow(&client, None).await;
     let waiter = client.clone();
     let waiting = tokio::spawn(async move { waiter.point(&point.id).ready().await });
