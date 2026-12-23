@@ -2,8 +2,8 @@
 //!
 //! Обвязка отдаёт сюда каждый `packet_id` в порядке очереди и вызовы `Guard`, а обратно получает verdict или код отказа.
 //! `packet_id` — u32 и переполняется, поэтому учёт номера не сравнивает и не вычитает: пакеты считаются по одному, а номер
-//! только запоминается как граница. Сравнение через перенос при пакетном verdict делает ядро (догадка: по крейтам virtax
-//! это не проверить, нужен живой прогон).
+//! только запоминается как граница. Сравнение через перенос при пакетном verdict делает ядро (`nfq_id_after`, сверено чтением
+//! `net/netfilter/nfnetlink_queue.c` v6.18; живым прогоном перенос не проверен).
 //!
 //! Перезапуск агента — это новый `Ledger`: удержанное ядро отбросило вместе с сокетом.
 
@@ -65,6 +65,9 @@ impl Ledger {
 
     /// Очередь или правило не держат вывод. Эпохи и незапечатанное забываются, `term` остаётся: пересозданная очередь
     /// нумерует пакеты заново, и старая граница выпустила бы новые незапечатанные.
+    ///
+    /// Очередь пересоздана — только новый `Ledger`: пакет старой очереди, отданный в `packet` после `fail`, станет
+    /// границей, под которую попадут новые номера. `armed` после `fail` годится лишь для той же очереди.
     pub fn fail(&mut self, reason: impl Into<String>) {
         self.epochs.clear();
         self.unsealed = Batch::default();
@@ -281,15 +284,20 @@ mod tests {
     fn failure_forgets_boundaries_of_the_old_queue() {
         let mut ledger = with(&[1]);
         ledger.seal(3, 1).unwrap();
+        ledger.release(3, 1).unwrap();
         ledger.packet(2);
+        ledger.seal(3, 2).unwrap();
+        ledger.packet(3);
         ledger.fail("очередь закрыта");
+        let status = ledger.status();
+        assert_eq!((status.term, status.sealed, status.released), (3, 2, 1));
         ledger.armed();
-        // Новая очередь нумерует пакеты снова с 1.
+        // Даже если номера начались снова с 1, старая граница их не выпускает.
         assert!(ledger.packet(1));
-        assert_eq!(ledger.release(3, 1), Err(Code::FailedPrecondition));
-        assert_eq!(ledger.promote(3, 1), Ok(NOTHING));
+        assert_eq!(ledger.release(3, 2), Err(Code::FailedPrecondition));
+        assert_eq!(ledger.promote(3, 2), Ok(NOTHING));
         assert_eq!(held(&ledger), (1, 1));
-        assert_eq!(ledger.seal(2, 2), Err(Code::Aborted));
+        assert_eq!(ledger.seal(2, 3), Err(Code::Aborted));
     }
 
     #[test]

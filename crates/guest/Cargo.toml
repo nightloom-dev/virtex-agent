@@ -6,4 +6,5 @@ publish.workspace = true
 
 [dependencies]
 contracts.workspace = true
+libc.workspace = true
 tonic.workspace = true
