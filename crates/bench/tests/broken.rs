@@ -65,6 +65,38 @@ fn two_primaries_appending_are_caught_on_both_sides() {
 }
 
 #[test]
+fn one_old_answer_is_one_stale_read_and_no_loss() {
+    let count = |ops: Vec<Op>| run(&seq(ops), &[], &[]).lost_acked(false);
+    let mut ops: Vec<Op> = (1..=100).map(|i| w(&i.to_string())).collect();
+    ops.extend([r("100"), r("1"), r("100")]);
+    assert_eq!(found(ops.clone()), [(Kind::StaleRead, "100".to_string())]);
+    assert_eq!(count(ops), 0);
+    // Новое значение прочитано только после старого, но записано до него: состояние тоже цело.
+    let late = vec![w("1"), w("2"), w("3"), r("1"), r("3")];
+    assert_eq!(found(late.clone()), [(Kind::StaleRead, "3".to_string())]);
+    assert_eq!(count(late), 0);
+    let two = vec![w("1"), w("2"), w("3"), r("3"), r("1"), r("3"), r("1"), r("3")];
+    assert_eq!(found(two.clone()), [(Kind::SplitBrain, "3".to_string())]);
+    assert_eq!(count(two), 0);
+}
+
+#[test]
+fn newer_value_written_after_the_loss_does_not_hide_it() {
+    let lost = |ops: Vec<Op>| {
+        let report = run(&seq(ops), &[], &[]);
+        let names: Vec<_> = report.violations.iter().map(|v| (v.kind, v.value.clone())).collect();
+        (names, report.lost_acked(false))
+    };
+    let (two, three) = ("2".to_string(), "3".to_string());
+    let (names, count) = lost(vec![w("1"), w("2"), r("1"), w("3"), r("3")]);
+    assert_eq!((names, count), (vec![(Kind::LostWrite, two.clone())], 1));
+    let (names, count) = lost(vec![w("1"), w("2"), w("3"), r("3"), r("1"), w("4"), r("4")]);
+    assert_eq!((names, count), (vec![(Kind::LostWrite, two.clone()), (Kind::Rollback, three.clone())], 2));
+    let (names, count) = lost(vec![w("1"), w("2"), w("3"), r("3"), r("1"), r("3"), r("1")]);
+    assert_eq!((names, count), (vec![(Kind::LostWrite, two), (Kind::SplitBrain, three)], 2));
+}
+
+#[test]
 fn value_of_a_failed_write_is_fabricated() {
     let h = [rec(w("1"), 1, 2, Outcome::Fail), rec(r("1"), 3, 4, Outcome::Ok)];
     assert_eq!(run(&h, &[], &[]).violations[0].kind, Kind::Fabricated);
@@ -100,6 +132,19 @@ fn unknown_write_once_seen_must_stay() {
 #[test]
 fn unread_acknowledged_writes_are_reported_as_unverified() {
     assert_eq!(run(&seq(vec![w("1"), r("1"), w("2")]), &[], &[]).unverified, 1);
+    assert_eq!(run(&seq(vec![Op::Fund(5)]), &[], &[]).unverified, 1);
+    assert_eq!(run(&seq(vec![Op::Fund(5), Op::Total(5)]), &[], &[]).unverified, 0);
+}
+
+#[test]
+fn acked_says_whether_the_client_got_an_answer() {
+    let mut twice = seq(vec![a("1"), l("1 1")]);
+    let mut swapped = seq(vec![a("1"), a("2"), l("2 1")]);
+    for h in [&mut twice, &mut swapped] {
+        assert!(run(h, &[], &[]).violations[0].acked);
+        h[0].outcome = Outcome::Unknown;
+    }
+    assert!(!run(&twice, &[], &[]).violations[0].acked);
 }
 
 #[test]
@@ -114,6 +159,9 @@ fn fault_surely_inside_a_window_goes_to_a_separate_line() {
         let report = run(&h, &[fault], &[window]);
         assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1), "{window:?}");
     }
+    // Окно открыто, а отказа не было: потеря сама по себе, извинять нечем.
+    let report = run(&h, &[], &[Window { from_us: 0, to_us: None }]);
+    assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1));
     // Второй возможный виновник вне окна — потеря не извиняется.
     let report = run(&h, &[fault, Fault { from_us: 20, to_us: 20 }], &[Window { from_us: 10, to_us: Some(20) }]);
     assert_eq!(report.lost_acked(false), 1);
@@ -211,6 +259,11 @@ fn key_not_read_after_the_last_fault_is_unverified() {
     assert_eq!(run(&h, &[at(17)], &[]).unverified, 1);
     h[2].outcome = Outcome::Ok;
     assert_eq!(run(&h, &[at(17)], &[]).unverified, 0);
+    // Чтение между отказами не в счёт: последний мог стереть и прочитанное.
+    assert_eq!(run(&h, &[at(17), at(28)], &[]).unverified, 1);
+    let sum = seq(vec![Op::Fund(5), Op::Total(5), Op::Total(5)]);
+    assert_eq!(run(&sum, &[at(17)], &[]).unverified, 0);
+    assert_eq!(run(&sum, &[at(17), at(28)], &[]).unverified, 1);
 }
 
 #[test]
