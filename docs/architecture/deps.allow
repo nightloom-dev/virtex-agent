@@ -17,7 +17,7 @@ tower ADR-0012
 # proto virtax: типы, сокет воркера, серверные трейты подделки
 virtax-control-api ADR-0012
 virtax-cluster-proto ADR-0012
-virtax-machine ADR-0012
+virtax-machine ADR-0015
 # данные, команды, журнал
 serde ADR-0012
 serde_json ADR-0012
