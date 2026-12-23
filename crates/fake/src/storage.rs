@@ -1,0 +1,235 @@
+//! `Disk` и `Point`.
+
+use tonic::{Request, Response, Status};
+use virtax_cluster_proto::Placed;
+use virtax_control_api::cluster::{self as events, event::What};
+use virtax_control_api::disk::{self as disks, disk_server::Disk as Disks};
+use virtax_control_api::point::{self as points, point_server::Point as Points};
+use virtax_machine::proto::{self as model, Disk, Point, not_ready};
+
+use crate::{Api, State, WORKERS, describe, matches, now, refusal};
+
+impl State {
+    fn disk(&self, id: &str) -> Result<&Disk, Status> {
+        self.disks.get(id).ok_or_else(|| refusal::no_disk(id))
+    }
+
+    fn point(&mut self, id: &str) -> Result<&mut Point, Status> {
+        self.points.get_mut(id).ok_or_else(|| refusal::no_point(id))
+    }
+
+    /// Новый диск, готовый сразу.
+    fn new_disk(&mut self, mut disk: Disk, described: Option<model::Described>) -> Disk {
+        describe(&mut disk.name, &mut disk.labels, &mut disk.tags, described);
+        (disk.id, disk.ready, disk.made) = (self.new_id("dsk"), true, now());
+        self.disks.insert(disk.id.clone(), disk.clone());
+        self.happen(What::DiskCreated(events::DiskCreated { disk: disk.id.clone() }));
+        self.happen(What::DiskReady(events::DiskReady { disk: disk.id.clone() }));
+        disk
+    }
+
+    fn copy(&mut self, request: disks::CopyRequest) -> Result<Disk, Status> {
+        let source = self.disk(&request.disk)?;
+        if let Some(why) = &source.failed {
+            return Err(refusal::never_ready(&source.id, why));
+        }
+        if !source.ready {
+            return Err(refusal::not_ready(not_ready::What::Disk(source.id.clone())));
+        }
+        let copy = Disk { frozen: false, ..source.clone() };
+        Ok(self.new_disk(copy, request.described))
+    }
+
+    fn remove_disk(&mut self, id: &str) -> Result<disks::RemoveAnswer, Status> {
+        self.disk(id)?;
+        if let Some(machine) = self.user(id) {
+            return Err(refusal::disk_in_use(id, machine));
+        }
+        if let Some(point) = self.points.values().find(|p| p.disks.iter().any(|d| d.disk == id)) {
+            return Err(refusal::disk_held(id, &point.id));
+        }
+        self.disks.remove(id);
+        self.happen(What::DiskRemoved(events::DiskRemoved { disk: id.to_owned() }));
+        Ok(disks::RemoveAnswer { removed: id.to_owned() })
+    }
+
+    /// Снимок: замороженные копии всех блоков и точка, которая ещё не готова.
+    pub(crate) fn capture(&mut self, machine: &Placed, described: Option<model::Described>) -> Point {
+        let mut point = Point {
+            id: self.new_id("pnt"),
+            of: machine.id.clone(),
+            shape: machine.shape.clone(),
+            labels: machine.labels.clone(),
+            tags: machine.tags.clone(),
+            inside: machine.inside.clone(),
+            made: now(),
+            ..Point::default()
+        };
+        describe(&mut point.name, &mut point.labels, &mut point.tags, described);
+        for device in machine.shape.iter().flat_map(|shape| &shape.devices) {
+            let Some(model::device::Kind::Block(block)) = &device.kind else { continue };
+            let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
+            let frozen = Disk { id: self.new_id("dsk"), frozen: true, ready: false, made: now(), ..source };
+            point.disks.push(model::PointDisk { name: block.name.clone(), disk: frozen.id.clone() });
+            self.disks.insert(frozen.id.clone(), frozen);
+        }
+        self.points.insert(point.id.clone(), point.clone());
+        self.happen(What::PointCaptured(events::PointCaptured { point: point.id.clone(), of: point.of.clone() }));
+        point
+    }
+
+    /// Точка записана в пул. Проваленная или удалённая остаётся как есть.
+    pub(crate) fn keep(&mut self, id: &str) {
+        let Some(point) = self.points.get_mut(id).filter(|p| p.failed.is_none()) else { return };
+        point.ready = true;
+        let (of, held) = (point.of.clone(), point.disks.clone());
+        for held in held {
+            if let Some(disk) = self.disks.get_mut(&held.disk) {
+                disk.ready = true;
+                self.happen(What::DiskReady(events::DiskReady { disk: held.disk }));
+            }
+        }
+        self.happen(What::PointReady(events::PointReady { point: id.to_owned(), of }));
+    }
+
+    /// Неготовые точки машины не станут готовыми никогда.
+    pub(crate) fn fail_points(&mut self, of: &str, why: &str) {
+        let mut failed = Vec::new();
+        for point in self.points.values_mut().filter(|p| p.of == of && !p.ready && p.failed.is_none()) {
+            point.failed = Some(why.to_owned());
+            for held in &point.disks {
+                if let Some(disk) = self.disks.get_mut(&held.disk) {
+                    disk.failed = Some(why.to_owned());
+                }
+            }
+            failed.push(point.id.clone());
+        }
+        for point in failed {
+            self.happen(What::PointFailed(events::PointFailed { point, of: of.to_owned(), why: why.to_owned() }));
+        }
+    }
+
+    fn pin(&mut self, id: &str, on: Vec<String>) -> Result<Point, Status> {
+        let point = self.point(id)?;
+        if let Some(why) = &point.failed {
+            return Err(refusal::point_failed(id, why));
+        }
+        if !point.ready {
+            return Err(refusal::not_ready(not_ready::What::Point(id.to_owned())));
+        }
+        let on = if on.is_empty() { WORKERS.map(str::to_owned).to_vec() } else { on };
+        let workers = u32::try_from(on.len()).unwrap_or(u32::MAX);
+        point.pinned = Some(model::Pinned { to: on.clone(), on, workers, waiting: None });
+        Ok(public(point))
+    }
+
+    fn remove_point(&mut self, id: &str) -> Result<points::RemoveAnswer, Status> {
+        let point = self.points.remove(id).ok_or_else(|| refusal::no_point(id))?;
+        for held in point.disks {
+            self.disks.remove(&held.disk);
+        }
+        self.happen(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));
+        Ok(points::RemoveAnswer { removed: id.to_owned() })
+    }
+}
+
+/// Точка, как её отдаёт API: без того, что внутри машины.
+fn public(point: &Point) -> Point {
+    Point { inside: None, ..point.clone() }
+}
+
+#[tonic::async_trait]
+impl Disks for Api {
+    async fn create(&self, request: Request<disks::CreateRequest>) -> Result<Response<Disk>, Status> {
+        let request = request.into_inner();
+        let disk = Disk { size: request.size, ..Disk::default() };
+        Ok(Response::new(self.0.change(|state| state.new_disk(disk, request.described))))
+    }
+
+    async fn from_image(&self, request: Request<disks::FromImageRequest>) -> Result<Response<Disk>, Status> {
+        let request = request.into_inner();
+        let name = request.image.rsplit('/').next().unwrap_or_default().split(':').next().unwrap_or_default();
+        let says = model::ImageSays {
+            command: vec![format!("/usr/bin/{name}")],
+            image: request.image.clone(),
+            ..model::ImageSays::default()
+        };
+        let disk = Disk { size: 1 << 30, says: Some(says), ..Disk::default() };
+        Ok(Response::new(self.0.change(|state| state.new_disk(disk, request.described))))
+    }
+
+    async fn copy(&self, request: Request<disks::CopyRequest>) -> Result<Response<Disk>, Status> {
+        self.0.change(|state| state.copy(request.into_inner())).map(Response::new)
+    }
+
+    async fn get(&self, request: Request<disks::GetRequest>) -> Result<Response<Disk>, Status> {
+        let disk = self.0.lock().disk(&request.into_inner().disk)?.clone();
+        Ok(Response::new(disk))
+    }
+
+    async fn ready(&self, request: Request<disks::ReadyRequest>) -> Result<Response<Disk>, Status> {
+        let id = request.into_inner().disk;
+        let settled = |state: &State| state.disk(&id).map(|d| (d.ready || d.failed.is_some()).then(|| d.clone()));
+        self.0.wait(settled).await.map(Response::new)
+    }
+
+    async fn remove(&self, request: Request<disks::RemoveRequest>) -> Result<Response<disks::RemoveAnswer>, Status> {
+        self.0.change(|state| state.remove_disk(&request.into_inner().disk)).map(Response::new)
+    }
+}
+
+#[tonic::async_trait]
+impl Points for Api {
+    async fn get(&self, request: Request<points::GetRequest>) -> Result<Response<Point>, Status> {
+        let point = public(self.0.lock().point(&request.into_inner().point)?);
+        Ok(Response::new(point))
+    }
+
+    async fn list(&self, request: Request<points::ListRequest>) -> Result<Response<points::ListAnswer>, Status> {
+        let asked = request.into_inner();
+        let state = self.0.lock();
+        let points = state.points.values().filter(|p| {
+            asked.of.as_ref().is_none_or(|of| p.of == *of)
+                && matches(asked.matching.as_ref(), &p.name, &p.labels, &p.tags)
+        });
+        Ok(Response::new(points::ListAnswer { points: points.map(public).collect() }))
+    }
+
+    async fn update(&self, request: Request<points::UpdateRequest>) -> Result<Response<Point>, Status> {
+        let request = request.into_inner();
+        let point = self.0.change(|state| {
+            let point = state.point(&request.point)?;
+            describe(&mut point.name, &mut point.labels, &mut point.tags, request.described);
+            Ok::<_, Status>(public(point))
+        })?;
+        Ok(Response::new(point))
+    }
+
+    async fn ready(&self, request: Request<points::ReadyRequest>) -> Result<Response<Point>, Status> {
+        let id = request.into_inner().point;
+        let settled = |state: &State| {
+            let point = state.points.get(&id).ok_or_else(|| refusal::no_point(&id))?;
+            Ok((point.ready || point.failed.is_some()).then(|| public(point)))
+        };
+        self.0.wait(settled).await.map(Response::new)
+    }
+
+    async fn pin(&self, request: Request<points::PinRequest>) -> Result<Response<Point>, Status> {
+        let request = request.into_inner();
+        self.0.change(|state| state.pin(&request.point, request.on)).map(Response::new)
+    }
+
+    async fn unpin(&self, request: Request<points::UnpinRequest>) -> Result<Response<Point>, Status> {
+        let id = request.into_inner().point;
+        let point = self.0.change(|state| {
+            let point = state.point(&id)?;
+            point.pinned = None;
+            Ok::<_, Status>(public(point))
+        })?;
+        Ok(Response::new(point))
+    }
+
+    async fn remove(&self, request: Request<points::RemoveRequest>) -> Result<Response<points::RemoveAnswer>, Status> {
+        self.0.change(|state| state.remove_point(&request.into_inner().point)).map(Response::new)
+    }
+}
