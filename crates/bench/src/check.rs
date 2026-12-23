@@ -35,15 +35,28 @@ pub struct Violation {
     pub value: String,
     /// Запись этого значения была подтверждена клиенту.
     pub acked: bool,
+    /// Подтверждённой записи нет в последнем чтении, которое обязано было её увидеть, как бы ни называлось нарушение.
+    pub lost: bool,
     /// Объясняется отказом внутри окна компактификации.
     pub in_window: bool,
+}
+
+/// Где отказ относительно окон. `Inside` и `Outside` — только если это верно при любой ошибке часов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Inside,
+    Outside,
+    Unclear,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     pub violations: Vec<Violation>,
-    /// Подтверждённые записи, после которых ключ ни разу не прочитан: про них отчёт ничего не говорит.
+    /// Подтверждённые записи, после которых или после последнего отказа ключ ни разу не прочитан: про их сохранность
+    /// отчёт ничего не говорит.
     pub unverified: usize,
+    /// Класс каждого отказа, в порядке `Failures::faults`.
+    pub faults: Vec<Class>,
 }
 
 impl Report {
@@ -54,7 +67,7 @@ impl Report {
 
     /// Потерянные подтверждённые записи вне окон или внутри.
     pub fn lost_acked(&self, window: bool) -> usize {
-        self.violations_in(window).filter(|v| v.acked && matches!(v.kind, Kind::LostWrite | Kind::Rollback)).count()
+        self.violations_in(window).filter(|v| v.lost).count()
     }
 }
 
@@ -94,16 +107,21 @@ pub struct Failures<'a> {
 }
 
 impl Failures<'_> {
-    /// Внутри окна — только если это так при любой ошибке часов.
-    pub fn inside(&self, f: Fault) -> bool {
+    fn class(&self, f: Fault) -> Class {
         let (first, last) = (f.from_us.saturating_add(self.offset.min_us), f.to_us.saturating_add(self.offset.max_us));
-        self.windows.iter().any(|w| w.from_us <= first && w.to_us.is_none_or(|to| last <= to))
+        if self.windows.iter().any(|w| w.from_us <= first && w.to_us.is_none_or(|to| last <= to)) {
+            Class::Inside
+        } else if self.windows.iter().all(|w| last < w.from_us || w.to_us.is_some_and(|to| to < first)) {
+            Class::Outside
+        } else {
+            Class::Unclear
+        }
     }
 
-    /// Потерю между `written` и `seen` извиняют, только если все возможные виновники — в окнах.
-    fn excused(&self, written: i64, seen: i64) -> bool {
-        let mut suspects = self.faults.iter().filter(|f| f.to_us >= written && f.from_us <= seen).peekable();
-        suspects.peek().is_some() && suspects.all(|f| self.inside(*f))
+    /// Потерю между `alive` и `gone` извиняют, только если все возможные виновники — в окнах.
+    fn excused(&self, alive: i64, gone: i64) -> bool {
+        let mut suspects = self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone).peekable();
+        suspects.peek().is_some() && suspects.all(|f| self.class(*f) == Class::Inside)
     }
 }
 
@@ -133,7 +151,8 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
         }
         keys.entry(&r.key).or_default().push(r);
     }
-    let mut report = Report::default();
+    let faults = failures.faults.iter().map(|f| failures.class(*f)).collect();
+    let mut report = Report { faults, ..Report::default() };
     for (key, ops) in keys {
         let family = |op: &Op| match op {
             Op::Write(_) | Op::Read(_) => 0,
@@ -145,7 +164,7 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
             return Err(format!("ключ {key}: смешаны разные виды операций"));
         }
         match first {
-            2 => check_sum(key, &ops, &mut report),
+            2 => check_sum(key, &ops, &mut report)?,
             f => check_values(key, &ops, f == 1, failures, &mut report)?,
         }
     }
@@ -153,19 +172,25 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
 }
 
 fn violation(kind: Kind, key: &str, value: &str) -> Violation {
-    Violation { kind, key: key.into(), value: value.into(), acked: false, in_window: false }
+    Violation { kind, key: key.into(), value: value.into(), acked: false, lost: false, in_window: false }
 }
 
-fn check_sum(key: &str, ops: &[&Record], report: &mut Report) {
-    let ok = || ops.iter().filter(|r| r.outcome == Outcome::Ok);
-    let funded = ok().find_map(|r| if let Op::Fund(sum) = r.op { Some(sum) } else { None });
-    for r in ok() {
+fn check_sum(key: &str, ops: &[&Record], report: &mut Report) -> Result<(), String> {
+    let mut funds = ops.iter().filter_map(|r| match r.op {
+        Op::Fund(sum) if r.outcome != Outcome::Fail => Some((sum, r.outcome)),
+        _ => None,
+    });
+    let (Some((funded, Outcome::Ok)), None) = (funds.next(), funds.next()) else {
+        return Err(format!("ключ {key}: нужно ровно одно подтверждённое начальное значение суммы"));
+    };
+    for r in ops.iter().filter(|r| r.outcome == Outcome::Ok) {
         if let Op::Total(sum) = r.op
-            && Some(sum) != funded
+            && sum != funded
         {
             report.violations.push(violation(Kind::SumMismatch, key, &sum.to_string()));
         }
     }
+    Ok(())
 }
 
 fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, report: &mut Report) -> Result<(), String> {
@@ -193,7 +218,9 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
     }
     reads.sort_by_key(|r| r.call);
     let last_read = reads.last().map_or(ALWAYS, |r| r.call);
-    report.unverified += writes.values().filter(|w| w.ack != NEVER && w.ack >= last_read).count();
+    // Ключ, не прочитанный после последнего отказа, не проверен целиком: отказ мог стереть и прочитанное раньше.
+    let unchecked = failures.faults.iter().map(|f| f.to_us).max().is_some_and(|end| last_read <= end);
+    report.unverified += writes.values().filter(|w| w.ack != NEVER && (unchecked || w.ack >= last_read)).count();
 
     // Убираем из чтений выдуманное и повторы; остальное отмечаем, кем и когда увидено.
     let mut bad: BTreeSet<(&str, bool)> = BTreeSet::new();
@@ -232,15 +259,6 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
     let mut facts: Vec<(&str, &Write)> =
         writes.iter().filter(|(_, w)| w.since != NEVER).map(|(v, w)| (*v, w)).collect();
     facts.sort_by_key(|(v, w)| (w.since, *v));
-    // Наибольший `last_call` среди первых n фактов: если он не позже нужного, перебирать нечего.
-    let latest: Vec<i64> = facts
-        .iter()
-        .scan(ALWAYS, |max, (_, w)| {
-            *max = w.last_call.max(*max);
-            Some(*max)
-        })
-        .collect();
-
     // Значение -> чтения, которые обязаны были его увидеть и не увидели.
     let mut missing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, read) in kept.iter().enumerate() {
@@ -251,12 +269,12 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
             Some(v) if !list => writes[v].since,
             _ => ALWAYS,
         };
-        if n == 0 || (!list && latest[n - 1] <= after) {
-            continue;
-        }
+        // Регистру интересны только появившиеся не раньше `after`: перебирать всё прошлое ключа незачем.
+        let older = &facts[..n];
+        let start = older.partition_point(|(_, w)| w.since < after);
         let present: HashSet<&str> = read.values.iter().copied().collect();
-        for (v, w) in &facts[..n] {
-            if !present.contains(v) && (list || (w.since >= after && w.last_call > after)) {
+        for (v, w) in &older[start..] {
+            if !present.contains(v) && (list || w.last_call > after) {
                 missing.entry(v).or_default().push(i);
             }
         }
@@ -275,14 +293,48 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         } else {
             Kind::StaleRead
         };
-        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && failures.excused(w.call, gone);
-        report.violations.push(Violation { acked: w.ack != NEVER, in_window, ..violation(kind, key, v) });
+        let acked = w.ack != NEVER;
+        // Вернулась — значит, есть чтение с ней, начатое после всех чтений без неё.
+        let lacked_until = lacking.iter().map(|&i| kept[i].ret).max().unwrap_or(NEVER);
+        let lost = acked && held.iter().all(|&i| kept[i].call <= lacked_until);
+        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && {
+            let first_lack = lacking.iter().map(|&i| kept[i].call).min().unwrap_or(NEVER);
+            failures.excused(last_alive(&writes, &kept, held, v, list, first_lack), gone)
+        };
+        report.violations.push(Violation { acked, lost, in_window, ..violation(kind, key, v) });
     }
 
     if list && let Some(value) = disorder(&writes, &kept, &missing) {
         report.violations.push(violation(Kind::NotLinearizable, key, value));
     }
     Ok(())
+}
+
+/// Не раньше этого момента потерялось значение `v`: вызов его записи или последнего чтения до `first_lack`, где ключ не
+/// старее её. Регистр не старее, если вернул это значение или записанное заведомо позже. Отказ, который запись пережила,
+/// в виновники не попадает.
+fn last_alive(
+    writes: &HashMap<&str, Write>,
+    reads: &[Read],
+    held: &[usize],
+    v: &str,
+    list: bool,
+    first_lack: i64,
+) -> i64 {
+    let w = &writes[v];
+    let own = held.iter().map(|&i| &reads[i]).filter(|r| r.ret < first_lack).map(|r| r.call);
+    let alive = own.fold(w.call, i64::max);
+    if list {
+        return alive;
+    }
+    // Чтения отсортированы по вызову: идём назад только до уже найденной границы.
+    let before = &reads[..reads.partition_point(|r| r.call < first_lack)];
+    before
+        .iter()
+        .rev()
+        .take_while(|r| r.call > alive)
+        .find(|r| r.ret < first_lack && r.values.first().is_some_and(|x| writes[x].call > w.since))
+        .map_or(alive, |r| r.call)
 }
 
 /// Порядок списка без уже названных пропаж: чтения — префиксы одного списка, и он не спорит с часами.

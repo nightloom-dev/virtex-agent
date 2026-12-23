@@ -1,6 +1,6 @@
 //! Заведомо сломанные истории пойманы и названы, правильные проходят, отказы в окнах — отдельно.
 
-use lazarus_bench::check::{Failures, Fault, Kind, Offset, Report, Window, check};
+use lazarus_bench::check::{Class, Failures, Fault, Kind, Offset, Report, Window, check};
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 
 fn rec(op: Op, call: i64, ret: i64, outcome: Outcome) -> Record {
@@ -49,13 +49,19 @@ fn every_broken_history_is_caught_and_named() {
         (vec![a("1"), l("1 1")], Kind::Duplicate, "1"),
         (vec![Op::Fund(100), Op::Total(100), Op::Total(90)], Kind::SumMismatch, "90"),
         (vec![w("1"), w("2"), r("2"), r("1"), r("2"), r("1")], Kind::SplitBrain, "2"),
-        (vec![a("1"), a("2"), l("1 2"), a("3"), l("1 3"), l("1 2"), l("1 3")], Kind::SplitBrain, "2"),
+        (vec![a("1"), a("2"), l("1 2"), l("1"), l("1 2"), l("1")], Kind::SplitBrain, "2"),
         (vec![a("1"), a("2"), l("2 1")], Kind::NotLinearizable, "1"),
     ];
     for (ops, kind, value) in cases {
         let got = found(ops.clone());
-        assert!(got.contains(&(kind, value.into())), "{ops:?}: ждали {kind:?} {value}, нашли {got:?}");
+        assert_eq!(got, [(kind, value.to_string())], "{ops:?}");
     }
+}
+
+#[test]
+fn two_primaries_appending_are_caught_on_both_sides() {
+    let got = found(vec![a("1"), a("2"), l("1 2"), a("3"), l("1 3"), l("1 2"), l("1 3")]);
+    assert_eq!(got, [(Kind::SplitBrain, "2".to_string()), (Kind::StaleRead, "3".to_string())]);
 }
 
 #[test]
@@ -114,10 +120,17 @@ fn fault_surely_inside_a_window_goes_to_a_separate_line() {
 }
 
 #[test]
-fn window_does_not_excuse_fabricated_values() {
-    let report =
-        run(&seq(vec![w("1"), r("7")]), &[Fault { from_us: 7, to_us: 7 }], &[Window { from_us: 0, to_us: None }]);
-    assert_eq!(report.violations_in(false).count(), 1);
+fn window_excuses_only_losses() {
+    let cases = [
+        vec![w("1"), r("7")],
+        vec![w("1"), w("2"), r("2"), r("1"), r("2")],
+        vec![w("1"), w("2"), r("2"), r("1"), r("2"), r("1")],
+    ];
+    for ops in cases {
+        let faults: Vec<Fault> = (0..ops.len() as i64).map(|i| at(i * 10 + 8)).collect();
+        let report = run(&seq(ops), &faults, &[Window { from_us: 0, to_us: None }]);
+        assert_eq!((report.violations_in(false).count(), report.violations_in(true).count()), (1, 0));
+    }
 }
 
 #[test]
@@ -143,4 +156,81 @@ fn malformed_histories_are_refused() {
     let mut h = seq(vec![w("1")]);
     h[0].return_us = None;
     assert!(check(&h, none).is_err());
+}
+
+fn at(t: i64) -> Fault {
+    Fault { from_us: t, to_us: t }
+}
+
+#[test]
+fn only_faults_between_the_last_sighting_and_the_loss_are_suspects() {
+    // w1 [101,105], чтение [111,115], w2 [121,125], чтение [131,135], пусто [141,145]. Отказы: до записей, пережитый,
+    // виновный, после пропажи; в окне только виновный.
+    let mut h = seq(vec![w("1"), r("1"), w("2"), r("2"), r("")]);
+    for r in &mut h {
+        r.call_us += 100;
+        r.return_us = r.return_us.map(|t| t + 100);
+    }
+    let faults = [at(50), at(128), at(138), at(160)];
+    let report = run(&h, &faults, &[Window { from_us: 136, to_us: Some(140) }]);
+    assert_eq!((report.lost_acked(true), report.lost_acked(false)), (2, 0));
+    assert_eq!(report.faults, [Class::Outside, Class::Outside, Class::Inside, Class::Outside]);
+}
+
+#[test]
+fn survived_faults_do_not_drag_old_writes_out_of_the_window() {
+    // Пятьдесят отказов, после каждого всё на месте; память стёр только последний, целиком в окне.
+    for list in [false, true] {
+        let mut ops = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..50 {
+            all.push(i.to_string());
+            ops.push(if list { a(&all[i]) } else { w(&all[i]) });
+            ops.push(if list { l(&all.join(" ")) } else { r(&all[i]) });
+        }
+        ops.push(if list { l("") } else { r("") });
+        // Операция n занимает [10n+1, 10n+5]; отказ — после чтения каждой записи.
+        let faults: Vec<Fault> = (0..50).map(|i| at(i * 20 + 18)).collect();
+        let report = run(&seq(ops), &faults, &[Window { from_us: 990, to_us: Some(1000) }]);
+        assert_eq!((report.lost_acked(true), report.lost_acked(false)), (50, 0), "list={list}");
+    }
+}
+
+#[test]
+fn fault_classes_need_certainty_about_the_clocks() {
+    use Class::{Inside, Outside, Unclear};
+    let report = run(&[], &[at(15), at(7), at(8), at(22), at(23), at(19)], &[Window { from_us: 10, to_us: Some(20) }]);
+    assert_eq!(report.faults, [Inside, Outside, Unclear, Unclear, Outside, Unclear]);
+}
+
+#[test]
+fn key_not_read_after_the_last_fault_is_unverified() {
+    let mut h = seq(vec![w("1"), r("1"), r("1")]);
+    h[2].outcome = Outcome::Unknown;
+    assert_eq!(run(&h, &[], &[]).unverified, 0);
+    assert_eq!(run(&h, &[at(17)], &[]).unverified, 1);
+    h[2].outcome = Outcome::Ok;
+    assert_eq!(run(&h, &[at(17)], &[]).unverified, 0);
+}
+
+#[test]
+fn write_absent_from_the_last_read_is_lost_whatever_the_name() {
+    let lost = |ops| run(&seq(ops), &[], &[]).lost_acked(false);
+    assert_eq!(lost(vec![w("1"), w("2"), r("2"), r("1"), r("2"), r("1")]), 1);
+    assert_eq!(lost(vec![a("1"), a("2"), l("1 2"), l("1"), l("1 2"), l("1")]), 1);
+    assert_eq!(lost(vec![w("1"), w("2"), r("2"), r("1"), r("2")]), 0);
+    assert_eq!(lost(vec![a("1"), a("2"), l("1"), l("1 2")]), 0);
+}
+
+#[test]
+fn sum_needs_exactly_one_confirmed_fund() {
+    let none = Failures { faults: &[], windows: &[], offset: Offset { min_us: 0, max_us: 0 } };
+    let mut unknown = seq(vec![Op::Fund(5), Op::Total(5)]);
+    unknown[0].outcome = Outcome::Unknown;
+    assert!(check(&unknown, none).is_err());
+    assert!(check(&seq(vec![Op::Total(5)]), none).is_err());
+    assert!(check(&seq(vec![Op::Fund(5), Op::Fund(6)]), none).is_err());
+    let mut retried = seq(vec![Op::Fund(6), Op::Fund(5), Op::Total(5)]);
+    retried[0].outcome = Outcome::Fail;
+    assert_eq!(check(&retried, none).unwrap().violations, []);
 }
