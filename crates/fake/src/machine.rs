@@ -9,7 +9,7 @@ use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_re
 
 use crate::{Api, NETWORK, State, WORKERS, describe, matches, now, refusal};
 
-const STOPPED: &str = "the machine stopped before the point was kept";
+const STOPPED: &str = "its machine stopped before the point's state was kept";
 
 impl State {
     fn machine(&mut self, id: &str) -> Result<&mut Placed, Status> {
@@ -155,8 +155,6 @@ impl State {
 
     fn stop(&mut self, id: &str) -> Result<Wanted, Status> {
         self.machine(id)?.wanted = Phase::Stopped.into();
-        // Неготовая точка проваливается уже от вызова, не дожидаясь самой остановки.
-        self.fail_points(id, STOPPED);
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
 
@@ -167,7 +165,7 @@ impl State {
         machine.phase = to;
         self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
         if to == i32::from(Phase::Stopped) {
-            // Снимки, начатые, пока машина останавливалась.
+            // Что не успело стать готовым до самой остановки, уже не станет.
             self.fail_points(id, STOPPED);
         }
     }

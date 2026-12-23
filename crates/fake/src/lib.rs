@@ -43,6 +43,8 @@ pub struct Delays {
     pub taken: Duration,
     /// От снимка до `Ready` точки и её дисков.
     pub ready: Duration,
+    /// От ответа `Disk/Create` до `Ready` пустого диска.
+    pub empty: Duration,
     /// От ответа `Disk/FromImage` до `Ready` диска.
     pub image: Duration,
     /// От ответа `Disk/Copy` до `Ready` копии.
@@ -56,7 +58,7 @@ pub struct Delays {
 impl Default for Delays {
     fn default() -> Self {
         let small = Duration::from_millis(20);
-        Self { taken: small, ready: small, image: small, copy: small, stop: small, start: small }
+        Self { taken: small, ready: small, empty: small, image: small, copy: small, stop: small, start: small }
     }
 }
 
@@ -162,7 +164,11 @@ impl World {
 
     fn keep_socket(&self, accepted: TcpStream) -> io::Result<TcpStream> {
         let socket = accepted.into_std()?;
-        self.sockets().push(socket.try_clone()?);
+        let mut sockets = self.sockets();
+        // Вторая ручка держит дескриптор и после ухода клиента: закрытые соединения выбрасываются.
+        sockets.retain(is_open);
+        sockets.push(socket.try_clone()?);
+        drop(sockets);
         TcpStream::from_std(socket)
     }
 
@@ -204,6 +210,14 @@ impl World {
                 () = self.clone().stopped() => return Err(gone()),
             }
         }
+    }
+}
+
+/// Соединение, которое клиент ещё не закрыл. Сокет неблокирующий: `peek` не ждёт.
+fn is_open(socket: &std::net::TcpStream) -> bool {
+    match socket.peek(&mut [0]) {
+        Ok(read) => read > 0,
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
     }
 }
 
@@ -277,4 +291,33 @@ fn matches(
             && wanted.labels.iter().all(|(key, value)| labels.get(key) == Some(value))
             && wanted.tags.iter().all(|tag| tags.contains(tag))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ждёт, пока подделка держит ровно столько соединений.
+    async fn holds(fake: &Fake, count: usize) {
+        let held = async {
+            while fake.world.sockets().len() != count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), held).await.expect("вовремя");
+    }
+
+    #[tokio::test]
+    async fn closed_connections_are_not_kept() {
+        let fake = Fake::start_free().await.expect("свободный адрес");
+        let at = SocketAddr::new(fake.ip(), virtax_control_api::PORT);
+        let mut clients = Vec::new();
+        for _ in 0..20 {
+            clients.push(TcpStream::connect(at).await.expect("соединение"));
+        }
+        holds(&fake, 20).await;
+        drop(clients);
+        let _last = TcpStream::connect(at).await.expect("соединение");
+        holds(&fake, 1).await;
+    }
 }

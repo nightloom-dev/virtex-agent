@@ -157,13 +157,10 @@ impl Disks for Api {
     async fn create(&self, request: Request<disks::CreateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         let disk = Disk { size: request.size, ..Disk::default() };
-        // Пустой диск готов сразу: записывать нечего.
-        let disk = self.0.change(|state| {
-            let mut disk = state.new_disk(disk, request.described);
-            state.ready_disk(&disk.id);
-            disk.ready = true;
-            disk
-        });
+        let delay = self.0.lock().delays.empty;
+        let disk = self.0.change(|state| state.new_disk(disk, request.described));
+        let id = disk.id.clone();
+        self.0.later(delay, move |state| state.ready_disk(&id));
         Ok(Response::new(disk))
     }
 
@@ -175,11 +172,17 @@ impl Disks for Api {
             image: request.image.clone(),
             ..model::ImageSays::default()
         };
-        let disk = Disk { size: 1 << 30, says: Some(says), ..Disk::default() };
+        // Размер диска из образа известен, только когда он готов.
+        let disk = Disk { says: Some(says), ..Disk::default() };
         let delay = self.0.lock().delays.image;
         let disk = self.0.change(|state| state.new_disk(disk, request.described));
         let id = disk.id.clone();
-        self.0.later(delay, move |state| state.ready_disk(&id));
+        self.0.later(delay, move |state| {
+            if let Some(disk) = state.disks.get_mut(&id) {
+                disk.size = 1 << 30;
+            }
+            state.ready_disk(&id);
+        });
         Ok(Response::new(disk))
     }
 

@@ -26,11 +26,20 @@ async fn connect(fake: &Fake) -> Client {
     Client::connect(&api, "secret".parse::<virtax::ApiKey>().expect("ключ")).await.expect("клиент")
 }
 
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
 /// Проматывает час с лишним, не пережидая его.
 async fn an_hour_later() {
-    tokio::time::pause();
-    tokio::time::advance(HOUR + Duration::from_secs(1)).await;
-    tokio::time::resume();
+    pass(HOUR + Duration::from_secs(1)).await;
+}
+
+/// Проматывает секунду: всё, чему не назначен час, к этому времени случилось.
+async fn a_second_later() {
+    pass(Duration::from_secs(1)).await;
 }
 
 async fn arrived(arriving: Arriving) -> Machine {
@@ -242,7 +251,7 @@ async fn refusals_reach_the_sdk_typed() {
 async fn the_rest_of_the_calls_answer() {
     let (_fake, client) = start().await;
     let made = machine(&client).await;
-    let second = client.disks().create(virtax::Bytes::gib(1)).await.expect("пустой диск");
+    let second = client.disks().create(virtax::Bytes::gib(1)).wait().await.expect("пустой диск");
     let block =
         client.machines().create_oci(&disk(&client).await.id, Size::default()).block(Block::new("data", &second.id));
     let other = arrived(block.wait()).await;
@@ -298,6 +307,7 @@ async fn create_answers_before_the_machine_runs() {
     fake.set_delays(Delays { start: HOUR, ..Delays::default() });
     let made = client.machines().create_oci(&boot.id, Size::default()).await.expect("машина");
     assert_eq!(made.phase, Phase::Stopped);
+    a_second_later().await;
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
     let refused = client.machine(&made.id).capture().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
@@ -310,34 +320,73 @@ async fn a_disk_is_not_ready_when_the_call_answers() {
     let (fake, client) = start().await;
     fake.set_delays(Delays { image: HOUR, ..Delays::default() });
     let image = client.disks().from_image("library/redis:8").await.expect("диск из образа");
+    a_second_later().await;
+    assert_eq!(client.disk(&image.id).get().await.expect("диск").size, virtax::Bytes::new(0));
     let refused = client.machines().create_oci(&image.id, Size::default()).await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
     an_hour_later().await;
-    assert_eq!(client.disk(&image.id).get().await.expect("диск").state, DiskState::Ready);
+    let ready = client.disk(&image.id).get().await.expect("диск");
+    assert_eq!((ready.state, ready.size), (DiskState::Ready, virtax::Bytes::gib(1)));
 
     fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
     let copy = client.disk(&image.id).copy().await.expect("копия");
+    a_second_later().await;
     let refused = client.machines().create_oci(&copy.id, Size::default()).await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
     an_hour_later().await;
     client.machines().create_oci(&copy.id, Size::default()).await.expect("машина на готовой копии");
+
+    fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
+    let empty = client.disks().create(virtax::Bytes::gib(1)).await.expect("пустой диск");
+    a_second_later().await;
+    let data = Block::new("data", &empty.id);
+    let another = client.disks().from_image("library/redis:8").wait().await.expect("диск из образа");
+    let refused = client.machines().create_oci(&another.id, Size::default()).block(data).await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
+    an_hour_later().await;
+    assert_eq!(client.disk(&empty.id).get().await.expect("диск").state, DiskState::Ready);
 }
 
 #[tokio::test]
 async fn a_machine_runs_on_until_the_stop_gets_through() {
     let (fake, client) = start().await;
     let running = machine(&client).await;
-    // Точке до готовности дальше, чем машине до остановки.
-    fake.set_delays(Delays { stop: HOUR, ready: HOUR * 2, ..Delays::default() });
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let early = client.machine(&running.id).capture().await.expect("снимок");
+    fake.set_delays(Delays { stop: HOUR * 2, ready: HOUR * 3, ..Delays::default() });
     client.machine(&running.id).stop().force().await.expect("остановка");
+    a_second_later().await;
     let refused = client.machine(&running.id).remove().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Running, .. }))), "{refused:?}");
-    // Снимок, начатый во время остановки, не переживает её.
-    let point = client.machine(&running.id).capture().await.expect("снимок");
+    // Сам вызов точку не проваливает, и снимок во время остановки принимается.
+    assert_eq!(client.point(&early.id).get().await.expect("точка").state, PointState::Keeping);
+    let late = client.machine(&running.id).capture().await.expect("снимок");
+
+    // Успевшая стать готовой до остановки — готова, и событие о ней приходит.
     an_hour_later().await;
-    let failed = client.point(&point.id).get().await.expect("точка");
+    assert_eq!(client.point(&early.id).get().await.expect("точка").state, PointState::Ready);
+    let told = events(&client, 0, None).await;
+    assert!(told.iter().any(|(_, what)| *what == format!("ready {}", early.id)), "{told:?}");
+    assert_eq!(client.machine(&running.id).get().await.expect("машина").phase, Phase::Running);
+
+    an_hour_later().await;
+    let failed = client.point(&late.id).get().await.expect("точка");
     assert!(matches!(failed.state, PointState::Failed { .. }), "{failed:?}");
     client.machine(&running.id).remove().await.expect("удаление");
+}
+
+#[tokio::test]
+async fn a_machine_stopped_before_it_started_never_runs() {
+    let (fake, client) = start().await;
+    let boot = disk(&client).await;
+    fake.set_delays(Delays { start: HOUR, ..Delays::default() });
+    let made = client.machines().create_oci(&boot.id, Size::default()).await.expect("машина");
+    client.machine(&made.id).stop().await.expect("остановка");
+    an_hour_later().await;
+    assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
+    let told = events(&client, 0, Some(&made.id)).await;
+    let told: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).collect();
+    assert_eq!(told, [format!("created {}", made.id)]);
 }
 
 #[tokio::test]
@@ -365,8 +414,8 @@ async fn capture_answers_before_the_point_is_taken() {
 
 #[test]
 fn no_delay_is_zero_by_default() {
-    let Delays { taken, ready, image, copy, stop, start } = Delays::default();
-    for delay in [taken, ready, image, copy, stop, start] {
+    let Delays { taken, ready, empty, image, copy, stop, start } = Delays::default();
+    for delay in [taken, ready, empty, image, copy, stop, start] {
         assert!(!delay.is_zero() && delay < Duration::from_secs(1), "{delay:?}");
     }
 }
@@ -394,7 +443,7 @@ async fn a_cut_client_goes_on_after_the_last_event_it_saw() {
 #[tokio::test]
 async fn a_missing_command_is_refused_before_an_unready_disk() {
     let (fake, client) = start().await;
-    let empty = client.disks().create(virtax::Bytes::gib(1)).await.expect("пустой диск");
+    let empty = client.disks().create(virtax::Bytes::gib(1)).wait().await.expect("пустой диск");
     let first = client.machines().create_oci(&empty.id, Size::default()).command(["/bin/true"]);
     let first = arrived(first.wait()).await;
     fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
