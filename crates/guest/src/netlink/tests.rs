@@ -57,6 +57,8 @@ impl Net {
             match self.to.recv(&mut tag) {
                 Ok(_) => tags.push(u16::from_be_bytes(tag)),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return tags,
+                // SIGCHLD от iptables соседнего теста: с SO_RCVTIMEO ядро вызов само не перезапускает.
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => panic!("получатель: {e}"),
             }
         }
@@ -144,4 +146,14 @@ fn busy_queue_is_an_error() {
     let _net = Net::new();
     let _first = Queue::bind(NUM, 100, RCVBUF).unwrap();
     assert!(Queue::bind(NUM, 100, RCVBUF).is_err());
+}
+
+#[test]
+fn kernel_refusal_comes_out_of_recv() {
+    let _net = Net::new();
+    let mut queue = Queue::bind(NUM, 100, RCVBUF).unwrap();
+    // Verdict чужой, не занятой очереди ядро отклоняет сообщением об ошибке.
+    queue.num = NUM + 1;
+    queue.release(1).unwrap();
+    assert!(queue.recv(&mut Vec::new()).is_err());
 }

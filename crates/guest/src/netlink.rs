@@ -8,7 +8,7 @@
 //! новые сообщения ядро начнёт слать, когда буфер опустеет. Потери видны в [`Counters::overrun`].
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 const SUBSYS_QUEUE: u16 = 3;
 const MSG_PACKET: u16 = SUBSYS_QUEUE << 8;
@@ -39,7 +39,8 @@ pub struct Counters {
     pub overrun: u32,
 }
 
-/// Привязка к очереди. Пока значение живо, очередь держит пакеты. `AsFd` — чтобы ждать сообщений в цикле событий.
+/// Привязка к очереди. Пока значение живо, очередь держит пакеты. `AsRawFd` — чтобы ждать сообщений в цикле событий
+/// (`tokio::io::unix::AsyncFd`).
 #[derive(Debug)]
 pub struct Queue {
     fd: OwnedFd,
@@ -47,14 +48,17 @@ pub struct Queue {
     buf: Box<[u8; 8192]>,
 }
 
-impl AsFd for Queue {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+impl AsRawFd for Queue {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
     }
 }
 
 impl Queue {
-    /// Занимает очередь `num` на `maxlen` пакетов с буфером приёма `rcvbuf` байт. Правило ставится только после этого.
+    /// Занимает очередь `num` на `maxlen` пакетов с буфером приёма `rcvbuf` байт. При первом старте правило ставится только
+    /// после этого; после перезапуска агента оно может уже стоять, и пакеты идут прямо во время вызова.
+    ///
+    /// `maxlen` больше 65 536 не действует: ядро (6.18) держит номера в хеше с `max_size` 32768, лишнее уходит в `full`.
     pub fn bind(num: u16, maxlen: u32, rcvbuf: u32) -> io::Result<Self> {
         let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
         // SAFETY: socket без указателей; дескриптор сразу получает единственного владельца.
@@ -68,24 +72,25 @@ impl Queue {
         let mut queue = Self { fd, num, buf: Box::new([0; 8192]) };
         queue.set_rcvbuf(rcvbuf)?;
 
-        let mut params = [0; 5]; // copy_range = 0, copy_mode
-        params[4] = COPY_META;
+        // Пока режим не задан (`COPY_NONE`), ядро отбрасывает пакеты и сообщений о них не шлёт, поэтому первым в сокете
+        // будет подтверждение, даже если правило уже стоит.
         queue.send(
             MSG_CONFIG,
             libc::NLM_F_ACK,
-            &[
-                (NFQA_CFG_CMD, &[CMD_BIND, 0, 0, 0]),
-                (NFQA_CFG_PARAMS, &params),
-                (NFQA_CFG_QUEUE_MAXLEN, &maxlen.to_be_bytes()),
-            ],
+            &[(NFQA_CFG_CMD, &[CMD_BIND, 0, 0, 0]), (NFQA_CFG_QUEUE_MAXLEN, &maxlen.to_be_bytes())],
         )?;
-        // Ядро отвечает на config прямо внутри send, а пакетов до правила нет: в сокете только подтверждение.
+        // Ядро отвечает на config прямо внутри send.
         let len = queue.read()?;
         match parse_error(&queue.buf[..len]) {
-            Some(0) => Ok(queue),
-            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
-            None => Err(broken("вместо подтверждения пришло другое сообщение")),
+            Some(0) => {}
+            Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
+            None => return Err(broken("вместо подтверждения пришло другое сообщение")),
         }
+        // Без `NLM_F_ACK`: с этого сообщения идут пакеты. Отказ ядра вернёт `recv`.
+        let mut params = [0; 5]; // copy_range = 0, copy_mode
+        params[4] = COPY_META;
+        queue.send(MSG_CONFIG, 0, &[(NFQA_CFG_PARAMS, &params)])?;
+        Ok(queue)
     }
 
     /// Дописывает в `ids` номера пришедших пакетов в порядке очереди. `true` — прочитана полная пачка и в сокете может
