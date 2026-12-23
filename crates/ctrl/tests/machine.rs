@@ -71,6 +71,14 @@ fn open_epoch(m: &mut Machine, at: u64, epoch: u64) {
     assert_eq!(m.handle(ms(at + 20), Event::Tick), [seal(epoch)]);
 }
 
+/// Эпоха 2 запечатана, ждём ответа на Capture.
+fn waiting_capture() -> Machine {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    assert_eq!(m.handle(ms(0), sealed(2, 1)), [capture(2)]);
+    m
+}
+
 /// От Sealed до выданного Release.
 fn confirm(m: &mut Machine, epoch: u64, name: &str) {
     assert_eq!(m.handle(ms(0), sealed(epoch, 3)), [capture(epoch)]);
@@ -131,6 +139,8 @@ fn failed_call_is_repeated() {
     m.handle(ms(0), ready(2, "p2"));
     repeats(&mut m, Action::Status { epoch: 2 });
     m.handle(ms(0), status(2));
+    // Повтор ответа прошлой эпохи шаг не закрывает.
+    assert_eq!(m.handle(ms(0), Event::Released { epoch: 1 }), []);
     repeats(&mut m, release(2));
     m.handle(ms(0), Event::Released { epoch: 2 });
     let remove = Action::RemovePoint(point("x"));
@@ -140,9 +150,7 @@ fn failed_call_is_repeated() {
 
 #[test]
 fn failed_point_is_removed_and_captured_again() {
-    let mut m = protected();
-    open_epoch(&mut m, 0, 2);
-    m.handle(ms(0), sealed(2, 1));
+    let mut m = waiting_capture();
     let failed = Event::PointFailed { epoch: 2, point: point("bad") };
     assert_eq!(m.handle(ms(0), failed.clone()), [Action::RemovePoint(point("bad"))]);
     // Опоздавший ответ Capture с этой же точкой и повтор отказа ничего не меняют.
@@ -155,9 +163,7 @@ fn failed_point_is_removed_and_captured_again() {
 fn late_answer_about_failed_point_does_not_stop_retries() {
     let failed = |name| Event::PointFailed { epoch: 2, point: point(name) };
     let captured = |name| Event::Captured { epoch: 2, point: point(name) };
-    let mut m = protected();
-    open_epoch(&mut m, 0, 2);
-    m.handle(ms(0), sealed(2, 1));
+    let mut m = waiting_capture();
     m.handle(ms(0), failed("a"));
     assert_eq!(m.handle(ms(100), Event::Tick), [capture(2)]);
     assert_eq!(m.handle(ms(100), failed("b")), [Action::RemovePoint(point("b"))]);
@@ -177,9 +183,7 @@ fn late_answer_about_failed_point_does_not_stop_retries() {
 /// Точку ещё не удалили, поэтому поиск по меткам нашёл её снова: повторы Capture на этом не кончаются.
 #[test]
 fn repeated_capture_that_names_the_failed_point_is_repeated() {
-    let mut m = protected();
-    open_epoch(&mut m, 0, 2);
-    m.handle(ms(0), sealed(2, 1));
+    let mut m = waiting_capture();
     m.handle(ms(0), Event::PointFailed { epoch: 2, point: point("bad") });
     assert_eq!(m.handle(ms(100), Event::Tick), [capture(2)]);
     assert_eq!(m.handle(ms(110), Event::Captured { epoch: 2, point: point("bad") }), []);
@@ -201,9 +205,7 @@ fn release_names_the_agent_run_that_answered_seal() {
 
 #[test]
 fn any_ready_point_of_the_epoch_is_taken() {
-    let mut m = protected();
-    open_epoch(&mut m, 0, 2);
-    m.handle(ms(0), sealed(2, 1));
+    let mut m = waiting_capture();
     m.handle(ms(0), Event::Captured { epoch: 2, point: point("a") });
     assert_eq!(m.handle(ms(0), ready(2, "b")), [Action::Status { epoch: 2 }]);
     assert_eq!(m.handle(ms(0), status(2)), [release(2)]);
@@ -234,9 +236,7 @@ fn dead_node_and_reboot_lead_to_fencing() {
     assert_eq!((m.state(), m.handle(ms(0), Event::HeartbeatBack)), (State::Fencing, vec![]));
 
     // Новый boot_id в Status после Capture: точка не становится E_last.
-    let mut m = protected();
-    open_epoch(&mut m, 0, 2);
-    m.handle(ms(0), sealed(2, 1));
+    let mut m = waiting_capture();
     m.handle(ms(0), ready(2, "p2"));
     assert_eq!(m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into() }), []);
     assert_eq!((m.state(), m.e_last(), m.deadline()), (State::Fencing, Some((1, &point("base"))), None));
