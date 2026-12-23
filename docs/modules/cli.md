@@ -1,8 +1,8 @@
 # Модуль cli
 
 - Пути: `crates/cli/`
-- Контракты: `operator-ctrl-cli-bench.md`
-- Связанные ADR: ADR-0003, ADR-0007
+- Контракты: `operator-ctrl-cli-bench.proto`
+- Связанные ADR: ADR-0003, ADR-0007, ADR-0012, ADR-0014
 
 ## Назначение
 
@@ -10,7 +10,8 @@
 
 ## Публичный API
 
-- P0: `lazarus protect <vm>`, `lazarus status` (A-11).
+- P0: `lazarus protect <машина> --standby <воркер>`, `lazarus status`, `lazarus events` (A-11).
+- Контроллер — из окружения: `LAZARUS_CTRL`, `LAZARUS_TOKEN`, `LAZARUS_CA` (ADR-0014).
 - Если останется время: `lazarus chaos kill-worker`, `lazarus bench` — обёртки над `just chaos` и `just bench`.
 - P1: дашборд, терминальный или простой web.
 
