@@ -1,0 +1,9 @@
+[package]
+name = "lazarus-cli"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lazarus"
+path = "src/main.rs"

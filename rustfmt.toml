@@ -1,0 +1,3 @@
+# Ширина как в документах; шаг fmt в scripts/verify.
+max_width = 120
+use_small_heuristics = "Max"
