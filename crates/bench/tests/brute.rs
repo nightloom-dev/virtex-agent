@@ -103,6 +103,16 @@ fn list_checker_agrees_with_brute_force() {
     agrees_with_brute_force(true);
 }
 
+/// Имя значения с этим номером: по алфавиту — в порядке записи.
+fn name(v: usize) -> String {
+    format!("v{v:02}")
+}
+
+/// Что вернёт чтение такого состояния: список — всё, регистр — последнее.
+fn seen_in(list: bool, state: &[usize]) -> Op {
+    if list { Op::List(state.iter().map(|v| name(*v)).collect()) } else { Op::Read(state.last().map(|v| name(*v))) }
+}
+
 /// Записи, отказы с откатом, старые ответы — началом нынешнего состояния или состоянием до любого из прошлых отказов (это
 /// старый primary: у него есть потерянное новым). Что где лежит, известно, поэтому известно и число потерь.
 fn agrees_with_known_rollbacks(list: bool) {
@@ -117,10 +127,7 @@ fn agrees_with_known_rollbacks(list: bool) {
         // Потерянное -> извиняет ли его окно.
         let mut lost: BTreeMap<usize, bool> = BTreeMap::new();
         let mut stale = 0;
-        let read = |s: &[usize]| {
-            let all: Vec<String> = s.iter().map(|v| format!("v{v:02}")).collect();
-            if list { Op::List(all) } else { Op::Read(all.last().cloned()) }
-        };
+        let read = |s: &[usize]| seen_in(list, s);
         for i in 0..rng.usize(1..30) {
             match rng.u8(..8) {
                 // Отказ и чтение сразу после него, как и обязан делать bench.
@@ -153,8 +160,7 @@ fn agrees_with_known_rollbacks(list: bool) {
                     blinked.extend(if list { missed } else { missed.last().copied().into_iter().collect() });
                 }
                 _ => {
-                    let v = format!("v{i:02}");
-                    ops.push(if list { Op::Append(v) } else { Op::Write(v) });
+                    ops.push(if list { Op::Append(name(i)) } else { Op::Write(name(i)) });
                     state.push(i);
                 }
             }
@@ -173,7 +179,7 @@ fn agrees_with_known_rollbacks(list: bool) {
         let failures = Failures { faults: &faults, windows: &windows, offset: Offset { min_us: 0, max_us: 0 } };
         let report = check(&h, failures).unwrap();
         let of = |excused: bool| -> Vec<String> {
-            lost.iter().filter(|(_, e)| **e == excused).map(|(v, _)| format!("v{v:02}")).collect()
+            lost.iter().filter(|(_, e)| **e == excused).map(|(v, _)| name(*v)).collect()
         };
         let got = |window| -> Vec<String> {
             report.violations_in(window).filter(|v| v.lost).map(|v| v.value.clone()).collect()
@@ -210,10 +216,7 @@ fn agrees_when_operations_overlap(list: bool) {
             let (key, return_us) = ("k".into(), Some(ret));
             h.push(Record { client: 0, conn: 0, op, key, call_us, return_us, outcome });
         };
-        let read = |s: &[usize]| {
-            let all: Vec<String> = s.iter().map(|v| format!("v{v:02}")).collect();
-            if list { Op::List(all) } else { Op::Read(all.last().cloned()) }
-        };
+        let read = |s: &[usize]| seen_in(list, s);
         // Состояния, каждое — с какого мига. Потерянное подтверждённое: вне окон и в окнах.
         let mut states: Vec<(i64, Vec<usize>)> = vec![(0, Vec::new())];
         let mut lost = [Vec::new(), Vec::new()];
@@ -234,8 +237,7 @@ fn agrees_when_operations_overlap(list: bool) {
             if outcome == Outcome::Ok {
                 acked.insert(i);
             }
-            let name = format!("v{i:02}");
-            push(if list { Op::Append(name) } else { Op::Write(name) }, call, ret, outcome);
+            push(if list { Op::Append(name(i)) } else { Op::Write(name(i)) }, call, ret, outcome);
             t = ret;
             let fault = rng.u8(..4) == 0;
             if fault {
@@ -272,7 +274,7 @@ fn agrees_when_operations_overlap(list: bool) {
         let report = check(&h, failures).unwrap();
         for (window, lost) in lost.iter().enumerate() {
             let got = report.violations_in(window == 1).filter(|v| v.lost).map(|v| v.value.clone());
-            let lost: Vec<String> = lost.iter().map(|v| format!("v{v:02}")).collect();
+            let lost: Vec<String> = lost.iter().map(|v| name(*v)).collect();
             assert_eq!(
                 got.collect::<BTreeSet<_>>(),
                 BTreeSet::from_iter(lost),
