@@ -185,12 +185,15 @@ has "окна: 1100 мс. **Доля защищённого времени: 33.3
 has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна"
 all_removed
 
-# План целиком: «да» возможно и при готовности 200 мс — выдержка подбирается. Поколение с базовой: 38 эпох по 300 мс и
-# одна 250, окно 100 + выдержка + 200. При 1 с доля около 89 %, без выдержки — 97 %.
-plan=(EXP1_MEMORY=256M EXP1_CHAIN_LIMIT=1 EXP1_CONCURRENT=1 EXP1_OBSERVE=0)
-run deploy/run/exp-1.sh "${plan[@]}" "EXP1_MERGE_WAIT=1 0" STUB_PINNED='[]' EXP1_PIN_TIMEOUT=2
-has "- 256M, выдержка 1 с: нет — доля 89."
-has "- 256M, выдержка 0 с: да — 15 поколений без отказа"
+# «Да» возможно и при готовности 200 мс — выдержка подбирается. Весь план — это 1200 эпох и минуты, поэтому здесь копия
+# скрипта с планом в 2 поколения по 15 эпох. Поколение — 13 эпох по 300 мс и одна 250, окно с базовой — 100 + выдержка +
+# 200 и ещё 100 на старую базу, полное — 200 + выдержка + 200. Всего 9100 мс и две выдержки: с нулевой окна 700 мс.
+sed -e 's/EXP1_GENERATIONS >= 15/EXP1_GENERATIONS >= 2/' -e 's/EXP1_EPOCHS == 40/EXP1_EPOCHS == 15/' \
+    "$copy/deploy/run/exp-1.sh" >"$copy/deploy/run/exp-1-small.sh"
+run deploy/run/exp-1-small.sh EXP1_MEMORY=256M EXP1_CHAIN_LIMIT=1 EXP1_CONCURRENT=1 EXP1_OBSERVE=0 EXP1_GENERATIONS=2 \
+    EXP1_EPOCHS=15 EXP1_FULL_EVERY=2 "EXP1_MERGE_WAIT=1 0" STUB_PINNED='[]' EXP1_PIN_TIMEOUT=2
+has "- 256M, выдержка 1 с: нет — доля 75.6% меньше 90%"
+has "- 256M, выдержка 0 с: да — 2 поколений без отказа, доля 92.3%"
 has "- 256M: да (выдержки, с: 0)"
 has "**Не закончено за 2 с**, waiting: fetching"
 all_removed
