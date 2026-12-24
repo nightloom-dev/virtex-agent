@@ -1,0 +1,250 @@
+//! Действия контроллера над кластером (ADR-0007, ADR-0008) и их исполнение крейтом `virtax`. Каждое действие идемпотентно:
+//! сначала читает, потом меняет; «уже сделано» — это успех. Метки и догадки о virtax — docs/modules/ctrl.md.
+
+use std::collections::BTreeMap;
+
+use contracts::GUEST_SERVICE;
+use tokio::sync::mpsc;
+use tonic::Status;
+use virtax::{Client, Conflict, Error, Machine, Member, Missing, Point, PointState, Unavailable, UsesService};
+use virtax_control_api::inside::{CallRequest, CallStart, Chunk, call_request};
+
+use crate::events;
+pub use crate::events::CloudEvent;
+use crate::link::Inside;
+
+const TERM: &str = "lazarus.term";
+const EPOCH: &str = "lazarus.epoch";
+const BOOT_ID: &str = "lazarus.boot_id";
+/// События, которые получатель ещё не забрал; дальше поток ждёт его.
+const QUEUED: usize = 64;
+
+/// Почему действие не вышло.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Пройдёт само или после чужого действия: повторить то же самое.
+    Retry(String),
+    /// Повтор ничего не изменит.
+    Refused(String),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let retry = match &error {
+            Error::Unavailable(why) => !matches!(
+                why,
+                Unavailable::NotInApi | Unavailable::NotBuilt { .. } | Unavailable::RulesNotAgreed { .. }
+            ),
+            // Место в пуле освобождается; машина между фазами дойдёт, диск допишется.
+            Error::Transport(_) | Error::Exhausted(_) => true,
+            Error::Conflict(Conflict::NotReady { .. } | Conflict::WrongPhase { toward: Some(_), .. }) => true,
+            _ => false,
+        };
+        if retry { Self::Retry(error.to_string()) } else { Self::Refused(error.to_string()) }
+    }
+}
+
+/// Метки точки: какая это эпоха и какой загрузки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub term: u64,
+    pub epoch: u64,
+    pub boot_id: String,
+}
+
+impl Mark {
+    /// `None` — точка не наша или метки испорчены.
+    pub fn read(labels: &BTreeMap<String, String>) -> Option<Self> {
+        let number = |key| labels.get(key)?.parse().ok();
+        Some(Self { term: number(TERM)?, epoch: number(EPOCH)?, boot_id: labels.get(BOOT_ID)?.clone() })
+    }
+
+    fn labels(&self) -> [(&'static str, String); 3] {
+        [(TERM, self.term.to_string()), (EPOCH, self.epoch.to_string()), (BOOT_ID, self.boot_id.clone())]
+    }
+}
+
+/// Воркер из `Cluster/Nodes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub name: String,
+    pub at: String,
+    pub alive: bool,
+}
+
+/// Всё, что контроллер просит у кластера. [`Inside`] — запасной путь до агента.
+#[tonic::async_trait]
+pub trait Cloud: Inside {
+    /// `None` — такой машины нет.
+    async fn machine(&self, machine: &str) -> Result<Option<Machine>, Failure>;
+    async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure>;
+    /// Точка с этими метками: уже снятая и не проваленная или новая. Ответ не значит, что она готова.
+    async fn capture(&self, machine: &str, mark: &Mark) -> Result<Point, Failure>;
+    /// Точки уже нет — успех.
+    async fn remove_point(&self, point: &str) -> Result<(), Failure>;
+    /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
+    async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
+    async fn nodes(&self) -> Result<Vec<Node>, Failure>;
+    /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
+    fn events(&self) -> mpsc::Receiver<CloudEvent>;
+}
+
+/// [`Cloud`] на Control API.
+#[derive(Clone)]
+pub struct Virtax {
+    client: Client,
+}
+
+impl Virtax {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+/// «Нет такой вещи» — не отказ, а ответ.
+fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, Failure> {
+    match answer {
+        Ok(thing) => Ok(Some(thing)),
+        Err(Error::Missing(Missing::NoSuchMachine { .. } | Missing::NoSuchPoint { .. })) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[tonic::async_trait]
+impl Cloud for Virtax {
+    async fn machine(&self, machine: &str) -> Result<Option<Machine>, Failure> {
+        found(self.client.machines().get(machine).await)
+    }
+
+    async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
+        Ok(self.client.points().list().of(machine).await?)
+    }
+
+    async fn capture(&self, machine: &str, mark: &Mark) -> Result<Point, Failure> {
+        let mut taken = self.points(machine).await?;
+        taken.retain(|p| Mark::read(&p.labels).as_ref() == Some(mark) && !matches!(p.state, PointState::Failed { .. }));
+        // Из нескольких — готовая.
+        taken.sort_by_key(|p| p.state != PointState::Ready);
+        if let Some(point) = taken.into_iter().next() {
+            return Ok(point);
+        }
+        let Some(now) = self.machine(machine).await? else {
+            return Err(Failure::Refused(format!("машины {machine} нет")));
+        };
+        // Заданные метки заменяют унаследованные целиком, а с точки они переходят на поднятую из неё машину.
+        let mut labels = now.labels;
+        labels.extend(mark.labels().map(|(key, value)| (key.to_owned(), value)));
+        let capture = self.client.machine(machine).capture();
+        Ok(labels.into_iter().fold(capture, |capture, (key, value)| capture.label(key, value)).await?)
+    }
+
+    async fn remove_point(&self, point: &str) -> Result<(), Failure> {
+        if found(self.client.point(point).get().await)?.is_some() {
+            found(self.client.point(point).remove().await)?;
+        }
+        Ok(())
+    }
+
+    async fn add_guest(&self, machine: &str) -> Result<(), Failure> {
+        let Some(now) = self.machine(machine).await? else {
+            return Err(Failure::Refused(format!("машины {machine} нет")));
+        };
+        let has = now.inside.is_some_and(|inside| inside.services.iter().any(|s| s.service == GUEST_SERVICE));
+        if !has {
+            self.client.machine(machine).add_service(UsesService::new(GUEST_SERVICE)).await?;
+        }
+        Ok(())
+    }
+
+    async fn nodes(&self) -> Result<Vec<Node>, Failure> {
+        let nodes = self.client.nodes().await.map_err(Failure::from)?;
+        let workers = nodes.members.into_iter().filter_map(|member| match member {
+            Member::Worker(worker) => Some(Node {
+                name: worker.name.to_string(),
+                at: worker.at,
+                alive: worker.health == virtax::Health::Alive,
+            }),
+            _ => None,
+        });
+        Ok(workers.collect())
+    }
+
+    fn events(&self) -> mpsc::Receiver<CloudEvent> {
+        let (tell, told) = mpsc::channel(QUEUED);
+        tokio::spawn(events::follow(self.client.clone(), tell));
+        told
+    }
+}
+
+#[tonic::async_trait]
+impl Inside for Virtax {
+    /// Сырой клиент, а не SDK: тому нечем сохранить код отказа агента (`ABORTED` и `FAILED_PRECONDITION` у него одно).
+    async fn call(&self, machine: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, Status> {
+        let start =
+            CallStart { machine: machine.to_owned(), service: GUEST_SERVICE.to_owned(), method: method.to_owned() };
+        let said = [call_request::Request::Start(start), call_request::Request::Chunk(Chunk { bytes: request })]
+            .map(|request| CallRequest { request: Some(request) });
+        let mut inside = self.client.services().inside.clone();
+        let mut answer = inside.call(tokio_stream::iter(said)).await.map_err(relayed)?.into_inner();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = answer.message().await.map_err(relayed)? {
+            bytes.extend(chunk.bytes);
+        }
+        Ok(bytes)
+    }
+}
+
+/// Отказ `Inside/Call` кодами, которых ждёт вызывающий агента. У своих отказов virtax есть подробности в статусе; без них
+/// это ответ агента или обрыв, и код остаётся.
+fn relayed(status: Status) -> Status {
+    if status.details().is_empty() {
+        return status;
+    }
+    match Error::from(status) {
+        Error::Missing(Missing::NoSuchMachine { .. }) => Status::not_found("такой машины нет"),
+        // Свой `FAILED_PRECONDITION` virtax нельзя отдать как отказ агента выпускать эпоху.
+        other => Status::unavailable(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+    use tonic::Code;
+
+    use super::*;
+
+    #[test]
+    fn agent_refusal_keeps_its_code() {
+        for code in [Code::Aborted, Code::FailedPrecondition, Code::Unavailable] {
+            assert_eq!(relayed(Status::new(code, "агент")).code(), code);
+        }
+    }
+
+    /// `google.rpc.Status` с одной деталью — так virtax называет свои отказы.
+    #[derive(Clone, PartialEq, Message)]
+    struct Detailed {
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<Any>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct Any {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+
+    fn own(code: Code, name: &str) -> Status {
+        let detail = Any { type_url: format!("type.googleapis.com/virtax.{name}"), value: Vec::new() };
+        Status::with_details(code, "virtax", Detailed { details: vec![detail] }.encode_to_vec().into())
+    }
+
+    #[test]
+    fn virtax_refusal_is_not_taken_for_the_agents() {
+        let phase = own(Code::FailedPrecondition, "machine.WrongPhase");
+        assert_eq!(relayed(phase).code(), Code::Unavailable);
+        assert_eq!(relayed(own(Code::NotFound, "machine.NoSuchMachine")).code(), Code::NotFound);
+    }
+}

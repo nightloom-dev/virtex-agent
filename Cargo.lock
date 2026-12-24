@@ -538,12 +538,15 @@ version = "0.0.0"
 dependencies = [
  "contracts",
  "fastrand",
+ "lazarus-fake-virtax",
  "prost",
  "rcgen",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
+ "virtax",
+ "virtax-control-api",
 ]
 
 [[package]]
