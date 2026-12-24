@@ -1,7 +1,7 @@
 //! Исполнитель одной машины: держит автомат, шлёт ему `Tick`, выполняет действия отдельными задачами и возвращает ответы
 //! событиями. Висящий вызов не задерживает приём событий.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tonic::{Code, Status};
 use virtax::{Kind, Phase, Point, PointState};
 
-use crate::cloud::{Failure, Mark, TERM};
+use crate::cloud::{Cloud, Failure, Mark, TERM};
 use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Event, Machine, PointId, State};
 
@@ -108,8 +108,10 @@ struct Runner {
     id: String,
     standby: String,
     inbox: mpsc::UnboundedReceiver<Input>,
-    /// Вызовы `Protect`, ждущие конца подготовки.
-    waiting: Vec<(String, Reply)>,
+    /// Неразобранные вызовы `Protect` в порядке прихода: ждут конца подготовки или проверки предыдущего.
+    waiting: VecDeque<(String, Reply)>,
+    /// Новый резервный воркер сейчас проверяется.
+    checking: bool,
     /// Счётчик потерь агента на прошлом ответе `Status`.
     dropped: u32,
     place: Place,
@@ -140,7 +142,8 @@ pub(crate) async fn run(
         id,
         standby: standby.clone(),
         inbox,
-        waiting: vec![(standby, reply)],
+        waiting: VecDeque::from([(standby, reply)]),
+        checking: false,
         dropped: 0,
         place,
         machine,
@@ -183,10 +186,8 @@ async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, Failure
 impl Runner {
     fn heard(&mut self, input: Input) {
         if let Input::Protect { standby, reply } = input {
-            match self.boot_id {
-                Some(_) => self.stand_by(standby, reply),
-                None => self.waiting.push((standby, reply)),
-            }
+            self.waiting.push_back((standby, reply));
+            self.stand_by();
             return;
         }
         // Неподготовленной машины для событий ещё нет: что случилось за время подготовки, перечитываем после неё.
@@ -223,9 +224,7 @@ impl Runner {
                 }
                 // Машина могла остановиться после того, как подготовка её прочитала: событие об этом уже отброшено.
                 self.look();
-                for (standby, reply) in std::mem::take(&mut self.waiting) {
-                    self.stand_by(standby, reply);
-                }
+                self.stand_by();
             }
             Done::Prepared(Err(refusal)) => self.refuse(&refusal),
             Done::Standby(standby, reply, fit) => {
@@ -236,6 +235,8 @@ impl Runner {
                 }
                 // Спросивший мог уйти.
                 let _ = reply.try_send(fit);
+                self.checking = false;
+                self.stand_by();
             }
             Done::Checked(epoch, status) => {
                 self.count_drops(status.dropped);
@@ -288,7 +289,7 @@ impl Runner {
         self.apply(Event::Rejected, refusal.message());
         while let Ok(input) = self.inbox.try_recv() {
             if let Input::Protect { standby, reply } = input {
-                self.waiting.push((standby, reply));
+                self.waiting.push_back((standby, reply));
             }
         }
         for (_, reply) in self.waiting.drain(..) {
@@ -296,21 +297,26 @@ impl Runner {
         }
     }
 
-    /// `Protect` для уже защищаемой машины: новый резервный воркер должен быть в кластере.
-    fn stand_by(&mut self, standby: String, reply: Reply) {
-        if standby == self.standby {
-            let _ = reply.try_send(Ok(()));
-            return;
+    /// Разбирает ждущие `Protect` подготовленной машины по одному: действует последний пришедший. Новый резервный
+    /// воркер должен быть в кластере.
+    fn stand_by(&mut self) {
+        while self.boot_id.is_some() && !self.checking {
+            let Some((standby, reply)) = self.waiting.pop_front() else { return };
+            if standby == self.standby {
+                let _ = reply.try_send(Ok(()));
+                continue;
+            }
+            self.checking = true;
+            let common = self.common.clone();
+            self.jobs.spawn(async move {
+                let limit = common.settings.cloud_timeout;
+                let fit = within(limit, known_worker(&*common.cloud, &standby)).await.map_err(|why| match why {
+                    Failure::Refused(why) => Status::failed_precondition(why),
+                    Failure::Retry(why) => Status::unavailable(format!("узлы не прочитаны: {why}")),
+                });
+                Done::Standby(standby, reply, fit)
+            });
         }
-        let common = self.common.clone();
-        self.jobs.spawn(async move {
-            let fit = match within(common.settings.cloud_timeout, common.cloud.nodes()).await {
-                Ok(nodes) if nodes.iter().any(|node| node.name == standby) => Ok(()),
-                Ok(_) => Err(Status::failed_precondition(format!("резервного воркера {standby} нет"))),
-                Err(why) => Err(Status::unavailable(format!("узлы не прочитаны: {why:?}"))),
-            };
-            Done::Standby(standby, reply, fit)
-        });
     }
 
     /// Тревога висит, пока резервный воркер — тот же, где машина.
@@ -593,6 +599,14 @@ async fn prepare(common: &Common, id: &str, standby: &str) -> Result<Armed, Stat
     done.unwrap_or_else(|_| Err(Status::failed_precondition(format!("не готова за {limit:?}: {last}"))))
 }
 
+/// Резервным может быть только воркер кластера.
+async fn known_worker(cloud: &dyn Cloud, name: &str) -> Result<(), Failure> {
+    if cloud.nodes().await?.iter().any(|node| node.name == name) {
+        return Ok(());
+    }
+    Err(Failure::Refused(format!("резервного воркера {name} нет")))
+}
+
 /// `None` — такой машины нет.
 async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Armed>, Failure> {
     let refused = |why: String| Err(Failure::Refused(why));
@@ -605,9 +619,7 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Arme
         return refused("машина не работает".to_owned());
     };
     let worker = worker.to_string();
-    if !cloud.nodes().await?.iter().any(|node| node.name == standby) {
-        return refused(format!("резервного воркера {standby} нет"));
-    }
+    known_worker(&**cloud, standby).await?;
     cloud.add_guest(id).await?;
     let asked = common.link.call(&worker, id, &StatusRequest {}, common.settings.agent_timeout).await;
     let status = asked.map_err(|e| Failure::Retry(format!("агент молчит: {}", e.message())))?;

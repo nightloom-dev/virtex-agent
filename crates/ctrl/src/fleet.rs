@@ -104,16 +104,20 @@ impl Fleet {
 
     /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
     /// готовится дальше, конец виден в журнале. Повтор для защищаемой машины меняет резервный воркер, после `FAILED`
-    /// начинает заново, после `FENCING` ничего не делает: прошлому поколению выпускать нечего (ADR-0006).
+    /// начинает заново. После `FENCING` защиту не заводит и резервный воркер не меняет: тому же — успех, другому — отказ
+    /// (прошлому поколению выпускать нечего, ADR-0006).
     pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
         let standby = standby.to_owned();
-        if let Some(unit) = units.get(machine).filter(|unit| !unit.inbox.is_closed()) {
+        // Журнал раньше приёма: после записи о FENCING исполнитель уже ничего не разберёт.
+        let fenced = self.common.journal.unit(machine).filter(|unit| unit.state() == proto::State::Fencing);
+        if let Some(unit) = fenced {
+            let refusal = || Status::failed_precondition("машина в FENCING: резервный воркер уже не сменить");
+            let _ = reply.try_send(if unit.standby == standby { Ok(()) } else { Err(refusal()) });
+        } else if let Some(unit) = units.get(machine).filter(|unit| !unit.inbox.is_closed()) {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
-        } else if self.common.journal.unit(machine).is_some_and(|unit| unit.state() == proto::State::Fencing) {
-            let _ = reply.try_send(Ok(()));
         } else {
             let (inbox, received) = mpsc::unbounded_channel();
             let worker = Place::default();

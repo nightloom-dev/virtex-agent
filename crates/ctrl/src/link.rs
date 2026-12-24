@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use contracts::GuardCall;
 use contracts::lazarus::host_said::Said;
@@ -17,6 +17,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::access::{Token, Workers};
+use crate::journal::now_us;
 
 /// Три интервала heartbeat по 100 мс без единого — heartbeat пропал.
 const LOST_AFTER: Duration = Duration::from_millis(300);
@@ -89,8 +90,7 @@ impl Link {
         let (events, received) = mpsc::unbounded_channel();
         // Следующий запуск начинает выше прошлого, пока часы не переведены назад: опоздавший ответ на вызов прошлого
         // запуска не совпадёт с номером нового.
-        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).expect("часы раньше 1970 года");
-        let state = State { last: since_epoch.as_micros() as u64, ..State::default() };
+        let state = State { last: now_us(), ..State::default() };
         let shared =
             Shared { token, inside: Box::new(inside), events, started: Instant::now(), state: Mutex::new(state) };
         (Self(Arc::new(shared)), received)

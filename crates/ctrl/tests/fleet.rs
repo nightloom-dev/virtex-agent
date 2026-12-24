@@ -50,6 +50,8 @@ struct Wrapped {
     deaf: Arc<AtomicBool>,
     /// Эту машину остановить, когда подготовка читает её точки: саму машину она уже прочитала.
     stops: Arc<Mutex<Option<(Client, String)>>>,
+    /// Следующее чтение узлов столько ждёт.
+    slow_nodes: Arc<Mutex<Option<Duration>>>,
 }
 
 #[tonic::async_trait]
@@ -98,6 +100,10 @@ impl Cloud for Wrapped {
     }
 
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {
+        let slow = self.slow_nodes.lock().unwrap().take();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         self.real.nodes().await
     }
 
@@ -169,6 +175,7 @@ async fn rig(settings: Settings) -> Rig {
         inject: Arc::default(),
         deaf: Arc::default(),
         stops: Arc::default(),
+        slow_nodes: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past) = Default::default();
@@ -461,8 +468,14 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
 
     rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
     assert_eq!(rig.state(&machine, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
-    // Повтор после FENCING защиту заново не заводит: прошлому поколению выпускать нечего.
-    assert_eq!(rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").map_err(|e| e.code()), Ok(()));
+    // Повтор после FENCING защиту заново не заводит: прошлому поколению выпускать нечего. Сменить резервный воркер
+    // уже нельзя.
+    for (standby, expected) in
+        [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition)), ("worker-9", Err(Code::FailedPrecondition))]
+    {
+        let answer = rig.fleet.protect(&machine, standby).recv().await.expect("ответ");
+        assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
+    }
     rig.quiet().await;
 }
 
@@ -486,6 +499,14 @@ async fn unfit_machines_are_refused_with_a_reason() {
         let why = rig.state(machine, State::Failed).await;
         assert!(why.contains(expected), "{why}");
     }
+
+    // Отказ получают все, кто ждал подготовки.
+    let twice = [(); 2].map(|()| rig.fleet.protect(&good, "worker-9"));
+    for mut call in twice {
+        let refused = call.recv().await.expect("ответ").expect_err("отказ");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+    }
+    rig.state(&good, State::Failed).await;
 
     *rig.fault.lock().unwrap() = "правило не встало".into();
     rig.fleet.protect(&good, WORKERS[1]);
@@ -646,15 +667,33 @@ async fn operator_protects_and_reports_and_the_journal_resumes_from_a_place() {
     assert_eq!((counters.captures_refused, counters.packets_dropped), (1, 3));
     let worker = status.workers.iter().find(|worker| worker.name == WORKERS[0]).expect("воркер");
     assert!(worker.alive && worker.linked && worker.silent_ms < 300, "{worker:?}");
+    // У второго воркера хоста нет: потока нет, молчит с запуска.
+    let idle = status.workers.iter().find(|worker| worker.name == WORKERS[1]).expect("второй воркер");
+    assert!(!idle.linked && idle.silent_ms > 0, "{idle:?}");
+    for (asked, found) in [(machine.as_str(), 1), ("mch-none", 0)] {
+        let request = signed(UnitsRequest { unit: asked.into() }, SECRET);
+        let answer = operator.status(request).await.expect("Status").into_inner();
+        assert_eq!(answer.units.len(), found, "{asked}");
+    }
+
+    // Счётчик агента растёт с запуска: прибавляется только прирост.
+    rig.cloud.dropped.store(5, Ordering::SeqCst);
+    rig.dirty(&host, &machine, "q").await;
+    rig.released(&machine).await;
+    assert_eq!(units(&mut operator).await.units[0].counters.expect("счётчики").packets_dropped, 5);
 
     // Повтор — успех; новый резервный воркер должен быть в кластере. Свой воркер годится, но с тревогой.
     operator.protect(protect(&machine, WORKERS[1])).await.expect("повтор");
     let unfit = operator.protect(protect(&machine, "worker-9")).await.expect_err("нет такого");
     assert_eq!(unfit.code(), Code::FailedPrecondition);
     let same = operator.protect(protect(&machine, WORKERS[0])).await.expect("свой воркер").into_inner();
-    assert!(same.unit.expect("машина").alarm.contains("только от смерти VMM"));
+    let same = same.unit.expect("машина");
+    assert_eq!(same.standby, WORKERS[0]);
+    assert!(same.alarm.contains("только от смерти VMM"), "{same:?}");
     let moved = operator.protect(protect(&machine, WORKERS[1])).await.expect("обратно").into_inner();
-    assert!(moved.unit.expect("машина").alarm.is_empty());
+    let moved = moved.unit.expect("машина");
+    assert_eq!(moved.standby, WORKERS[1]);
+    assert!(moved.alarm.is_empty(), "{moved:?}");
 
     let all = journal(&mut operator, "", 0).await;
     assert_eq!(all.iter().map(|event| event.at).collect::<Vec<_>>(), (1..=all.len() as u64).collect::<Vec<_>>());
@@ -704,4 +743,47 @@ async fn restarted_controller_has_another_run() {
     (rig.link, rig.fleet) = fleet_of(&rig.cloud, Settings::default());
     let (mut second, _server) = operator(&rig).await;
     assert_ne!(units(&mut second).await.run, before);
+}
+
+#[tokio::test]
+async fn last_standby_wins_even_if_an_earlier_caller_left() {
+    let (rig, machine, _host) = guarded().await;
+    let (mut operator, _server) = operator(&rig).await;
+    *rig.cloud.slow_nodes.lock().unwrap() = Some(Duration::from_millis(600));
+    let abandoned =
+        tokio::time::timeout(Duration::from_millis(200), operator.protect(protect(&machine, WORKERS[0]))).await;
+    assert!(abandoned.is_err());
+    let last = operator.protect(protect(&machine, WORKERS[1])).await.expect("второй").into_inner().unit.unwrap();
+    assert_eq!(last.standby, WORKERS[1]);
+    // Дольше медленного чтения узлов: ранний запрос не должен перебить поздний.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let now = units(&mut operator).await.units.remove(0);
+    assert_eq!((now.standby.as_str(), now.alarm.as_str()), (WORKERS[1], ""));
+}
+
+#[tokio::test]
+async fn protects_during_preparation_are_answered_and_the_last_standby_wins() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    rig.fake.set_delays(Delays { guest: Duration::from_millis(500), ..Delays::default() });
+    let calls = [WORKERS[1], WORKERS[0], WORKERS[1]].map(|standby| rig.fleet.protect(&machine, standby));
+    for mut call in calls {
+        assert!(call.recv().await.expect("ответ").is_ok());
+    }
+    rig.state(&machine, State::Protected).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.fleet.journal().units("")[0].standby, WORKERS[1]);
+}
+
+#[tokio::test]
+async fn protect_answers_before_the_base_point() {
+    let rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    let (mut operator, _server) = operator(&rig).await;
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let answered = tokio::time::timeout(WITHIN, operator.protect(protect(&machine, WORKERS[1]))).await;
+    let unit = answered.expect("ответ не ждёт базовой точки").expect("Protect").into_inner().unit.unwrap();
+    assert_eq!(unit.state(), State::Arming);
 }
