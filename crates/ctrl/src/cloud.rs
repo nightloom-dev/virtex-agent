@@ -13,7 +13,7 @@ use crate::events;
 pub use crate::events::CloudEvent;
 use crate::link::Inside;
 
-const TERM: &str = "lazarus.term";
+pub(crate) const TERM: &str = "lazarus.term";
 const EPOCH: &str = "lazarus.epoch";
 const BOOT_ID: &str = "lazarus.boot_id";
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.

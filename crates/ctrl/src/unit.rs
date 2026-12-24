@@ -1,0 +1,498 @@
+//! Исполнитель одной машины: держит автомат, шлёт ему `Tick`, выполняет действия отдельными задачами и возвращает ответы
+//! событиями. Висящий вызов не задерживает приём событий.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use contracts::lazarus::event::What;
+use contracts::lazarus::{self as proto, ReleaseRequest, SealRequest, StatusAnswer, StatusRequest};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tonic::{Code, Status};
+use virtax::{Kind, Phase, Point, PointState};
+
+use crate::cloud::{Failure, Mark, TERM};
+use crate::fleet::{Common, Place, Seen, lock};
+use crate::machine::{Action, Event, Machine, PointId, State};
+
+/// Что разводка говорит исполнителю.
+#[derive(Clone, Debug)]
+pub(crate) enum Input {
+    Dirty {
+        boot_id: String,
+    },
+    HeartbeatLost,
+    HeartbeatBack,
+    /// Точки машины могли измениться.
+    Points,
+    /// Сама машина могла измениться.
+    Look,
+    NodeDead,
+}
+
+/// Что дала подготовка.
+struct Armed {
+    worker: String,
+    boot_id: String,
+    term: u64,
+    /// Выше этого номера эпох ещё не было.
+    epoch: u64,
+}
+
+/// Чем кончилась задача.
+enum Done {
+    Prepared(Result<Armed, String>),
+    Event(Event),
+    Captured(u64, Box<Point>),
+    Points(Vec<Point>),
+    Machine(Option<Box<virtax::Machine>>),
+    Polled(Option<StatusAnswer>),
+}
+
+/// Этапы текущей эпохи: когда начаты и сколько заняли.
+#[derive(Default)]
+struct Trace {
+    epoch: u64,
+    packets: u32,
+    seal: Stage,
+    capture: Stage,
+    ready: Stage,
+    confirm: Stage,
+    release: Stage,
+    /// Проваленные точки, о которых уже сказано.
+    failed: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Stage {
+    since: Option<Instant>,
+    took: Option<u32>,
+}
+
+impl Stage {
+    fn begin(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Считается первый ответ.
+    fn end(&mut self) {
+        let took = self.since.map_or(0, |since| u32::try_from(since.elapsed().as_micros()).unwrap_or(u32::MAX));
+        self.took.get_or_insert(took);
+    }
+
+    fn us(&self) -> u32 {
+        self.took.unwrap_or_default()
+    }
+}
+
+struct Runner {
+    common: Arc<Common>,
+    id: String,
+    standby: String,
+    place: Place,
+    machine: Machine,
+    began: Instant,
+    jobs: JoinSet<Done>,
+    term: u64,
+    /// `None` — ещё не подготовлена.
+    boot_id: Option<String>,
+    worker: String,
+    trace: Trace,
+    /// Подтверждённых точек после базовой.
+    chain: u32,
+    polling: bool,
+}
+
+pub(crate) async fn run(
+    common: Arc<Common>,
+    id: String,
+    standby: String,
+    place: Place,
+    mut inbox: mpsc::UnboundedReceiver<Input>,
+) {
+    let machine = Machine::new(common.settings.machine, 1);
+    let mut poll = tokio::time::interval(common.settings.poll);
+    let mut runner = Runner {
+        common,
+        id,
+        standby,
+        place,
+        machine,
+        began: Instant::now(),
+        jobs: JoinSet::new(),
+        term: 1,
+        boot_id: None,
+        worker: String::new(),
+        trace: Trace::default(),
+        chain: 0,
+        polling: false,
+    };
+    runner.changed(proto::State::Unspecified, "protect");
+    // Halted-автомат событий не принимает: работа окончена, вызовы в пути обрываются.
+    while !matches!(runner.machine.state(), State::Failed | State::Fencing) {
+        let deadline = runner.machine.deadline().map(|at| runner.began + at);
+        tokio::select! {
+            input = inbox.recv() => match input {
+                Some(input) => runner.heard(input),
+                None => return,
+            },
+            Some(done) = runner.jobs.join_next() => match done {
+                Ok(done) => runner.done(done),
+                Err(error) => std::panic::resume_unwind(error.into_panic()),
+            },
+            () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                runner.apply(Event::Tick, "");
+            }
+            _ = poll.tick() => runner.poll(),
+        }
+    }
+}
+
+/// Отказ или тайм-аут вызова кластера.
+async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    let late = || Err(Failure::Retry("кластер не ответил вовремя".to_owned()));
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| late())
+}
+
+impl Runner {
+    fn heard(&mut self, input: Input) {
+        // Неподготовленной машины для событий ещё нет: всё нужное подготовка читает сама.
+        if self.boot_id.is_none() {
+            return;
+        }
+        match input {
+            Input::Dirty { boot_id } => self.apply(Event::Dirty { boot_id }, ""),
+            Input::HeartbeatLost => {
+                let why = format!("heartbeat {} пропал", self.worker);
+                self.apply(Event::HeartbeatLost, &why);
+            }
+            Input::HeartbeatBack => self.apply(Event::HeartbeatBack, "heartbeat вернулся"),
+            Input::NodeDead => {
+                let why = format!("узел {} мёртв", self.worker);
+                self.apply(Event::NodeDead, &why);
+            }
+            Input::Points => self.read_points(),
+            Input::Look => self.look(),
+        }
+    }
+
+    fn done(&mut self, done: Done) {
+        match done {
+            Done::Prepared(Ok(armed)) => {
+                self.term = armed.term;
+                self.machine.resume(armed.term, armed.epoch);
+                self.boot_id = Some(armed.boot_id.clone());
+                self.settle(armed.worker);
+                self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
+                if self.common.silent(&self.worker) {
+                    self.heard(Input::HeartbeatLost);
+                }
+            }
+            Done::Prepared(Err(why)) => self.apply(Event::Rejected, &why),
+            Done::Event(event) => self.apply(event, ""),
+            // Точка могла быть готовой или проваленной уже в ответе.
+            Done::Captured(epoch, point) => {
+                let id = PointId(point.id.to_string());
+                self.apply(Event::Captured { epoch, point: id }, "");
+                self.points(vec![*point]);
+            }
+            Done::Points(points) => self.points(points),
+            // Мы машину не останавливали и не удаляли: остановленная или пропавшая потеряна.
+            Done::Machine(None) => self.apply(Event::NodeDead, "записи о машине нет"),
+            Done::Machine(Some(now)) if now.phase == Phase::Stopped => {
+                let why = format!("машина остановилась на {}", self.worker);
+                self.apply(Event::NodeDead, &why);
+            }
+            Done::Machine(Some(now)) => {
+                if let Some(worker) = now.on {
+                    self.settle(worker.to_string());
+                }
+            }
+            Done::Polled(status) => {
+                self.polling = false;
+                let Some(status) = status else { return };
+                let same = self.boot_id.as_ref() == Some(&status.boot_id);
+                if !same || status.unsealed_packets > 0 {
+                    self.apply(Event::Dirty { boot_id: status.boot_id }, "");
+                }
+                if same {
+                    self.apply(Event::HeartbeatBack, "агент ответил по запасному пути");
+                }
+            }
+        }
+    }
+
+    fn settle(&mut self, worker: String) {
+        *lock(&self.place) = Some(worker.clone());
+        self.worker = worker;
+    }
+
+    /// Отдаёт автомату событие, пишет наблюдения и запускает действия.
+    fn apply(&mut self, event: Event, why: &str) {
+        self.time(&event);
+        let rebooted = match &event {
+            Event::Dirty { boot_id } | Event::Sealed { boot_id, .. } | Event::Status { boot_id, .. } => {
+                self.boot_id.as_ref() != Some(boot_id)
+            }
+            _ => false,
+        };
+        let released = matches!(event, Event::Released { epoch } if epoch == self.trace.epoch);
+        let state = self.state();
+        let confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
+        let actions = self.machine.handle(self.began.elapsed(), event);
+        let now_confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
+        if now_confirmed != confirmed {
+            self.chain = if confirmed.is_some() { self.chain + 1 } else { 0 };
+        }
+        // Второй ответ на повторённый Release эпоху не закрывает: `since` уже снят.
+        if released && self.trace.release.since.take().is_some() {
+            self.epoch_done();
+        }
+        if self.state() != state {
+            let why = match why {
+                "" if rebooted => "машина перезагрузилась: другой boot_id",
+                "" => "базовая точка подтверждена",
+                why => why,
+            };
+            self.changed(state, why);
+        }
+        for action in actions {
+            self.act(action);
+        }
+    }
+
+    fn time(&mut self, event: &Event) {
+        let trace = &mut self.trace;
+        match *event {
+            Event::Sealed { epoch, held, .. } if epoch == trace.epoch => {
+                trace.packets = held;
+                trace.seal.end();
+            }
+            Event::Captured { epoch, .. } if epoch == trace.epoch => {
+                trace.capture.end();
+                trace.ready.begin();
+            }
+            Event::PointReady { epoch, .. } if epoch == trace.epoch => trace.ready.end(),
+            Event::Status { epoch, .. } if epoch == trace.epoch => trace.confirm.end(),
+            Event::Released { epoch } if epoch == trace.epoch => trace.release.end(),
+            _ => {}
+        }
+    }
+
+    fn state(&self) -> proto::State {
+        match self.machine.state() {
+            State::Arming => proto::State::Arming,
+            State::Protected => proto::State::Protected,
+            State::Compacting => proto::State::Compacting,
+            State::Suspect => proto::State::Suspect,
+            State::Fencing => proto::State::Fencing,
+            State::Restoring => proto::State::Restoring,
+            State::Failed => proto::State::Failed,
+        }
+    }
+
+    fn tell(&self, what: What) {
+        // Получателя нет только при остановке контроллера.
+        let _ = self.common.seen.send(Seen { unit: self.id.clone(), what });
+    }
+
+    fn changed(&self, from: proto::State, why: &str) {
+        let to = self.state();
+        tracing::info!(machine = self.id, ?from, ?to, why, "состояние");
+        self.tell(What::State(proto::StateChanged { from: from.into(), to: to.into(), why: why.to_owned() }));
+    }
+
+    fn epoch_done(&self) {
+        let trace = &self.trace;
+        self.tell(What::Epoch(proto::EpochDone {
+            term: self.term,
+            epoch: trace.epoch,
+            packets: trace.packets,
+            seal_us: trace.seal.us(),
+            capture_us: trace.capture.us(),
+            ready_us: trace.ready.us(),
+            confirm_us: trace.confirm.us(),
+            release_us: trace.release.us(),
+            chain: self.chain,
+            base: self.chain == 0,
+        }));
+    }
+
+    /// События по каждой точке этого поколения с меткой эпохи: лишние автомат пропустит.
+    fn points(&mut self, points: Vec<Point>) {
+        for point in points {
+            let Some(mark) = Mark::read(&point.labels).filter(|mark| mark.term == self.term) else { continue };
+            let (epoch, id) = (mark.epoch, PointId(point.id.to_string()));
+            match point.state {
+                PointState::Ready => self.apply(Event::PointReady { epoch, point: id }, ""),
+                PointState::Failed { why } => {
+                    if epoch == self.trace.epoch && self.trace.failed.insert(id.0.clone()) {
+                        self.tell(What::PointFailed(proto::PointFailed { epoch, point: id.0.clone(), why }));
+                    }
+                    self.apply(Event::PointFailed { epoch, point: id }, "");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_points(&mut self) {
+        let (common, id) = (self.common.clone(), self.id.clone());
+        self.jobs.spawn(async move {
+            loop {
+                match within(common.settings.cloud_timeout, common.cloud.points(&id)).await {
+                    Ok(points) => return Done::Points(points),
+                    Err(why) => tracing::warn!(machine = id, ?why, "точки не прочитаны"),
+                }
+                tokio::time::sleep(common.settings.machine.retry).await;
+            }
+        });
+    }
+
+    fn look(&mut self) {
+        let (common, id) = (self.common.clone(), self.id.clone());
+        self.jobs.spawn(async move {
+            loop {
+                match within(common.settings.cloud_timeout, common.cloud.machine(&id)).await {
+                    Ok(now) => return Done::Machine(now.map(Box::new)),
+                    Err(why) => tracing::warn!(machine = id, ?why, "машина не прочитана"),
+                }
+                tokio::time::sleep(common.settings.machine.retry).await;
+            }
+        });
+    }
+
+    /// Пока вместо потока хоста запасной путь, `OutputDirty` никто не скажет: спрашиваем агента сами (ADR-0013).
+    fn poll(&mut self) {
+        if self.polling || self.boot_id.is_none() || !self.common.link.around(&self.worker) {
+            return;
+        }
+        self.polling = true;
+        let (common, id, worker) = (self.common.clone(), self.id.clone(), self.worker.clone());
+        self.jobs.spawn(async move {
+            let limit = common.settings.agent_timeout;
+            Done::Polled(common.link.call(&worker, &id, &StatusRequest {}, limit).await.ok())
+        });
+    }
+
+    fn act(&mut self, action: Action) {
+        let trace = &mut self.trace;
+        match &action {
+            Action::Seal { epoch, .. } => {
+                if trace.epoch != *epoch {
+                    *trace = Trace { epoch: *epoch, ..Trace::default() };
+                }
+                trace.seal.begin();
+            }
+            Action::Capture { .. } => trace.capture.begin(),
+            Action::Status { .. } => trace.confirm.begin(),
+            Action::Release { .. } => trace.release.begin(),
+            Action::Prepare | Action::RemovePoint(_) => {}
+        }
+        let (common, id, worker) = (self.common.clone(), self.id.clone(), self.worker.clone());
+        let boot_id = self.boot_id.clone().unwrap_or_default();
+        let standby = self.standby.clone();
+        self.jobs.spawn(async move {
+            match action {
+                Action::Prepare => Done::Prepared(prepare(&common, &id, &standby).await),
+                action => perform(&common, &id, &worker, boot_id, action).await,
+            }
+        });
+    }
+}
+
+/// Один вызов действия; отказ — `Failed`, повторит автомат.
+async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, action: Action) -> Done {
+    let (link, cloud) = (&common.link, &common.cloud);
+    let (agent, limit) = (common.settings.agent_timeout, common.settings.cloud_timeout);
+    let done = match &action {
+        Action::Seal { term, epoch } => {
+            let asked = SealRequest { term: *term, epoch: *epoch };
+            link.call(worker, id, &asked, agent).await.map_err(said).map(|answer| {
+                let proto::SealAnswer { held, boot_id, run } = answer;
+                Done::Event(Event::Sealed { epoch: *epoch, held, boot_id, run })
+            })
+        }
+        Action::Capture { term, epoch } => {
+            let mark = Mark { term: *term, epoch: *epoch, boot_id };
+            let taken = within(limit, cloud.capture(id, &mark)).await;
+            taken.map(|point| Done::Captured(*epoch, Box::new(point)))
+        }
+        Action::Status { epoch } => {
+            let answered = link.call(worker, id, &StatusRequest {}, agent).await.map_err(said);
+            answered.map(|status| Done::Event(Event::Status { epoch: *epoch, boot_id: status.boot_id }))
+        }
+        Action::Release { term, epoch, run } => {
+            let asked = ReleaseRequest { term: *term, epoch: *epoch, run: run.clone() };
+            match link.call(worker, id, &asked, agent).await {
+                Ok(_) => Ok(Done::Event(Event::Released { epoch: *epoch })),
+                Err(status) if status.code() == Code::FailedPrecondition => {
+                    Ok(Done::Event(Event::ReleaseRefused { epoch: *epoch }))
+                }
+                Err(status) => Err(said(status)),
+            }
+        }
+        Action::RemovePoint(point) => {
+            let removed = within(limit, cloud.remove_point(&point.0)).await;
+            // Удачное удаление автомату не нужно: `Tick` ничего не меняет раньше срока.
+            removed.map(|()| Done::Event(Event::Tick))
+        }
+        Action::Prepare => unreachable!("подготовку выполняет prepare"),
+    };
+    done.unwrap_or_else(|why| {
+        tracing::warn!(machine = id, ?action, ?why, "действие не вышло");
+        Done::Event(Event::Failed(action))
+    })
+}
+
+fn said(status: Status) -> Failure {
+    Failure::Retry(status.to_string())
+}
+
+/// Проверяет машину и резервный воркер, даёт ей агента и дожидается его ответа. Отказ — словами для человека.
+async fn prepare(common: &Common, id: &str, standby: &str) -> Result<Armed, String> {
+    let mut last = "кластер не ответил".to_owned();
+    let trying = async {
+        loop {
+            match attempt(common, id, standby).await {
+                Ok(armed) => return Ok(armed),
+                Err(Failure::Refused(why)) => return Err(why),
+                Err(Failure::Retry(why)) => last = why,
+            }
+            tokio::time::sleep(common.settings.machine.retry).await;
+        }
+    };
+    let limit = common.settings.arm_within;
+    let done = tokio::time::timeout(limit, trying).await;
+    done.unwrap_or_else(|_| Err(format!("не готова за {limit:?}: {last}")))
+}
+
+async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Armed, Failure> {
+    let refused = |why: String| Err(Failure::Refused(why));
+    let cloud = &common.cloud;
+    let Some(machine) = cloud.machine(id).await? else { return refused(format!("машины {id} нет")) };
+    if machine.shape.kind != Kind::Oci {
+        return refused("машина не oci: агенту в ней не жить".to_owned());
+    }
+    let (Phase::Running, Some(worker)) = (machine.phase, &machine.on) else {
+        return refused("машина не работает".to_owned());
+    };
+    let worker = worker.to_string();
+    if !cloud.nodes().await?.iter().any(|node| node.name == standby) {
+        return refused(format!("резервного воркера {standby} нет"));
+    }
+    cloud.add_guest(id).await?;
+    let asked = common.link.call(&worker, id, &StatusRequest {}, common.settings.agent_timeout).await;
+    let status = asked.map_err(|e| Failure::Retry(format!("агент молчит: {}", e.message())))?;
+    if !status.fault.is_empty() {
+        return refused(format!("агент не держит вывод: {}", status.fault));
+    }
+    let points = cloud.points(id).await?;
+    let taken = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|mark| mark.epoch).max();
+    let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);
+    let epoch = status.sealed.max(taken.unwrap_or_default());
+    Ok(Armed { worker, boot_id: status.boot_id, term, epoch })
+}

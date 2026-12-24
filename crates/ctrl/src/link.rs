@@ -123,6 +123,16 @@ impl Link {
             .map_err(|e| Status::internal(format!("{}: ответ не разобрать: {e}", C::METHOD)))
     }
 
+    /// Пойдут ли вызовы этому воркеру запасным путём: у него нет потока дольше 1 с.
+    pub fn around(&self, worker: &str) -> bool {
+        self.absent(&self.state(), worker)
+    }
+
+    fn absent(&self, state: &State, worker: &str) -> bool {
+        !state.open.contains_key(worker)
+            && state.gone.get(worker).unwrap_or(&self.0.started).elapsed() > FALLBACK_AFTER
+    }
+
     async fn ask(
         &self,
         worker: &str,
@@ -135,6 +145,7 @@ impl Link {
             let mut state = self.state();
             state.last += 1;
             let call = state.last;
+            let around = self.absent(&state, worker);
             let state = &mut *state;
             match state.open.get_mut(worker) {
                 Some(open) => {
@@ -152,7 +163,7 @@ impl Link {
                     open.calls.insert(call, answer);
                     Some(answered)
                 }
-                None if state.gone.get(worker).unwrap_or(&self.0.started).elapsed() > FALLBACK_AFTER => None,
+                None if around => None,
                 None => return Err(Status::unavailable(format!("у {worker} нет потока"))),
             }
         };
