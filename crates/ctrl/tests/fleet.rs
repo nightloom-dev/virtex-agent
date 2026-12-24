@@ -10,19 +10,22 @@ use std::time::Duration;
 
 use common::signed;
 use contracts::lazarus::event::What;
+use contracts::lazarus::failover_step::Step;
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
-    Answered, CtrlSaid, EpochDone, Event, EventsRequest, Heartbeat, HostSaid, OutputDirty, ProtectRequest,
-    ReleaseRequest, State, StatusAnswer, StatusRequest, UnitsAnswer, UnitsRequest,
+    Alarm, Answered, CtrlSaid, EpochDone, Event, EventsRequest, FailoverStep, Heartbeat, HostSaid, OutputDirty,
+    PromoteRequest, ProtectRequest, ReleaseRequest, State, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
+    UnitsRequest,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
+use lazarus_ctrl::failover::Failover;
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::link::{Inside, Link};
 use lazarus_ctrl::operator::Operator;
-use lazarus_fake_virtax::{Delays, Fake, WORKERS};
+use lazarus_fake_virtax::{Delays, Fake, Reach, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
@@ -31,7 +34,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Status};
-use virtax::{Client, Point, PointState, Size, UsesService};
+use virtax::{Client, Point, PointState, PortProtocol, Size, Target, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -118,6 +121,10 @@ impl Cloud for Wrapped {
         self.real.nodes().await
     }
 
+    fn failover(&self) -> &dyn Failover {
+        &self.real
+    }
+
     fn events(&self) -> mpsc::Receiver<CloudEvent> {
         let mut real = self.real.events();
         let (tell, told) = mpsc::channel(64);
@@ -164,7 +171,14 @@ struct Rig {
     releases: Arc<Mutex<Vec<Release>>>,
     /// Что агент «говорит» в `StatusAnswer.fault`.
     fault: Arc<Mutex<String>>,
+    /// `Release` до агента не доходит.
+    mute: Arc<AtomicBool>,
+    /// Что ушло из машины к моменту `Promote`.
+    promotes: Promotes,
 }
+
+/// Машина и пакеты, ушедшие из неё до `Promote`.
+type Promotes = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
 fn fleet_of(cloud: &Wrapped, settings: Settings) -> (Link, Arc<Fleet>) {
     let (link, heard) = Link::new(Token::new("host").unwrap(), cloud.clone());
@@ -189,8 +203,8 @@ async fn rig(settings: Settings) -> Rig {
         slow_nodes: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
-    let (releases, fault, past) = Default::default();
-    Rig { fake: Arc::new(fake), client, cloud, link, fleet, at: 0, past, releases, fault }
+    let (releases, fault, past, mute, promotes) = Default::default();
+    Rig { fake: Arc::new(fake), client, cloud, link, fleet, at: 0, past, releases, fault, mute, promotes }
 }
 
 impl Rig {
@@ -228,6 +242,8 @@ impl Rig {
             say: say.clone(),
             releases: self.releases.clone(),
             fault: self.fault.clone(),
+            mute: self.mute.clone(),
+            promotes: self.promotes.clone(),
         };
         tasks.spawn(async move {
             let mut calls = JoinSet::new();
@@ -353,6 +369,8 @@ struct Relay {
     say: mpsc::UnboundedSender<Result<HostSaid, Status>>,
     releases: Arc<Mutex<Vec<Release>>>,
     fault: Arc<Mutex<String>>,
+    mute: Arc<AtomicBool>,
+    promotes: Promotes,
 }
 
 impl Relay {
@@ -367,8 +385,16 @@ impl Relay {
             let sent = self.fake.sent(&machine).len();
             self.releases.lock().unwrap().push(Release { machine: machine.clone(), epoch, ready, sent });
         }
+        if method == PromoteRequest::METHOD {
+            let sent = self.fake.sent(&machine);
+            self.promotes.lock().unwrap().push((machine.clone(), sent));
+        }
         let mut answered = Answered { call, ..Default::default() };
-        match self.cloud.call(&machine, &method, request).await {
+        let asked = match method == ReleaseRequest::METHOD && self.mute.load(Ordering::SeqCst) {
+            true => Err(Status::unavailable("Release придержан")),
+            false => self.cloud.call(&machine, &method, request).await,
+        };
+        match asked {
             Ok(answer) => answered.answer = answer,
             Err(status) => (answered.code, answered.error) = (status.code() as u32, status.message().to_owned()),
         }
@@ -471,9 +497,12 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
     rig.released(&machine).await;
     assert_eq!(rig.fake.sent(&machine), ["quiet"]);
 
+    // Старая машина не останавливается, и failover стоит в FENCING.
+    rig.fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
     rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
     assert_eq!(rig.state(&machine, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
-    // Повтор после FENCING защиту заново не заводит: прошлому поколению выпускать нечего. Сменить резервный воркер
+    assert!(matches!(rig.next().await.what, Some(What::Failover(step)) if step.step() == Step::Verdict));
+    // Повтор во время failover защиту заново не заводит: прошлому поколению выпускать нечего. Сменить резервный воркер
     // уже нельзя.
     for (standby, expected) in
         [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition)), ("worker-9", Err(Code::FailedPrecondition))]
@@ -855,4 +884,227 @@ async fn protect_answers_before_the_base_point() {
     let answered = tokio::time::timeout(WITHIN, operator.protect(protect(&machine, WORKERS[1]))).await;
     let unit = answered.expect("ответ не ждёт базовой точки").expect("Protect").into_inner().unit.unwrap();
     assert_eq!(unit.state(), State::Arming);
+}
+
+/// Публичный порт на машину и стоянка под него: её заводит защита (lazarus-85h), здесь — тест.
+async fn published(rig: &Rig, machine: &str) -> String {
+    let public = rig.client.ports().allocate("public", PortProtocol::Tcp);
+    let public = public.to(Target::new(machine, "net0", 6379)).await.expect("порт");
+    public.id.to_string()
+}
+
+async fn parking(rig: &Rig) {
+    rig.cloud.failover().parking(&["net0".to_owned()]).await.expect("стоянка");
+}
+
+impl Rig {
+    fn unit(&self) -> Unit {
+        let mut units = self.fleet.journal().units("");
+        assert_eq!(units.len(), 1, "{units:?}");
+        units.remove(0)
+    }
+
+    /// Ждёт конца failover: новая базовая точка подтверждена. Отдаёт причину.
+    async fn failed_over(&mut self, unit: &str) -> String {
+        let why = self.state(unit, State::Fencing).await;
+        self.state(unit, State::Restoring).await;
+        self.state(unit, State::Arming).await;
+        self.state(unit, State::Protected).await;
+        why
+    }
+
+    /// Шаги failover этого поколения, по порядку журнала.
+    fn steps(&self, term: u64) -> Vec<FailoverStep> {
+        let steps = self.past.iter().filter_map(|event| match &event.what {
+            Some(What::Failover(step)) if step.term == term => Some(step.clone()),
+            _ => None,
+        });
+        steps.collect()
+    }
+
+    fn alarms(&self) -> Vec<Alarm> {
+        let alarms = self.past.iter().filter_map(|event| match &event.what {
+            Some(What::Alarm(alarm)) => Some(alarm.clone()),
+            _ => None,
+        });
+        alarms.collect()
+    }
+
+    async fn record(&self, machine: &str) -> virtax::Machine {
+        self.client.machine(machine).get().await.expect("машина")
+    }
+
+    /// Всё, что должно быть правдой после failover машины `old`.
+    async fn moved(&mut self, old: &virtax::Machine, port: &str, term: u64, epoch: u64, onto: &str) -> String {
+        let unit = self.unit();
+        let (old_id, new) = (old.id.to_string(), unit.machine.clone());
+        assert_ne!(new, old_id);
+        assert_eq!((unit.worker.as_str(), unit.term, unit.alarm.as_str()), (onto, term, ""));
+        let made = self.record(&new).await;
+        let address = |machine: &virtax::Machine| machine.shape.nets().next().expect("карта").address.clone();
+        assert_eq!(address(&made), address(old), "прежний адрес");
+        assert_eq!(made.labels.get("lazarus.unit"), Some(&unit.unit));
+        assert_eq!(made.labels.get("lazarus.standby"), Some(&unit.standby));
+        assert_eq!(self.fake.reach(port), Some(Reach::Machine(new.clone())));
+        let seen = self.fake.reached(port);
+        assert!(!seen.contains(&Reach::Refused), "порт был без цели: {seen:?}");
+        assert!(self.client.machines().get(old_id.as_str()).await.is_err(), "старая машина удалена");
+        for block in old.shape.blocks() {
+            assert!(self.client.disk(&block.disk).get().await.is_err(), "старый диск {}", block.disk);
+        }
+        self.points_settle(&old_id, 0).await;
+
+        let steps = self.steps(term);
+        let order: Vec<_> = steps.iter().map(|step| step.step() as i32).collect();
+        assert_eq!(order, (Step::Verdict as i32..=Step::Promoted as i32).collect::<Vec<_>>());
+        for step in &steps {
+            let machine = if step.step() >= Step::Created { new.as_str() } else { "" };
+            assert_eq!((step.epoch, step.machine.as_str()), (epoch, machine), "{step:?}");
+        }
+        new
+    }
+}
+
+#[tokio::test]
+async fn five_worker_deaths_in_a_row_need_no_hands() {
+    let mut rig = rig(Settings::default()).await;
+    let unit = rig.machine().await;
+    let mut hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
+    let port = published(&rig, &unit).await;
+    parking(&rig).await;
+    rig.protected(&unit).await;
+    let mut released: Vec<String> = Vec::new();
+
+    for round in 0..5usize {
+        let (on, onto) = (round % 2, (round + 1) % 2);
+        let old = rig.record(&rig.unit().machine).await;
+        let old_id = old.id.to_string();
+        // Ответ, который E_last удержала: эпоха подтверждена, а Release до агента не дошёл.
+        rig.mute.store(true, Ordering::SeqCst);
+        let held = format!("reply-{round}");
+        let before = rig.unit().epoch;
+        rig.dirty(hosts[on].as_ref().expect("хост"), &old_id, &held).await;
+        tokio::time::timeout(WITHIN, async {
+            while rig.unit().epoch == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("эпоха подтверждена");
+        let epoch = rig.unit().epoch;
+        assert!(!rig.fake.sent(&old_id).contains(&held));
+
+        hosts[on] = None;
+        rig.fake.kill_worker(WORKERS[on]);
+        rig.state(&unit, State::Fencing).await;
+        rig.mute.store(false, Ordering::SeqCst);
+        rig.state(&unit, State::Restoring).await;
+        rig.state(&unit, State::Protected).await;
+
+        let new = rig.moved(&old, &port, round as u64 + 2, epoch, WORKERS[onto]).await;
+        assert_eq!(rig.unit().standby, WORKERS[on]);
+        let promotes = rig.promotes.lock().unwrap().clone();
+        let at_promote: Vec<_> = promotes.iter().filter(|(machine, _)| *machine == new).collect();
+        assert!(!at_promote.is_empty() && at_promote.iter().all(|(_, sent)| sent.is_empty()), "{at_promote:?}");
+        assert_eq!(rig.fake.sent(&new), [held.clone()], "удержанный ответ вышел после Promote");
+        released.push(held);
+        let written = rig.fake.written(&new);
+        assert!(released.iter().all(|packet| written.contains(packet)), "{released:?} в {written:?}");
+
+        rig.fake.return_worker(WORKERS[on]);
+        hosts[on] = Some(rig.host(on).await);
+    }
+    // Защита одна, и зовут её по любому из двух id.
+    let now = rig.unit();
+    assert_eq!(now.unit, unit);
+    assert_eq!(now.counters.expect("счётчики").failovers, 5);
+    for id in [&now.unit, &now.machine] {
+        rig.fleet.protect(id, &now.standby).recv().await.expect("ответ").expect("Protect");
+        assert_eq!(rig.unit().unit, unit);
+    }
+}
+
+#[tokio::test]
+async fn killed_vmm_and_reboot_on_a_live_worker_are_failed_over_too() {
+    let mut rig = rig(Settings::default()).await;
+    let unit = rig.machine().await;
+    let hosts = [rig.host(0).await, rig.host(1).await];
+    let port = published(&rig, &unit).await;
+    parking(&rig).await;
+    rig.protected(&unit).await;
+    rig.dirty(&hosts[0], &unit, "before").await;
+    let epoch = rig.released(&unit).await.epoch;
+
+    let old = rig.record(&unit).await;
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    let why = rig.failed_over(&unit).await;
+    assert_eq!(why, format!("машина остановилась на {}", WORKERS[0]));
+    let second = rig.moved(&old, &port, 2, epoch, WORKERS[1]).await;
+    assert!(rig.fake.written(&second).contains(&"before".to_owned()));
+
+    rig.dirty(&hosts[1], &second, "again").await;
+    let epoch = rig.released(&unit).await.epoch;
+    let old = rig.record(&second).await;
+    // Перезагрузка быстрее `dead_after`: о ней говорит только новый boot_id.
+    let boot = rig.status(&second).await.boot_id;
+    rig.fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    rig.fake.kill_worker(WORKERS[1]);
+    rig.fake.return_worker(WORKERS[1]);
+    rig.fake.set_delays(Delays::default());
+    tokio::time::timeout(WITHIN, async {
+        while rig.status(&second).await.boot_id == boot {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("машина загрузилась заново");
+    rig.dirty(&hosts[1], &second, "lost").await;
+    let why = rig.failed_over(&unit).await;
+    assert_eq!(why, "машина перезагрузилась: другой boot_id");
+    let third = rig.moved(&old, &port, 3, epoch, WORKERS[0]).await;
+    let written = rig.fake.written(&third);
+    assert!(["before", "again"].iter().all(|packet| written.contains(&(*packet).to_owned())), "{written:?}");
+}
+
+#[tokio::test]
+async fn without_a_parking_the_failover_goes_on_with_an_alarm() {
+    let mut rig = rig(Settings::default()).await;
+    let unit = rig.machine().await;
+    let _hosts = [rig.host(0).await, rig.host(1).await];
+    let port = published(&rig, &unit).await;
+    rig.protected(&unit).await;
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.failed_over(&unit).await;
+    let now = rig.unit();
+    assert_eq!(rig.fake.reach(&port), Some(Reach::Machine(now.machine)));
+    let alarms = rig.alarms();
+    assert!(alarms.iter().any(|alarm| alarm.raised && alarm.text.contains("стоянки нет")), "{alarms:?}");
+    // Тревоги старой машины к новой не относятся.
+    assert!(now.alarm.is_empty() && !alarms.last().expect("снята").raised, "{alarms:?}");
+    assert!(rig.client.machines().list().label("lazarus", "parking").await.expect("машины").is_empty());
+}
+
+#[tokio::test]
+async fn new_machine_that_does_not_start_is_an_alarm_and_the_standby_stays() {
+    let mut rig = rig(Settings { start_within: Duration::from_millis(300), ..Settings::default() }).await;
+    let unit = rig.machine().await;
+    let _hosts = [rig.host(0).await, rig.host(1).await];
+    rig.protected(&unit).await;
+    rig.fake.set_delays(Delays { start: HOUR, ..Delays::default() });
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    let alarm = loop {
+        if let Some(What::Alarm(alarm)) = rig.next().await.what {
+            break alarm;
+        }
+    };
+    let expected = format!("новая машина не стартует на {}", WORKERS[1]);
+    assert!(alarm.raised && alarm.text.contains(&expected), "{alarm:?}");
+    let now = rig.unit();
+    assert_eq!((now.state(), now.unit.as_str()), (State::Restoring, unit.as_str()));
+    assert_ne!(now.machine, unit);
+    // Резервный воркер посреди failover уже не сменить, тому же — успех.
+    for (standby, expected) in [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition))] {
+        let answer = rig.fleet.protect(&now.machine, standby).recv().await.expect("ответ");
+        assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
+    }
 }

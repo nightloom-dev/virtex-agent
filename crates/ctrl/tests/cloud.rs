@@ -291,8 +291,8 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     let copies = cloud.copy_disks(&point, 4).await.expect("копии");
     assert_eq!(cloud.copy_disks(&point, 4).await.expect("повтор"), copies);
     assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
-    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 7).await.expect("машина");
-    assert_eq!(cloud.raise(&point, &copies, WORKERS[1], 4, 7).await.expect("повтор"), new);
+    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 7, &[]).await.expect("машина");
+    assert_eq!(cloud.raise(&point, &copies, WORKERS[1], 4, 7, &[]).await.expect("повтор"), new);
     for _ in 0..2 {
         cloud.move_port(&ports[0], &new).await.expect("на новую машину");
         cloud.running(&new, WITHIN).await.expect("работает");
@@ -408,7 +408,7 @@ async fn machines_with_the_same_term_are_not_mixed_up() {
         cloud.stop(id).await.expect("остановка");
         cloud.remove(id).await.expect("удаление");
         let copies = cloud.copy_disks(point, 4).await.expect("копии");
-        let made = cloud.raise(point, &copies, WORKERS[1], 4, 1).await.expect("машина");
+        let made = cloud.raise(point, &copies, WORKERS[1], 4, 1, &[]).await.expect("машина");
         cloud.move_port(&ports[0], &made).await.expect("на новую машину");
         let machine = read(&client, &made).await;
         assert_eq!(&address_of(&machine), address);
@@ -444,7 +444,7 @@ async fn machine_that_does_not_start_is_reported_with_its_worker() {
     cloud.remove(&old).await.expect("удаление");
     let copies = cloud.copy_disks(&point, 4).await.expect("копии");
     fake.set_delays(Delays { start: HOUR * 2, ..Delays::default() });
-    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 1).await.expect("машина");
+    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 1, &[]).await.expect("машина");
     tokio::time::pause();
     let late = cloud.running(&new, HOUR).await;
     assert!(matches!(&late, Err(Failure::Retry(why)) if why.contains(WORKERS[1])), "{late:?}");

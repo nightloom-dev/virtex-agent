@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use contracts::lazarus::{self as proto, Worker};
+use contracts::lazarus::Worker;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tonic::Status;
@@ -24,8 +24,10 @@ pub struct Settings {
     pub cloud_timeout: Duration,
     /// Вызов агента.
     pub agent_timeout: Duration,
-    /// Сколько при защите ждать, пока агент ответит.
+    /// Сколько при защите и после failover ждать, пока агент ответит.
     pub arm_within: Duration,
+    /// Сколько ждать `running` новой машины до тревоги.
+    pub start_within: Duration,
     /// Как часто звать `Status`, пока вместо потока хоста запасной путь (ADR-0013).
     pub poll: Duration,
 }
@@ -37,6 +39,7 @@ impl Default for Settings {
             cloud_timeout: Duration::from_secs(10),
             agent_timeout: Duration::from_secs(1),
             arm_within: Duration::from_secs(30),
+            start_within: Duration::from_secs(30),
             poll: Duration::from_millis(100),
         }
     }
@@ -60,12 +63,17 @@ impl Common {
     }
 }
 
-/// Воркер машины; пишет исполнитель, пока не подготовил — пусто.
-pub(crate) type Place = Arc<Mutex<Option<String>>>;
+/// Где защита сейчас: по этому ей отдают события. Пишет исполнитель.
+pub(crate) struct Place {
+    /// Текущая машина; после failover — не та, чьим id названа защита.
+    pub(crate) machine: String,
+    /// Пока не подготовлена — пусто.
+    pub(crate) worker: Option<String>,
+}
 
 struct Unit {
     inbox: mpsc::UnboundedSender<Input>,
-    worker: Place,
+    place: Arc<Mutex<Place>>,
 }
 
 type Units = Arc<Mutex<HashMap<String, Unit>>>;
@@ -105,21 +113,15 @@ impl Fleet {
     }
 
     /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
-    /// готовится дальше, конец виден в журнале. Повтор для защищаемой машины меняет резервный воркер, после `FAILED`
-    /// начинает заново. После `FENCING` защиту не заводит и резервный воркер не меняет: тому же — успех, другому — отказ
-    /// (прошлому поколению выпускать нечего, ADR-0006).
+    /// готовится дальше, конец виден в журнале. `machine` — id защиты или текущей машины. Повтор для защищаемой машины
+    /// меняет резервный воркер, после `FAILED` начинает заново. Во время failover тому же резервному — успех, другому —
+    /// отказ (ADR-0006).
     pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
         let standby = standby.to_owned();
-        // Сначала приём, потом журнал: приём закрывается после записи о FENCING, и закрытый значит, что она уже видна.
-        // Наоборот исполнитель успеет закончить между чтениями, и защита заведётся заново.
-        let open = units.get(machine).filter(|unit| !unit.inbox.is_closed());
-        let fenced = self.common.journal.unit(machine).filter(|unit| unit.state() == proto::State::Fencing);
-        if let Some(unit) = fenced {
-            let refusal = || Status::failed_precondition("машина в FENCING: резервный воркер уже не сменить");
-            let _ = reply.try_send(if unit.standby == standby { Ok(()) } else { Err(refusal()) });
-        } else if let Some(unit) = open {
+        let found = units.iter().find(|(id, unit)| *id == machine || lock(&unit.place).machine == machine);
+        if let Some((_, unit)) = found.filter(|(_, unit)| !unit.inbox.is_closed()) {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
         } else {
@@ -154,9 +156,9 @@ fn begin(
     reply: Option<Reply>,
 ) {
     let (inbox, received) = mpsc::unbounded_channel();
-    let worker = Place::default();
-    units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
-    tokio::spawn(unit::run(common.clone(), machine.to_owned(), (standby, reply), worker, received));
+    let place = Arc::new(Mutex::new(Place { machine: machine.to_owned(), worker: None }));
+    units.insert(machine.to_owned(), Unit { inbox, place: place.clone() });
+    tokio::spawn(unit::run(common.clone(), machine.to_owned(), (standby, reply), place, received));
 }
 
 /// Защищает помеченные машины. Успевший раньше `protect` оператора главнее метки.
@@ -184,7 +186,7 @@ async fn restore(common: Arc<Common>, units: Units) {
 /// Всем машинам этого воркера.
 fn tell_worker(units: &Units, worker: &str, input: &Input) {
     for unit in lock(units).values() {
-        if lock(&unit.worker).as_deref() == Some(worker) {
+        if lock(&unit.place).worker.as_deref() == Some(worker) {
             // Исполнитель, закончивший работу, событий не ждёт.
             let _ = unit.inbox.send(input.clone());
         }
@@ -192,7 +194,7 @@ fn tell_worker(units: &Units, worker: &str, input: &Input) {
 }
 
 fn tell_machine(units: &Units, machine: &str, input: Input) {
-    if let Some(unit) = lock(units).get(machine) {
+    if let Some(unit) = lock(units).values().find(|unit| lock(&unit.place).machine == machine) {
         let _ = unit.inbox.send(input);
     }
 }
@@ -202,9 +204,12 @@ async fn route_link(common: Arc<Common>, units: Units, mut heard: mpsc::Unbounde
         match event {
             // О машине говорит только хост её воркера.
             LinkEvent::Dirty { worker, dirty } => {
-                if let Some(unit) = lock(&units).get(&dirty.machine)
-                    && lock(&unit.worker).as_deref() == Some(worker.as_str())
-                {
+                let units = lock(&units);
+                let found = units.values().find(|unit| {
+                    let place = lock(&unit.place);
+                    place.machine == dirty.machine && place.worker.as_deref() == Some(worker.as_str())
+                });
+                if let Some(unit) = found {
                     let _ = unit.inbox.send(Input::Dirty { boot_id: dirty.boot_id });
                 }
             }

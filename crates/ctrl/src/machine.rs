@@ -22,7 +22,7 @@ impl Default for Settings {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PointId(pub String);
 
-/// Состояния SPEC §3.5. В Compacting и Restoring автомат пока не входит, в Fencing входит и стоит.
+/// Состояния SPEC §3.5. В Compacting автомат пока не входит.
 /// Fencing — только когда есть готовая подтверждённая точка, иначе вместо него Failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -59,6 +59,18 @@ pub enum Action {
         run: String,
     },
     RemovePoint(PointId),
+    /// Решение о failover на точке `E_last`, старая машина остановлена, порты на стоянке, машина удалена (ADR-0017).
+    Fence {
+        term: u64,
+        epoch: u64,
+        point: PointId,
+    },
+    /// Новая машина из `E_last` на резервном воркере: диски, порты, `Promote`, старые диски удалены.
+    Restore {
+        term: u64,
+        epoch: u64,
+        point: PointId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +122,12 @@ pub enum Event {
     HeartbeatLost,
     HeartbeatBack,
     NodeDead,
+    /// [`Action::Fence`] выполнено.
+    Fenced,
+    /// [`Action::Restore`] выполнено: агент новой машины ответил с этим `boot_id`, удержанное выпущено.
+    Restored {
+        boot_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -122,6 +140,8 @@ enum Step {
     Ready { epoch: u64, point: PointId },
     Confirm { epoch: u64, point: PointId },
     Release { epoch: u64, previous: Option<PointId> },
+    Fence,
+    Restore,
 }
 
 #[derive(Debug)]
@@ -140,7 +160,7 @@ pub struct Machine {
     /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
     dirty: Option<Duration>,
     silent: bool,
-    halted: Option<State>,
+    failed: bool,
     retry_at: Option<Duration>,
     /// Все проваленные точки текущей эпохи: их ответы и отказы могут прийти в любом порядке.
     failed_points: Vec<PointId>,
@@ -162,7 +182,7 @@ impl Machine {
             last: None,
             dirty: None,
             silent: false,
-            halted: None,
+            failed: false,
             retry_at: Some(Duration::ZERO),
             failed_points: Vec::new(),
             removals: Vec::new(),
@@ -178,12 +198,25 @@ impl Machine {
     }
 
     pub fn state(&self) -> State {
-        match self.halted {
-            Some(state) => state,
-            None if self.base.is_none() => State::Arming,
-            None if self.silent => State::Suspect,
-            None => State::Protected,
+        match self.step {
+            _ if self.failed => State::Failed,
+            Step::Fence => State::Fencing,
+            Step::Restore => State::Restoring,
+            _ if self.base.is_none() => State::Arming,
+            _ if self.silent => State::Suspect,
+            _ => State::Protected,
         }
+    }
+
+    /// Поколение: растёт с каждым решением о failover.
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
+    /// Ответ на вызов прошлого поколения: он о машине, которой уже нет, и автомату его не отдают. Отказ удалить точку
+    /// годен всегда — её всё равно надо удалить.
+    pub fn stale(&self, term: u64, event: &Event) -> bool {
+        term != self.term && !matches!(event, Event::Failed(Action::RemovePoint(_)))
     }
 
     /// E_last: последняя готовая и подтверждённая эпоха и её точка.
@@ -193,7 +226,7 @@ impl Machine {
 
     /// Когда прислать [`Event::Tick`]; `None` — ждать только событий.
     pub fn deadline(&self) -> Option<Duration> {
-        if self.halted.is_some() {
+        if self.failed {
             return None;
         }
         let window = match self.step {
@@ -205,7 +238,10 @@ impl Machine {
 
     /// `now` — монотонное время от любой точки отсчёта.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
-        if self.halted.is_some() {
+        let failing = matches!(self.step, Step::Fence | Step::Restore);
+        // О старой машине во время failover слушать нечего: только сроки и ответы на свои действия.
+        let own = matches!(event, Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. });
+        if self.failed || failing && !own {
             return Vec::new();
         }
         match event {
@@ -214,10 +250,10 @@ impl Machine {
                 self.boot_id = Some(boot_id);
                 return self.seal();
             }
-            Event::Rejected if matches!(self.step, Step::Prepare) => self.halted = Some(State::Failed),
+            Event::Rejected if matches!(self.step, Step::Prepare) => self.failed = true,
             Event::Dirty { boot_id } => {
-                if self.rebooted(&boot_id) {
-                    return Vec::new();
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
                 }
                 match self.step {
                     Step::Idle => self.step = Step::Window { until: now + self.settings.window },
@@ -226,7 +262,10 @@ impl Machine {
                 }
             }
             Event::Sealed { epoch, held, boot_id, run } => {
-                if !self.rebooted(&boot_id) && matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
+                if matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
                     self.run = run;
                     // Базовая точка нужна и при пустой очереди; пустая эпоха в цикле закрывается без снимка.
                     return if held == 0 && self.base.is_some() {
@@ -267,8 +306,10 @@ impl Machine {
                 }
             }
             Event::Status { epoch, boot_id } => {
-                if !self.rebooted(&boot_id)
-                    && let Step::Confirm { epoch: e, point } = &self.step
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
+                if let Step::Confirm { epoch: e, point } = &self.step
                     && *e == epoch
                 {
                     let point = point.clone();
@@ -306,7 +347,16 @@ impl Machine {
                     return self.call().into_iter().collect();
                 }
             }
-            Event::NodeDead => self.lose_machine(),
+            Event::NodeDead => return self.lose_machine(),
+            Event::Fenced if matches!(self.step, Step::Fence) => return self.go(Step::Restore),
+            Event::Restored { boot_id } if matches!(self.step, Step::Restore) => {
+                self.boot_id = Some(boot_id);
+                // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21).
+                (self.base, self.silent) = (None, false);
+                self.epoch = self.last.as_ref().map_or(self.epoch, |(epoch, _)| *epoch);
+                return self.seal();
+            }
+            Event::Fenced | Event::Restored { .. } => {}
             Event::Prepared { .. } | Event::Rejected => {}
         }
         Vec::new()
@@ -321,19 +371,21 @@ impl Machine {
         }
     }
 
-    /// Другой boot_id где угодно — машина перезагрузилась, памяти эпохи больше нет (ADR-0013).
-    fn rebooted(&mut self, boot_id: &str) -> bool {
+    /// Другой boot_id где угодно — машина перезагрузилась, памяти эпохи больше нет (ADR-0013). `Some` — что делать.
+    fn rebooted(&mut self, boot_id: &str) -> Option<Vec<Action>> {
         let rebooted = self.boot_id.as_deref().is_some_and(|known| known != boot_id);
-        if rebooted {
-            self.lose_machine();
-        }
-        rebooted
+        rebooted.then(|| self.lose_machine())
     }
 
-    /// Памяти машины больше нет. Поднимать есть из чего — FENCING; нет готовой точки — FAILED: FENCING удалил бы
-    /// единственную машину.
-    fn lose_machine(&mut self) {
-        self.halted = Some(if self.last.is_some() { State::Fencing } else { State::Failed });
+    /// Памяти машины больше нет. Поднимать есть из чего — FENCING с новым поколением; нет готовой точки — FAILED:
+    /// FENCING удалил бы единственную машину.
+    fn lose_machine(&mut self) -> Vec<Action> {
+        if self.last.is_none() {
+            self.failed = true;
+            return Vec::new();
+        }
+        self.term += 1;
+        self.go(Step::Fence)
     }
 
     /// Вызов текущего шага. В SUSPECT вызова Release нет.
@@ -345,6 +397,8 @@ impl Machine {
             Step::Capture { epoch } => Some(Action::Capture { term, epoch }),
             Step::Confirm { epoch, .. } => Some(Action::Status { epoch }),
             Step::Release { epoch, .. } if !self.silent => Some(Action::Release { term, epoch, run: self.run.clone() }),
+            Step::Fence => self.last.clone().map(|(epoch, point)| Action::Fence { term, epoch, point }),
+            Step::Restore => self.last.clone().map(|(epoch, point)| Action::Restore { term, epoch, point }),
             _ => None,
         }
     }
