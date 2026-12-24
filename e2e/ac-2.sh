@@ -12,6 +12,7 @@ dd if=/dev/zero bs=1 count=200 2>/dev/null >/dev/udp/${ADDRESS%.*}.250/9; done'"
 }
 
 e2e_start ac-2
+need_tcpdump "$(worker_node "$PLACE")"
 machine_up
 wire_start
 protect

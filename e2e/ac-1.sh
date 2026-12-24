@@ -6,6 +6,7 @@
 : "${AC1_IDLE_S:=60}"
 
 e2e_start ac-1
+need_tcpdump "$(worker_node "$PLACE")"
 machine_up
 wire_start
 protect

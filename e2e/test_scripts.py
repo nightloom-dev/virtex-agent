@@ -92,6 +92,12 @@ class Call(socketserver.StreamRequestHandler):
         self.say("1", text)
 
 
+def listening(*ports):
+    """/proc/net/tcp машины, где эти порты слушают, а на порт 22 смотрит ещё и чужое соединение."""
+    rows = [f"00000000:{port:04X} 00000000:0000 0A" for port in ports] + ["0100007F:C001 0100007F:0016 01"]
+    return "\n".join(f"{n:4}: {row} 00000000:00000000" for n, row in enumerate(rows))
+
+
 def host(args):
     """Куда идёт ssh."""
     return args[args.index("--") + 1]
@@ -123,6 +129,8 @@ class Stand:
         "open_pool": False,  # пул на деле не закрылся
         "dies": False,  # контроллер упадёт посреди failover, а не после него
         "key": None,  # где лежит ключ Control API: guest или файл воркера
+        "late": 0,  # sshd в машине открывает порт на столько секунд позже Redis
+        "bare": False,  # на узлах нет tcpdump
     }
 
     def __init__(self, **odd):
@@ -131,6 +139,7 @@ class Stand:
         self.run, self.lock = Run(), threading.RLock()
         self.live, self.count, self.labels = {}, collections.Counter(), []
         self.loaded = self.paused = False
+        self.shell_at = None  # когда sshd в машине откроет порт
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь
@@ -214,12 +223,16 @@ class Stand:
                 if self.tunnel != (self.wire_at == "u@control"):
                     self.wrong.append(f"tcpdump не там: {line}")
                 call.say("2", "listening on any")
-            elif self.shut:
+            elif self.shut or args[0] == "ssh" and not self.shell():
                 call.say("2", "lazarus-bench: не подключились: timed out")
                 return 2
             else:
                 self.load(True)
         return self.tcpdump(call) if name == "ssh" else self.bench(call)
+
+    def shell(self):
+        self.shell_at = self.shell_at or self.run.now + self.late * SECOND
+        return self.run.now >= self.shell_at
 
     def bench(self, call):
         self.clients.append(call)
@@ -379,7 +392,9 @@ class Stand:
             self.wire.say("2", "tcpdump: " + tcpdump(0, received=EARLY).replace("\n", ", "))
         elif "kill -INT" in line:
             self.wire_stop.set()
-        elif not any(part in line for part in ["command -v tcpdump", " serve ", "rm -f /tmp/"]):
+        elif "command -v tcpdump" in line:
+            return int(self.bare)
+        elif not any(part in line for part in [" serve ", "rm -f /tmp/"]):
             return self.unknown(call, "ssh", line)
 
     def search(self, command, script):
@@ -494,6 +509,8 @@ class Stand:
     def guest(self, call, script):
         if "redis-cli ping" in script:
             call.out("PONG")
+        elif "/proc/net/tcp" in script:
+            call.out(listening(6379, *[22] * self.shell()))
         elif "sysrq-trigger" in script:
             if not self.paused:
                 self.wrong.append("агент убит при работающем контроллере")
@@ -553,7 +570,7 @@ class Play(unittest.TestCase):
                     "PATH": f"{self.home / 'stub'}:{os.environ['PATH']}",
                     "HOME": str(self.home),
                     "STAND": str(server.server_address[1]),
-                    "E2E_WAIT_S": "20",  # это настоящие секунды: их считает bash
+                    "E2E_WAIT_S": "40",  # время стенда: по секунде на попытку
                     "VIRTAX_API": "https://stand.invalid",
                     "VIRTAX_API_KEY": KEY,
                     "LAZARUS_CTRL": "ctrl.invalid:7600",
@@ -659,8 +676,9 @@ class Scripts(Play):
             if len(stand.faults) == 4:
                 stand.disconnect()
 
+        demo = {"LAZARUS_DEMO_IMAGE": "registry.invalid/lazarus-demo:t"}
         for why, want, stand in [
-            ("failover: 5 из 5", 0, Stand()),
+            ("failover: 5 из 5", 0, Stand(late=9)),
             ("отчёт по папке прогона", 1, Stand(lossy=True)),
             ("шаг DISKS вместо FENCED", 1, Stand(third=swapped)),
             ("boot_id сменился: b1 → b2", 1, Stand(cold=True)),
@@ -669,9 +687,17 @@ class Scripts(Play):
             ("закрылись все её соединения", 1, Stand(on={"reboot worker1": late})),
         ]:
             with self.subTest(why):
-                code, out = self.play("ac-4.sh", stand, LAZARUS_DEMO_IMAGE="registry.invalid/lazarus-demo:t")
+                code, out = self.play("ac-4.sh", stand, **demo)
                 self.assertEqual((code, why in out), (want, True), out)
                 self.assertIn("reboot", stand.faults)
+        code, out = self.play("ac-4.sh", stand := Stand(late=9), **demo, E2E_WAIT_S="5")
+        self.assertEqual((code, "не дождались: sshd в машине" in out, stand.faults), (1, True, []), out)
+
+    def test_no_tcpdump(self):
+        for script, *row in ["ac-1.sh"], ["ac-2.sh"], ["ac-9.sh"], ["ac-11.sh", "pool"]:
+            with self.subTest(script):
+                code, out = self.play(script, stand := Stand(bare=True), *row)
+                self.assertEqual((code, "нет tcpdump" in out, stand.count["disk"]), (1, True, 0), out)
 
     def test_ac6(self):
         code, out = self.play("ac-6.sh", stand := Stand())
@@ -695,9 +721,9 @@ class Scripts(Play):
         for why, want, stand, env in [
             ("старая машина отвечала: пакетов 1", 1, Stand(leak=True), {}),
             ("и до обрыва пакетов машины на ingress не видно", 1, Stand(blind=True), {}),
-            ("не дождались: worker1 завершил старую машину", 1, Stand(immortal=True), {"E2E_WAIT_S": "3"}),
+            ("не дождались: worker1 завершил старую машину", 1, Stand(immortal=True), {}),
             ("failover кончился не за то время", 1, Stand(), {"AC9_CUT_S": "13"}),
-            ("не дождались: снова под защитой", 1, Stand(), {"AC9_CUT_S": "5", "E2E_WAIT_S": "3"}),
+            ("не дождались: снова под защитой", 1, Stand(), {"AC9_CUT_S": "5"}),
             ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect}), {}),
             ("boot_id сменился", 1, Stand(cold=True), {}),
             ("отчёт по папке прогона", 1, Stand(lossy=True), {}),
@@ -720,7 +746,7 @@ class Scripts(Play):
             ("host", "эпох подтверждено", 0, Stand(), {}),
             ("host", "защита прерывалась: FENCING", 1, Stand(on={"host worker1": suspected}), {}),
             ("host", "оборвались соединения клиентов", 1, Stand(broken=True), {}),
-            ("host", "не дождались: lazarus-host на worker1", 1, Stand(blind=True), {"E2E_WAIT_S": "3"}),
+            ("host", "не дождались: lazarus-host на worker1", 1, Stand(blind=True), {}),
             ("pool", "пул закрыт, с", 0, Stand(ahead=20 * MS), {}),
             ("pool", "без пула наружу вышло пакетов: 1", 1, Stand(leak=True), {}),
             ("pool", "без пула стали готовы точки", 1, Stand(open_pool=True), {}),
