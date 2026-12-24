@@ -23,14 +23,24 @@
   образа и копии), `stop` и `start` (до фазы `stopped` после `Stop` и `running` после `Create`).
 - `NETWORK` — единственная сеть (`default`), `WORKERS` — `worker-1`, `worker-2`.
 
-Бинарь `lazarus-fake-virtax` (вся система на одной машине для `e2e/sim.sh`) ещё не сделан.
+- `Fake::serve_worker(worker, путь)` — unix-сокет воркера `virtax.cluster.Hosted` (`WhoIs`, `Call`).
+- `Fake::packet(machine, пакет)` — приложение машины отдаёт пакет наружу; `Fake::sent(machine)` — что ушло,
+  `Fake::written(machine)` — что помнит память машины (ушедшее и не попавшее туда — потерянные данные).
+- `Fake::guest_socket(путь)` — дальше за guest-сервис всех машин отвечает настоящий агент на этом unix-сокете.
+
+Бинарь `lazarus-fake-virtax <адрес> <каталог> [<сокет агента>]`: Control API, сокеты `<каталог>/worker-{1,2}.sock`,
+печатает `ready`. Машин сам не создаёт.
 
 ## Что есть
 
-Проверено только на подделке (`crates/fake/tests/api.rs`, настоящий SDK); на virtax не проверялось ничего.
+Проверено только на подделке (`crates/fake/tests/`, настоящий SDK); на virtax не проверялось ничего.
 
 - `Machine`: `Create` (образ или точка, `on`, адрес), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`;
-  `Inside/Services`.
+  `Inside/Services`, `Inside/Call`.
+- Гость — только `lazarus-guest`. Его запускает сервис в списке работающей машины; init зовёт `Configure`, а после старта из
+  точки — `Hook{AFTER_START_FROM_POINT}`. Без сокета это гость в памяти: правила `Guard` по
+  `guard-guest-host-ctrl.proto`, свой `boot_id`. Память снимается через `taken` после `Capture`, стирается остановкой;
+  у настоящего агента её не снимают. `Door.Dirty` гость в памяти не зовёт, хука `BEFORE_CAPTURE` нет.
 - `Disk`: `FromImage`, `Create`, `Copy`, `Get`, `Ready`, `Remove`. `Point`: `Get`, `List`, `Ready`, `Update`, `Pin`, `Unpin`,
   `Remove`.
 - `Cluster`: `Nodes`, `Leadership`, `Events` (`after`, `follow`, `machine`; номера с пропусками, у событий одного коммита
@@ -42,7 +52,7 @@
 
 ## Зависит от
 
-`virtax-control-api`, `virtax-cluster-proto`, `virtax-machine`; настоящий SDK `virtax` — в тестах.
+`contracts`, `virtax-control-api`, `virtax-cluster-proto`, `virtax-machine`; настоящий SDK `virtax` — в тестах.
 
 ## Заметки для воркера
 
@@ -72,4 +82,8 @@
 - `Pin` проваленной точки — `PointFailed` (в npm `NotReady`).
 - Машину, которая ещё не запустилась, можно остановить (тогда не запустится) и удалить.
 - `Events` без `follow` следит дальше; без `after` отдаёт только новые.
+- `Hosted`: отказы `WhoIs` и `Call` — `NoSuchCaller`, `NotFound`; `WhoIs` фазу машины не смотрит. В вызове ровно одно
+  сообщение.
+- Вызов гостя неработающей машины — `WrongPhase`; чужой guest-сервис или молчащий сокет — `NothingListens`.
+- Новый `Configure` (`why = 1`) — только когда сменился конфиг; снятый с машины сервис забывает эпохи и удержанное.
 - Неизвестный `on` у `Create` и имя гостевого сервиса принимаются как есть.

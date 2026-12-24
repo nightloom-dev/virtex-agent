@@ -550,6 +550,7 @@ dependencies = [
 name = "lazarus-fake-virtax"
 version = "0.0.0"
 dependencies = [
+ "contracts",
  "prost",
  "prost-types",
  "tokio",

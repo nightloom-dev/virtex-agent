@@ -1,6 +1,8 @@
 //! Подделка virtax 0.1.18 для тестов `ctrl` и `host` (ADR-0015). Назначение и правила — docs/modules/fake.md.
 
 mod cluster;
+mod guest;
+mod hosted;
 mod machine;
 mod refusal;
 mod storage;
@@ -9,6 +11,7 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -128,6 +131,30 @@ impl Fake {
         self.world.lock().delays = delays;
     }
 
+    /// Дальше guest-сервис каждой машины отвечает настоящий агент на этом unix-сокете. Его память подделка не снимает.
+    pub fn guest_socket(&self, socket: impl Into<PathBuf>) {
+        self.world.lock().agent_socket = Some(socket.into());
+    }
+
+    /// Приложение машины отдаёт пакет наружу: агент в памяти держит его до `Release` или `Promote`.
+    ///
+    /// # Errors
+    ///
+    /// Машины нет, она не работает или за неё отвечает настоящий агент.
+    pub fn packet(&self, machine: &str, packet: &str) -> Result<(), Status> {
+        self.world.lock().packet(machine, packet.to_owned())
+    }
+
+    /// Пакеты машины, ушедшие наружу, по порядку. Переживают машину.
+    pub fn sent(&self, machine: &str) -> Vec<String> {
+        self.world.lock().sent.get(machine).cloned().unwrap_or_default()
+    }
+
+    /// Все пакеты, что помнит память машины: ушедшее наружу и не попавшее сюда — потерянные данные.
+    pub fn written(&self, machine: &str) -> Vec<String> {
+        self.world.lock().memory.get(machine).map(|memory| memory.written.clone()).unwrap_or_default()
+    }
+
     /// Гасит сервер и ждёт, пока закроются все соединения. После этого адрес свободен для новой подделки.
     pub async fn stop(mut self) {
         self.world.stopped.send_replace(true);
@@ -237,6 +264,13 @@ struct State {
     disks: BTreeMap<String, Disk>,
     points: BTreeMap<String, Point>,
     events: Vec<Event>,
+    /// Память работающих машин.
+    memory: BTreeMap<String, guest::Memory>,
+    /// Память, снятая с точкой.
+    snapshots: BTreeMap<String, guest::Memory>,
+    /// Что ушло наружу, по машинам.
+    sent: BTreeMap<String, Vec<String>>,
+    agent_socket: Option<PathBuf>,
 }
 
 impl State {
