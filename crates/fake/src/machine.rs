@@ -82,7 +82,10 @@ impl State {
                         None => {
                             net.address = match block {
                                 // Сам virtax раздаёт и те адреса, что назвать нельзя (A-44).
-                                Some(block) => block.map(|a| Ipv4Addr::from(a).to_string()).find(|a| !used(a)),
+                                Some(block) => {
+                                    let free = block.map(|a| Ipv4Addr::from(a).to_string()).find(|a| !used(a));
+                                    Some(free.ok_or_else(|| refusal::no_address_free(range))?)
+                                }
                                 None => (2..).map(|n| format!("10.232.0.{n}")).find(|a| !used(a)),
                             };
                         }

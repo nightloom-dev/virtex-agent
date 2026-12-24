@@ -27,9 +27,10 @@
 - `Fake::packet(machine, пакет)` — приложение машины отдаёт пакет наружу; `Fake::sent` — что ушло, `Fake::written` — что
   помнит память (ушедшее, но не в ней — потерянные данные). `Fake::guest_socket(путь)` — за guest-сервис всех
   машин отвечает настоящий агент.
-- Отказы: `kill_worker` (без питания), `isolate_worker` (без сети), `return_worker` (сразу после `kill_worker` — перезагрузка
-  быстрее `dead_after`), `strand(machine)` (после `kill_worker`), `kill_vmm(machine)`, `stop_pool` / `start_pool`, `refuse_next` (следующий вызов, кроме `Cluster/*`,
-  отклонён: в SDK это `Error::Transport`). `alive(machine)` — есть ли где-то процесс.
+- Отказы: `kill_worker` (без питания), `isolate_worker` (без сети), `return_worker` (сразу после `kill_worker` —
+  перезагрузка быстрее `dead_after`), `strand(machine)` (после `kill_worker`), `kill_vmm(machine)`, `stop_pool` /
+  `start_pool`, `refuse_next` (следующий вызов, кроме `Cluster/*`, отклонён: в SDK это `Error::Transport`).
+  `alive(machine)` — есть ли где-то процесс.
 - Порты: `reach(port)` — что увидит клиент (`Reach::{Refused, Silent, Machine}`), `reached(port)` — вся история.
 
 Бинарь `lazarus-fake-virtax <адрес> <каталог> [<сокет агента>]`: Control API, сокеты `<каталог>/worker-{1,2}.sock`,
@@ -39,16 +40,16 @@
 
 Проверено только тестами модуля; с virtax подделку не сверяли.
 
-- `Machine`: `Create` (образ или точка, `on`, адрес, сеть), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`, `Unplug` (только
-  сетевые карты);
-  `Inside/Services`, `Inside/Call`.
+- `Machine`: `Create` (образ или точка, `on`, адрес, сеть), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`,
+  `Unplug` (только сетевые карты); `Inside/Services`, `Inside/Call`.
 - Гость — только `lazarus-guest`: сервис в списке работающей машины; init зовёт `Configure`, после старта из точки —
   `Hook{AFTER_START_FROM_POINT}`. Без сокета это гость в памяти с правилами `Guard` из `guard-guest-host-ctrl.proto`;
   `boot_id` живёт с памятью машины, `run` — с агентом. Память снимается через `taken` после `Capture`; у настоящего агента не
   снимается. `Door.Dirty` и хука `BEFORE_CAPTURE` нет.
 - Застрявшая (`strand`): `running` с `waiting`, событий нет; вызов в неё — `NoSuchCaller`, `WhoIs` её называет; точки не
   готовятся; `Stop` меняет только `wanted`: `Remove` пройдёт лишь на мёртвом воркере.
-- Сеть с `range`: без адреса — наименьший свободный с первого; первый, второй и последний не назвать (`NotOfTheNetwork`).
+- Сеть с `range`: без адреса — наименьший свободный с первого, кончились — `NoAddressFree`; адрес вне `range`,
+  первый, второй и последний не назвать (`NotOfTheNetwork`).
 - `Disk`: `FromImage`, `Create`, `Copy`, `Get`, `List`, `Ready`, `Remove`. `Point`: `Get`, `List`, `Ready`, `Update`, `Pin`, `Unpin`,
   `Remove`. `Port`: `Allocate`, `Get`, `List`, `Update`, `Point`. `Network`: `Create`, `Get`, `List`, `Remove`.
 - `Cluster`: `Nodes` (с `health`), `Leadership`, `Pool`, `Events` (`after`, `follow`, `machine`, `node`; номера с
@@ -111,5 +112,4 @@
 - `Configure` с `why = 1` — только при смене конфига у слушающего агента; снятый сервис забывает эпохи и удержанное,
   `boot_id` остаётся.
 - `Unplug` даёт `Changed` машины; порт на снятую карту цель хранит, `reach` — `Silent`.
-- Адрес вне `range` — тоже `NotOfTheNetwork`; кончились адреса блока — карта без адреса.
 - Неизвестный `on` у `Create` и имя гостевого сервиса принимаются как есть.

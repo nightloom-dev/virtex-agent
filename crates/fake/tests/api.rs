@@ -1015,6 +1015,20 @@ async fn a_network_with_a_range_gives_out_addresses_that_cannot_be_named() {
         let refused = create(Some(refused)).await;
         assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NotOfTheNetwork { .. }))), "{refused:?}");
     }
+
+    let tiny = client.networks().create().name("tiny").range("10.141.0.0/30").await.expect("сеть");
+    let create = async || {
+        let boot = disk(&client).await;
+        client.machines().create_oci(&boot.id, Size::default()).net(Net::new("net0", tiny.id.clone())).await
+    };
+    for given in ["10.141.0.0", "10.141.0.1", "10.141.0.2", "10.141.0.3"] {
+        assert_eq!(address(&create().await.expect("машина")), given);
+    }
+    let full = create().await;
+    assert!(
+        matches!(&full, Err(Error::Exhausted(virtax::Exhausted::NoAddressFree { block })) if block == "10.141.0.0/30"),
+        "{full:?}"
+    );
 }
 
 #[tokio::test]
