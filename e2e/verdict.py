@@ -314,6 +314,13 @@ class Report:
         if not ok:
             self.bad.append(why)
 
+    def show(self):
+        """Напечатать всё; код выхода."""
+        print("\n".join(self.lines))
+        for why in self.bad:
+            print(f"НАРУШЕНИЕ: {why}")
+        return 1 if self.bad else 0
+
 
 def held(log, wire, report):
     """Общее для AC-1 и AC-2: снаружи ровно то, что выпущено, и не раньше готовности точки."""
@@ -509,10 +516,7 @@ def main(argv):
     except Broken as why:
         print(f"вывода нет: {why}")
         return 1
-    print("\n".join(r.lines))
-    for why in r.bad:
-        print(f"НАРУШЕНИЕ: {why}")
-    return 1 if r.bad else 0
+    return r.show()
 
 
 if __name__ == "__main__":
