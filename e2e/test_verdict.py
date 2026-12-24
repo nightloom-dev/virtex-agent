@@ -229,10 +229,12 @@ class Reading(unittest.TestCase):
 class Ac1(unittest.TestCase):
     def judge(self, *change, idle=lambda whole: whole, **kw):
         run, whole = quiet(*change, **kw)
-        return v.ac1(run.events(), sorted(run.wire), idle(whole)).bad
+        self.report = v.ac1(run.events(), sorted(run.wire), idle(whole))
+        return self.report.bad
 
     def test_whole_run_is_green(self):
         self.assertEqual(self.judge(), [])
+        self.assertIn("пакетов раньше PointReady: 0", self.report.lines)
         rebase = self.judge(in_idle=lambda run: run.window(length=5_000 * MS, packets=0))
         self.assertEqual(rebase, [], "новая базовая точка в простое разрешена, и с пустой очередью")
         self.assertEqual(self.judge(before=Run.failed_point), [], "проваленная точка до череды ей не мешает")
@@ -267,6 +269,8 @@ class Ac1(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertTrue(self.judge(change))
+        self.assertEqual(self.judge(early), ["утечка: не меньше 1 пакетов, впервые на эпохе 21"])
+        self.assertIn("пакетов раньше PointReady: не меньше 1", self.report.lines)
         self.assertIn("не тот интерфейс", self.judge(lambda run: run.wire.clear())[0])
         self.assertTrue(self.judge(count=37), "39 эпох подряд, а нужно 40")
         self.assertEqual(self.judge(count=38), [], "ровно 40: базовая, 38 и одна после простоя")
@@ -381,6 +385,7 @@ class Ac5(unittest.TestCase):
             "посреди серии failover": {"middle": Run.failover},
             "посреди серии новая постановка под защиту": {"middle": lambda run: run.state("ARMING")},
             "в конце защита пропала": {"end": lambda run: run.state("FAILED")},
+            "в конце защиту сняли": {"end": lambda run: run.state("UNSPECIFIED")},
         }.items():
             with self.subTest(name):
                 self.assertTrue(self.judge(**kw))
@@ -466,6 +471,7 @@ class Chain(unittest.TestCase):
             "две машины вместо одной": {"steps": twice},
             "выпущенная эпоха потеряна": {"back": 1},
             "машина потеряна насовсем": {"end": lambda run: run.state("FAILED")},
+            "защиту сняли": {"end": lambda run: run.state("UNSPECIFIED")},
         }.items():
             with self.subTest(name):
                 self.assertTrue(self.judge(**kw))

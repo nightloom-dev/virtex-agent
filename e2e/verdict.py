@@ -223,6 +223,9 @@ def longest_generation(log):
     return best
 
 
+UNPROTECTED = ("FAILED", "UNSPECIFIED")  # второе — защиту сняли меткой (ADR-0021)
+
+
 def states(log):
     """Переходы состояния: время и новое состояние."""
     return [(e["time_us"], e["state"]["to"]) for e in log if e.get("state")]
@@ -322,7 +325,7 @@ def held(log, wire, report):
     report.say("пакетов снаружи", len(wire))
     report.say("пакетов раньше PointReady", leaked and f"не меньше {leaked}")
     report.need(wire, "снаружи не видно ни одного пакета: не тот интерфейс или фильтр")
-    report.need(not leaked, f"утечка: {leaked} пакетов, впервые на эпохе {first}")
+    report.need(not leaked, f"утечка: не меньше {leaked} пакетов, впервые на эпохе {first}")
     # Недосчитались пакетов — значит, смотрели не туда, и ноль утечек ничего не доказывает.
     report.need(len(wire) >= released, f"снаружи меньше, чем выпущено: {len(wire)} из {released}")
     if len(wire) >= released and late(done, wire) > 0.1:
@@ -385,7 +388,7 @@ def ac5(log, unit):
     # На 0.1.18 предел слоёв отказа не даёт: точка просто не становится готовой за срок (A-36).
     failed = max(unit["counters"]["points_failed"], sum(1 for e in log if e.get("point_failed")))
     begin = next(at for at, to in states(log) if to == "PROTECTED")
-    lost = [to for at, to in states(log) if at > begin and to in ("ARMING", "FENCING", "RESTORING", "FAILED")]
+    lost = [to for at, to in states(log) if at > begin and to in ("ARMING", "FENCING", "RESTORING", *UNPROTECTED)]
     lost += [f"failover, term {f.term}" for f in failovers(log)]
     r.say("эпох", len(epochs(log)))
     r.say("поколений подряд", len(closed))
@@ -422,7 +425,8 @@ def chain(log, count):
             r.say(f"term {f.term}, в окне потеряно эпох", f.lost)
         r.need(not f.lost or f.in_window, f"term {f.term}: выпущено {f.lost} эпох новее точки {f.epoch}")
     r.need(len(done) == count, f"failover {len(done)}, а отказов {count}")
-    r.need("FAILED" not in [to for _, to in states(log)], "машина осталась без защиты: FAILED")
+    lost = [to for _, to in states(log) if to in UNPROTECTED]
+    r.need(not lost, f"машина осталась без защиты: {', '.join(lost)}")
     return r
 
 
