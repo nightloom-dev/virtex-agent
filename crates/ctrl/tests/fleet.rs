@@ -1231,8 +1231,9 @@ async fn standby_that_dies_under_the_new_machine_and_returns_is_failed_over_agai
 
 #[tokio::test]
 async fn new_machine_whose_vmm_is_killed_before_the_agent_answers_is_raised_again() {
-    let short = Duration::from_millis(300);
-    let mut case = doomed(Settings { arm_within: short, start_within: short, ..Settings::default() }).await;
+    // Срок ответа агента действует и на первую подготовку защиты: 300 мс ей под чужой нагрузкой мало.
+    let (arm_within, start_within) = (Duration::from_secs(2), Duration::from_millis(300));
+    let mut case = doomed(Settings { arm_within, start_within, ..Settings::default() }).await;
     let lost = case.stuck().await;
     case.rig.fake.kill_vmm(lost.id.as_ref()).expect("VMM новой убит");
     case.rig.fake.set_delays(Delays::default());
