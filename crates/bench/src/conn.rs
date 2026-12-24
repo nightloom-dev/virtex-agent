@@ -28,9 +28,7 @@ pub struct Conn {
 
 impl Conn {
     pub async fn open(to: &str, group: Group) -> io::Result<Self> {
-        let stream = TcpStream::connect(to).await?;
-        stream.set_nodelay(true)?;
-        let capped_refused = tune(&stream, group)?;
+        let (stream, capped_refused) = socket(to, group).await?;
         Ok(Self { stream: BufReader::new(stream), capped_refused })
     }
 
@@ -92,6 +90,14 @@ impl Conn {
 
 fn number(text: &str) -> io::Result<usize> {
     text.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "непонятная длина RESP"))
+}
+
+/// Сокет нагрузки с настройками группы; второе — почему ядро не приняло предел паузы у `capped`.
+pub async fn socket(to: &str, group: Group) -> io::Result<(TcpStream, Option<String>)> {
+    let stream = TcpStream::connect(to).await?;
+    stream.set_nodelay(true)?;
+    let capped_refused = tune(&stream, group)?;
+    Ok((stream, capped_refused))
 }
 
 fn tune(stream: &TcpStream, group: Group) -> io::Result<Option<String>> {

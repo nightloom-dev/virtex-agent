@@ -2,6 +2,7 @@
 
 mod conn;
 mod load;
+mod postgres;
 mod run;
 mod ssh;
 
@@ -25,6 +26,8 @@ struct Cli {
 enum Command {
     /// Нагрузка Redis по живым соединениям без переподключений; в конце — сводка строкой JSON.
     Redis(load::Args),
+    /// Переводы между счетами Postgres с журналом, без переподключений; пароль — из LAZARUS_PG_PASSWORD.
+    Postgres(postgres::Args),
     /// Нагрузка на живые сессии системного ssh (оболочка и vim) без переподключений; в конце — сводка строкой JSON.
     Ssh(ssh::Args),
     /// Проверить историю: отчёт строкой JSON, код 1 при нарушениях.
@@ -47,6 +50,7 @@ enum Command {
 async fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Command::Redis(args) => load::run(args).await.map(|()| ExitCode::SUCCESS),
+        Command::Postgres(args) => postgres::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Ssh(args) => ssh::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Check { history, failures } => verify(&history, failures.as_deref()),
         Command::Report { folders, out } => summarize(&folders, &out),

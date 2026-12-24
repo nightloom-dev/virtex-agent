@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,11 +12,44 @@ use lazarus_bench::summary::{Client, Closed, Group, Summary, percentile};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 /// Сколько по концу ждём ответа на уже посланное.
 pub const DRAIN: Duration = Duration::from_secs(5);
 pub const CONNECT: Duration = Duration::from_secs(10);
+
+/// Флаги, общие нагрузкам по своим соединениям (`redis`, `postgres`).
+#[derive(clap::Args)]
+pub struct Live {
+    /// Адрес сервера, ХОСТ:ПОРТ.
+    #[arg(long)]
+    pub to: String,
+    /// Файл истории, перезаписывается.
+    #[arg(long)]
+    pub history: PathBuf,
+    /// Клиенты с keepalive: половина plain, половина capped.
+    #[arg(long, default_value_t = 4)]
+    pub clients: u32,
+    /// Ещё столько клиентов без keepalive.
+    #[arg(long, default_value_t = 0)]
+    pub no_keepalive: u32,
+    /// Пауза клиента между записями.
+    #[arg(long, default_value_t = 0)]
+    pub pause_ms: u64,
+    /// Без него — до SIGTERM или SIGINT.
+    #[arg(long)]
+    pub seconds: Option<u64>,
+    /// Сколько итоговая сверка ждёт сервер, не продвигаясь.
+    #[arg(long, default_value_t = 10)]
+    pub verify_s: u64,
+}
+
+impl Live {
+    /// Номер читателя итоговой сверки: следующий за клиентами.
+    pub fn reader(&self) -> u32 {
+        self.clients + self.no_keepalive + 1
+    }
+}
 
 /// История на диске: строка записана до того, как операция попала в сводку и клиент послал следующую.
 pub struct History {
@@ -146,6 +179,51 @@ pub async fn drive<T: 'static>(
         }
     }
     Ok((done, began.elapsed().as_secs_f64()))
+}
+
+/// Подключает клиентов по группам и ведёт их до конца прогона. `open` — одно соединение и почему ядро не приняло предел
+/// паузы; `client` — работа клиента на нём.
+pub async fn launch<C, F>(
+    history: &History,
+    live: &Live,
+    signals: Signals,
+    open: impl AsyncFn(Group) -> io::Result<(C, Option<String>)>,
+    work: impl Fn(Client, C, watch::Receiver<bool>) -> F,
+) -> Result<Summary>
+where
+    F: Future<Output = io::Result<Client>> + Send + 'static,
+{
+    let mut connected = Vec::new();
+    let mut clients = Vec::new();
+    let mut capped_refused = None;
+    for number in 1..live.reader() {
+        let group = match number {
+            n if n > live.clients => Group::NoKeepalive,
+            n if n % 2 == 0 => Group::Capped,
+            _ => Group::Plain,
+        };
+        let mut me = client(number, group);
+        match timeout(CONNECT, open(group)).await.map_err(io::Error::from).flatten() {
+            Ok((conn, refused)) => {
+                capped_refused = capped_refused.or(refused);
+                connected.push((me, conn));
+            }
+            Err(e) => {
+                // Сразу: время события — время этого отказа, а не конца всех подключений.
+                history.close(&mut me, e.to_string())?;
+                clients.push(me);
+            }
+        }
+    }
+    ensure_connected(connected.len(), &clients)?;
+    let (stop, stopping) = watch::channel(false);
+    let mut tasks = JoinSet::new();
+    for (me, conn) in connected {
+        tasks.spawn(work(me, conn, stopping.clone()));
+    }
+    let (done, seconds) = drive(tasks, stop, live.seconds, signals).await?;
+    clients.extend(done);
+    Ok(Summary { capped_refused, ..summary(clients, seconds) })
 }
 
 /// Сводка по клиентам; поля, которые у нагрузки свои, она дописывает сама.

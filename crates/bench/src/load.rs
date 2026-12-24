@@ -3,7 +3,6 @@
 //! соединению.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,39 +10,19 @@ use anyhow::{Context, Result};
 use lazarus_bench::history::{Op, Outcome};
 use lazarus_bench::summary::{Client, Group, Refused};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::conn::{Conn, Reply};
-use crate::run::{self, CONNECT, History, Signals, Waited};
+use crate::run::{self, History, Live, Signals, Waited};
 
 const READ_BATCH: usize = 500;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Адрес Redis, ХОСТ:ПОРТ.
-    #[arg(long)]
-    to: String,
-    /// Файл истории, перезаписывается.
-    #[arg(long)]
-    history: PathBuf,
-    /// Клиенты с keepalive: половина plain, половина capped.
-    #[arg(long, default_value_t = 4)]
-    clients: u32,
-    /// Ещё столько клиентов без keepalive.
-    #[arg(long, default_value_t = 0)]
-    no_keepalive: u32,
+    #[command(flatten)]
+    live: Live,
     #[arg(long, default_value_t = 100)]
     value_bytes: usize,
-    /// Пауза клиента между записями.
-    #[arg(long, default_value_t = 0)]
-    pause_ms: u64,
-    /// Без него — до SIGTERM или SIGINT.
-    #[arg(long)]
-    seconds: Option<u64>,
-    /// Сколько итоговая сверка ждёт сервер, не продвигаясь.
-    #[arg(long, default_value_t = 10)]
-    verify_s: u64,
 }
 
 /// Что пишется в ключ: сам ключ (он же значение в истории) и набивка до `bytes`.
@@ -101,9 +80,7 @@ impl Load {
     }
 
     fn refuse(&self, why: String) {
-        let mut refused = self.refused.lock().expect("отказы сервера");
-        refused.count += 1;
-        refused.first.get_or_insert(why);
+        self.refused.lock().expect("отказы сервера").add(why);
     }
 
     /// Пишет и читает, пока прогон идёт и соединение цело. `Err` — не записалась история.
@@ -146,8 +123,8 @@ impl Load {
             }
             // За записью с вероятностью 1/2 идёт чтение.
             write = !write || fastrand::bool();
-            if write && self.args.pause_ms > 0 {
-                let broken = run::pause(conn.broken(), &stop, self.args.pause_ms).await;
+            if write && self.args.live.pause_ms > 0 {
+                let broken = run::pause(conn.broken(), &stop, self.args.live.pause_ms).await;
                 if let Some(why) = broken {
                     self.history.close(&mut me, why)?;
                     break;
@@ -160,13 +137,13 @@ impl Load {
     /// Итоговая сверка: читает все ключи. Это отдельный читатель со своими номерами соединений, а не переподключение
     /// клиентов нагрузки. Возвращает, сколько ключей прочитать не вышло.
     async fn read_back(&self, reader: u32, keys: &[String]) -> io::Result<usize> {
-        let wait = Duration::from_secs(self.args.verify_s);
+        let wait = Duration::from_secs(self.args.live.verify_s);
         let (mut left, mut conn, mut number) = (keys, None, 0);
         let mut deadline = Instant::now() + wait;
         while !left.is_empty() && Instant::now() < deadline {
             let Some(open) = &mut conn else {
                 number += 1;
-                conn = timeout(wait, Conn::open(&self.args.to, Group::Plain)).await.ok().and_then(Result::ok);
+                conn = timeout(wait, Conn::open(&self.args.live.to, Group::Plain)).await.ok().and_then(Result::ok);
                 if conn.is_none() {
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -201,51 +178,31 @@ impl Load {
 
 pub async fn run(args: Args) -> Result<()> {
     let signals = Signals::new()?;
-    let history = History::create(&args.history)?;
-    let writers = args.clients + args.no_keepalive;
+    let history = History::create(&args.live.history)?;
+    let writers = args.live.clients + args.live.no_keepalive;
     let keys = (0..writers).map(|_| Mutex::default()).collect();
     let load = Arc::new(Load { args, history, keys, refused: Mutex::default() });
 
-    let (with, without) = (load.args.clients, load.args.no_keepalive);
-    let mut connected = Vec::new();
-    let mut clients = Vec::new();
-    let mut capped_refused = None;
-    for client in 1..=with + without {
-        let group = match client {
-            c if c > with => Group::NoKeepalive,
-            c if c % 2 == 0 => Group::Capped,
-            _ => Group::Plain,
-        };
-        let mut me = run::client(client, group);
-        match timeout(CONNECT, Conn::open(&load.args.to, group)).await.map_err(io::Error::from).flatten() {
-            Ok(conn) => {
-                capped_refused = capped_refused.or_else(|| conn.capped_refused.clone());
-                connected.push((me, conn));
-            }
-            Err(e) => {
-                // Сразу: время события — время этого отказа, а не конца всех подключений.
-                load.history.close(&mut me, e.to_string())?;
-                clients.push(me);
-            }
-        }
-    }
-    run::ensure_connected(connected.len(), &clients)?;
-    let (stop, stopping) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    for (me, conn) in connected {
-        let (load, stopping) = (load.clone(), stopping.clone());
-        tasks.spawn(async move { load.client(me, conn, stopping).await });
-    }
-    let (done, seconds) = run::drive(tasks, stop, load.args.seconds, signals).await?;
-    clients.extend(done);
+    let live = &load.args.live;
+    let mut summary = run::launch(
+        &load.history,
+        live,
+        signals,
+        async |group| {
+            let conn = Conn::open(&live.to, group).await?;
+            let refused = conn.capped_refused.clone();
+            Ok((conn, refused))
+        },
+        |me, conn, stop| {
+            let load = load.clone();
+            async move { load.client(me, conn, stop).await }
+        },
+    )
+    .await?;
 
     let keys: Vec<String> = (0..load.keys.len()).flat_map(|w| std::mem::take(&mut *load.keys_of(w))).collect();
-    let unread = load.read_back(with + without + 1, &keys).await.context("итоговая сверка")?;
-
-    let mut summary = run::summary(clients, seconds);
-    summary.capped_refused = capped_refused;
+    summary.unread = load.read_back(live.reader(), &keys).await.context("итоговая сверка")?;
     summary.refused = std::mem::take(&mut *load.refused.lock().expect("отказы сервера"));
-    summary.unread = unread;
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }

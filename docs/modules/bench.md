@@ -18,6 +18,11 @@
   `clients[]` (`client`, `group`, `acked` — записи, `closed` — `null` или `{at_us, why}`, `longest_us`), `acked`,
   `seconds`, `rps`, `p50_us`/`p95_us`/`p99_us`, `capped_refused`, `refused` (`{count, first}` — ответы с ошибкой),
   `unread`. Код 0, в том числе с обрывами; 2 — не подключились вовсе или не пишется история.
+- `lazarus-bench postgres --to ХОСТ:ПОРТ --user ИМЯ --database БАЗА --history ФАЙЛ [--clients N] [--no-keepalive K]
+  [--accounts A] [--pause-ms M] [--seconds S] [--verify-s V]` — переводы между A (100) счетами; конец, коды, сводка и
+  группы как у `redis`. Пароль — только из окружения `LAZARUS_PG_PASSWORD`. Таблицы `bench_accounts`, `bench_counter`,
+  `bench_journal` заводятся заново при каждом запуске. `unread` — 0 или 2 (журнал и сумма). Код 2 — ещё и когда нет
+  пароля или таблицы не заведены за 10 с.
 - `lazarus-bench ssh --to ХОСТ:ПОРТ --user ИМЯ --key ФАЙЛ --history ФАЙЛ [--no-keepalive N] [--pause-ms M]
   [--seconds S] [--verify-s V]` — конец и коды как у `redis`. Ещё `same`: PID и boot_id оболочек прежние, uptime не шёл
   назад; `unread` — необорванные сессии с keepalive, чью память проверить не вышло. `clients[]`: 1 — оболочка,
