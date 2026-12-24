@@ -6,13 +6,17 @@ mod refusal;
 mod storage;
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use prost_types::Timestamp;
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Status;
 use tonic::transport::Server;
@@ -31,13 +35,31 @@ const CONTROL: &str = "control-1";
 /// Воркеры подделки; машина без `on` встаёт на первый.
 pub const WORKERS: [&str; 2] = ["worker-1", "worker-2"];
 
-/// Сколько длятся шаги `Capture`. По умолчанию нисколько.
-#[derive(Clone, Copy, Debug, Default)]
+/// Сколько идёт то, что на virtax не делается за время ответа. Ни одна задержка по умолчанию не ноль: вызвавший,
+/// который не ждёт, должен получить отказ.
+#[derive(Clone, Copy, Debug)]
 pub struct Delays {
-    /// От вызова до снимка: столько `Capture` не отвечает.
+    /// От ответа `Capture` до снимка.
     pub taken: Duration,
     /// От снимка до `Ready` точки и её дисков.
     pub ready: Duration,
+    /// От ответа `Disk/Create` до `Ready` пустого диска.
+    pub empty: Duration,
+    /// От ответа `Disk/FromImage` до `Ready` диска.
+    pub image: Duration,
+    /// От ответа `Disk/Copy` до `Ready` копии.
+    pub copy: Duration,
+    /// От ответа `Stop` до фазы `stopped`.
+    pub stop: Duration,
+    /// От ответа `Create` до фазы `running`.
+    pub start: Duration,
+}
+
+impl Default for Delays {
+    fn default() -> Self {
+        let small = Duration::from_millis(20);
+        Self { taken: small, ready: small, empty: small, image: small, copy: small, stop: small, start: small }
+    }
 }
 
 /// Запущенная подделка. Уронили ручку — сервер гаснет и рвёт соединения клиентов, а мир пропадает вместе с ним.
@@ -48,11 +70,12 @@ pub struct Fake {
 
 impl Fake {
     /// Control API на `ip:7400`: другой порт SDK у голого адреса не знает.
-    pub async fn start(ip: IpAddr) -> std::io::Result<Self> {
+    pub async fn start(ip: IpAddr) -> io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, virtax_control_api::PORT)).await?;
         let world = Arc::new(World {
-            at: ip.to_string(),
+            at: ip,
             state: Mutex::default(),
+            sockets: Mutex::default(),
             changed: watch::Sender::new(()),
             stopped: watch::Sender::new(false),
         });
@@ -64,8 +87,9 @@ impl Fake {
             .add_service(PointServer::new(api.clone()))
             .add_service(InsideServer::new(api));
         let stopping = world.clone();
+        let keeper = world.clone();
         let server = tokio::spawn(async move {
-            let incoming = TcpListenerStream::new(listener);
+            let incoming = TcpListenerStream::new(listener).map(move |accepted| keeper.keep_socket(accepted?));
             if let Err(error) = router.serve_with_incoming_shutdown(incoming, stopping.stopped()).await {
                 panic!("подделка virtax перестала слушать: {error}");
             }
@@ -73,7 +97,33 @@ impl Fake {
         Ok(Self { world, server })
     }
 
-    /// Действует на следующие `Capture`.
+    /// Подделка на свободном адресе из 127.0.0.0/8, какой достался — скажет [`Fake::ip`]. Для тестов, которые идут
+    /// на одной машине разом.
+    pub async fn start_free() -> io::Result<Self> {
+        let mut tries = 0;
+        loop {
+            let [a, b, c, ..] = RandomState::new().hash_one(()).to_le_bytes();
+            // Второй байт не ноль: на 127.0.x.y обычно слушают чужие.
+            match Self::start(IpAddr::from([127, 1 + a % 254, b, 1 + c % 254])).await {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && tries < 64 => tries += 1,
+                started => return started,
+            }
+        }
+    }
+
+    pub fn ip(&self) -> IpAddr {
+        self.world.at
+    }
+
+    /// Рвёт соединения клиентов. Мир остаётся, новые соединения принимаются.
+    pub fn cut(&self) {
+        for socket in self.world.sockets().drain(..) {
+            // Ошибка значит, что соединение уже закрыто.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Действует на следующие вызовы.
     pub fn set_delays(&self, delays: Delays) {
         self.world.lock().delays = delays;
     }
@@ -93,8 +143,10 @@ impl Drop for Fake {
 }
 
 struct World {
-    at: String,
+    at: IpAddr,
     state: Mutex<State>,
+    /// Вторые ручки принятых соединений: по ним их рвёт `cut`.
+    sockets: Mutex<Vec<std::net::TcpStream>>,
     /// Будит ждущих `Ready` и потоки событий.
     changed: watch::Sender<()>,
     /// Подделку гасят: всё, что ждёт, должно закончиться, иначе соединения не закроются.
@@ -104,6 +156,33 @@ struct World {
 impl World {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sockets(&self) -> MutexGuard<'_, Vec<std::net::TcpStream>> {
+        self.sockets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep_socket(&self, accepted: TcpStream) -> io::Result<TcpStream> {
+        let socket = accepted.into_std()?;
+        let mut sockets = self.sockets();
+        // Вторая ручка держит дескриптор и после ухода клиента: закрытые соединения выбрасываются.
+        sockets.retain(is_open);
+        sockets.push(socket.try_clone()?);
+        drop(sockets);
+        TcpStream::from_std(socket)
+    }
+
+    /// Изменить состояние через `after`, если подделку к тому времени не погасили.
+    fn later(self: &Arc<Self>, after: Duration, change: impl FnOnce(&mut State) + Send + 'static) {
+        // Таймер заводится здесь, а не в задаче: срок отсчитывается от вызова.
+        let timer = tokio::time::sleep(after);
+        let world = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = timer => world.change(change),
+                () = world.clone().stopped() => {}
+            }
+        });
     }
 
     /// Изменить состояние и разбудить ждущих.
@@ -131,6 +210,14 @@ impl World {
                 () = self.clone().stopped() => return Err(gone()),
             }
         }
+    }
+}
+
+/// Соединение, которое клиент ещё не закрыл. Сокет неблокирующий: `peek` не ждёт.
+fn is_open(socket: &std::net::TcpStream) -> bool {
+    match socket.peek(&mut [0]) {
+        Ok(read) => read > 0,
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
     }
 }
 
@@ -204,4 +291,33 @@ fn matches(
             && wanted.labels.iter().all(|(key, value)| labels.get(key) == Some(value))
             && wanted.tags.iter().all(|tag| tags.contains(tag))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ждёт, пока подделка держит ровно столько соединений.
+    async fn holds(fake: &Fake, count: usize) {
+        let held = async {
+            while fake.world.sockets().len() != count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), held).await.expect("вовремя");
+    }
+
+    #[tokio::test]
+    async fn closed_connections_are_not_kept() {
+        let fake = Fake::start_free().await.expect("свободный адрес");
+        let at = SocketAddr::new(fake.ip(), virtax_control_api::PORT);
+        let mut clients = Vec::new();
+        for _ in 0..20 {
+            clients.push(TcpStream::connect(at).await.expect("соединение"));
+        }
+        holds(&fake, 20).await;
+        drop(clients);
+        let _last = TcpStream::connect(at).await.expect("соединение");
+        holds(&fake, 1).await;
+    }
 }

@@ -12,7 +12,7 @@ use crate::{Api, CONTROL, WORKERS, gone};
 impl Api {
     /// Он же лидер: SDK соединяется с `at:7400`.
     fn control(&self) -> proto::Control {
-        proto::Control { name: CONTROL.to_owned(), at: self.0.at.clone(), ..proto::Control::default() }
+        proto::Control { name: CONTROL.to_owned(), at: self.0.at.to_string(), ..proto::Control::default() }
     }
 }
 
@@ -35,7 +35,7 @@ fn about(event: &Event, asked: &api::EventsRequest) -> bool {
 impl Cluster for Api {
     async fn nodes(&self, _: Request<api::NodesRequest>) -> Result<Response<api::NodesAnswer>, Status> {
         let members = WORKERS.map(|name| {
-            let worker = proto::Worker { name: name.to_owned(), at: self.0.at.clone() };
+            let worker = proto::Worker { name: name.to_owned(), at: self.0.at.to_string() };
             proto::Member {
                 node: Some(proto::Learner { kind: Some(proto::learner::Kind::Worker(worker)) }),
                 membership: proto::Membership::Serving.into(),

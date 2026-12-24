@@ -7,7 +7,9 @@ use virtax_control_api::inside::{ServicesRequest, inside_server::Inside};
 use virtax_control_api::machine::{self as api, machine_server::Machine};
 use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_ready, start::From};
 
-use crate::{Api, NETWORK, State, WORKERS, describe, gone, matches, now, refusal};
+use crate::{Api, NETWORK, State, WORKERS, describe, matches, now, refusal};
+
+const STOPPED: &str = "its machine stopped before the point's state was kept";
 
 impl State {
     fn machine(&mut self, id: &str) -> Result<&mut Placed, Status> {
@@ -145,26 +147,27 @@ impl State {
         }
         describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
         machine.id = self.new_id("mch");
-        // Ответ `Create` — ещё `stopped`; запуск следует сразу за ним.
-        let started = Placed { phase: Phase::Running.into(), ..machine.clone() };
+        // Ответ `Create` — ещё `stopped`; запуск следует за ним.
         self.happen(What::MachineCreated(events::MachineCreated { machine: machine.id.clone() }));
-        let (from, to) = (machine.phase, started.phase);
-        self.happen(What::MachinePhase(events::MachinePhase { machine: machine.id.clone(), from, to }));
-        self.machines.insert(machine.id.clone(), started);
+        self.machines.insert(machine.id.clone(), machine.clone());
         Ok(machine)
     }
 
     fn stop(&mut self, id: &str) -> Result<Wanted, Status> {
-        let machine = self.machine(id)?;
-        let from = machine.phase;
-        machine.phase = Phase::Stopped.into();
-        machine.wanted = Phase::Stopped.into();
-        if from != machine.phase {
-            let to = machine.phase;
-            self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
-            self.fail_points(id, "the machine stopped before the point was kept");
-        }
+        self.machine(id)?.wanted = Phase::Stopped.into();
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
+    }
+
+    /// Машина доходит до того, чего от неё хотят, если её за это время не удалили.
+    fn arrive(&mut self, id: &str) {
+        let Some(machine) = self.machines.get_mut(id).filter(|m| m.phase != m.wanted) else { return };
+        let (from, to) = (machine.phase, machine.wanted);
+        machine.phase = to;
+        self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
+        if to == i32::from(Phase::Stopped) {
+            // Что не успело стать готовым до самой остановки, уже не станет.
+            self.fail_points(id, STOPPED);
+        }
     }
 
     fn remove(&mut self, id: &str) -> Result<api::RemoveAnswer, Status> {
@@ -221,7 +224,11 @@ fn name_of(device: &Device) -> &str {
 #[tonic::async_trait]
 impl Machine for Api {
     async fn create(&self, request: Request<api::CreateRequest>) -> Result<Response<Placed>, Status> {
-        self.0.change(|state| state.create(request.into_inner())).map(Response::new)
+        let delay = self.0.lock().delays.start;
+        let machine = self.0.change(|state| state.create(request.into_inner()))?;
+        let id = machine.id.clone();
+        self.0.later(delay, move |state| state.arrive(&id));
+        Ok(Response::new(machine))
     }
 
     async fn get(&self, request: Request<api::GetRequest>) -> Result<Response<Placed>, Status> {
@@ -260,7 +267,11 @@ impl Machine for Api {
     }
 
     async fn stop(&self, request: Request<api::StopRequest>) -> Result<Response<Wanted>, Status> {
-        self.0.change(|state| state.stop(&request.into_inner().machine)).map(Response::new)
+        let delay = self.0.lock().delays.stop;
+        let wanted = self.0.change(|state| state.stop(&request.into_inner().machine))?;
+        let id = wanted.machine.clone();
+        self.0.later(delay, move |state| state.arrive(&id));
+        Ok(Response::new(wanted))
     }
 
     async fn remove(&self, request: Request<api::RemoveRequest>) -> Result<Response<api::RemoveAnswer>, Status> {
@@ -270,10 +281,6 @@ impl Machine for Api {
     async fn capture(&self, request: Request<api::CaptureRequest>) -> Result<Response<model::Point>, Status> {
         let request = request.into_inner();
         let delays = self.0.lock().delays;
-        tokio::select! {
-            () = tokio::time::sleep(delays.taken) => {}
-            () = self.0.clone().stopped() => return Err(gone()),
-        }
         let point = self.0.change(|state| {
             let machine = state.machine(&request.machine)?.clone();
             if machine.phase() == Phase::Stopped {
@@ -281,11 +288,9 @@ impl Machine for Api {
             }
             Ok(state.capture(&machine, request.described))
         })?;
-        let (world, id) = (self.0.clone(), point.id.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(delays.ready).await;
-            world.change(|state| state.keep(&id));
-        });
+        // Ответ — это «принято»; сам снимок делается позже и снаружи виден только по `Ready`.
+        let id = point.id.clone();
+        self.0.later(delays.taken.saturating_add(delays.ready), move |state| state.keep(&id));
         Ok(Response::new(crate::storage::public(&point)))
     }
 

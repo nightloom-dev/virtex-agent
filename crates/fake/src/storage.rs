@@ -18,14 +18,20 @@ impl State {
         self.points.get_mut(id).ok_or_else(|| refusal::no_point(id))
     }
 
-    /// Новый диск, готовый сразу.
+    /// Новый диск, ещё не готовый.
     fn new_disk(&mut self, mut disk: Disk, described: Option<model::Described>) -> Disk {
         describe(&mut disk.name, &mut disk.labels, &mut disk.tags, described);
-        (disk.id, disk.ready, disk.made) = (self.new_id("dsk"), true, now());
+        (disk.id, disk.ready, disk.made) = (self.new_id("dsk"), false, now());
         self.disks.insert(disk.id.clone(), disk.clone());
         self.happen(What::DiskCreated(events::DiskCreated { disk: disk.id.clone() }));
-        self.happen(What::DiskReady(events::DiskReady { disk: disk.id.clone() }));
         disk
+    }
+
+    /// Диск записан в пул, если его за это время не удалили.
+    fn ready_disk(&mut self, id: &str) {
+        let Some(disk) = self.disks.get_mut(id) else { return };
+        disk.ready = true;
+        self.happen(What::DiskReady(events::DiskReady { disk: id.to_owned() }));
     }
 
     fn copy(&mut self, request: disks::CopyRequest) -> Result<Disk, Status> {
@@ -88,10 +94,7 @@ impl State {
         point.ready = true;
         let (of, held) = (point.of.clone(), point.disks.clone());
         for held in held {
-            if let Some(disk) = self.disks.get_mut(&held.disk) {
-                disk.ready = true;
-                self.happen(What::DiskReady(events::DiskReady { disk: held.disk }));
-            }
+            self.ready_disk(&held.disk);
         }
         self.happen(What::PointReady(events::PointReady { point: id.to_owned(), of }));
     }
@@ -154,7 +157,11 @@ impl Disks for Api {
     async fn create(&self, request: Request<disks::CreateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         let disk = Disk { size: request.size, ..Disk::default() };
-        Ok(Response::new(self.0.change(|state| state.new_disk(disk, request.described))))
+        let delay = self.0.lock().delays.empty;
+        let disk = self.0.change(|state| state.new_disk(disk, request.described));
+        let id = disk.id.clone();
+        self.0.later(delay, move |state| state.ready_disk(&id));
+        Ok(Response::new(disk))
     }
 
     async fn from_image(&self, request: Request<disks::FromImageRequest>) -> Result<Response<Disk>, Status> {
@@ -165,12 +172,26 @@ impl Disks for Api {
             image: request.image.clone(),
             ..model::ImageSays::default()
         };
-        let disk = Disk { size: 1 << 30, says: Some(says), ..Disk::default() };
-        Ok(Response::new(self.0.change(|state| state.new_disk(disk, request.described))))
+        // Размер диска из образа известен, только когда он готов.
+        let disk = Disk { says: Some(says), ..Disk::default() };
+        let delay = self.0.lock().delays.image;
+        let disk = self.0.change(|state| state.new_disk(disk, request.described));
+        let id = disk.id.clone();
+        self.0.later(delay, move |state| {
+            if let Some(disk) = state.disks.get_mut(&id) {
+                disk.size = 1 << 30;
+            }
+            state.ready_disk(&id);
+        });
+        Ok(Response::new(disk))
     }
 
     async fn copy(&self, request: Request<disks::CopyRequest>) -> Result<Response<Disk>, Status> {
-        self.0.change(|state| state.copy(request.into_inner())).map(Response::new)
+        let delay = self.0.lock().delays.copy;
+        let disk = self.0.change(|state| state.copy(request.into_inner()))?;
+        let id = disk.id.clone();
+        self.0.later(delay, move |state| state.ready_disk(&id));
+        Ok(Response::new(disk))
     }
 
     async fn get(&self, request: Request<disks::GetRequest>) -> Result<Response<Disk>, Status> {
