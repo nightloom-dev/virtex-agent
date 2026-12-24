@@ -40,5 +40,6 @@
 | `port-release` | 0 | `vx port release prt_f9f2f6dfccdff71be789 --json` |  |
 | `port-route` | 0 | `vx port route prt_bb6339621126b4097064 --to mch_d3330b59bee9a8d00cdd:eth0:6379 --json` | новая цель |
 | `events-failover` | — | `vx cluster events --after 139 --json` | снимок, смерть воркера и подъём на другом: по строке JSON на событие |
+| `worker-taps` | — | `journalctl -u virtax-worker -o cat \| grep "the tap carries its net"` | не `vx`: сетевые карты двух машин в журнале воркера, цветные |
 | `vmm-captures` | — | `grep -h "state is taken" /run/virtax/vmm/*.log` | не `vx`: пять снимков одной машины в журнале VMM, цветные, как в файле |
 | `guest-gaps` | — | `cat /tmp/gaps` в машине | не `vx`: десять строк подряд от `gaps.pl 20`, пока шли `Capture`; короткие — очередь к процессору |
