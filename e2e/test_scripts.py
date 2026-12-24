@@ -154,9 +154,9 @@ class Stand:
             ready = max(self.due, max(self.back, self.pool_back) + PERIOD, self.run.now)
             if ready > until:
                 break
-            wait, full = ready - self.run.now, self.closed() == 11
-            if self.windows and self.run.last - self.run.base == 40:
-                self.run.window("FULL" if full else "GENERATION", length=wait)
+            wait = ready - self.run.now
+            if self.window():
+                self.run.window(self.window(), length=wait)
             else:
                 self.run.epoch(period=wait)
             self.due = self.run.now + PERIOD
@@ -180,6 +180,11 @@ class Stand:
 
     def closed(self):
         return sum("window_closed" in e for e in self.run.log)
+
+    def window(self):
+        """Окно открыто с последней эпохи поколения до следующей, своей базовой."""
+        if self.windows and self.run.last - self.run.base == 40:
+            return "FULL" if self.closed() == 11 else "GENERATION"
 
     def answer(self, call, name, args):
         line = " ".join(args)
@@ -415,7 +420,9 @@ class Stand:
             answer["run"] = self.run.life
             steps = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
             state = "RESTORING" if self.verdict_at or steps[-1:] not in ([], ["PROMOTED"]) else "PROTECTED"
-            mine |= {"epoch": self.run.last, "window": None, "state": state, "term": self.run.term}
+            mine |= {"epoch": self.run.last, "window": self.window(), "state": state, "term": self.run.term}
+            if self.window():  # отказ сейчас вернул бы к базовой, в полном — никуда
+                mine |= {"epoch": 0 if self.window() == "FULL" else self.run.base, "state": "COMPACTING"}
             workers = {"worker-1": "worker1", "worker-2": "worker2"}
             standby = next(name for name in workers if name != self.worker)
             mine |= {"machine": self.machine, "worker": self.worker, "standby": standby}
@@ -428,7 +435,7 @@ class Stand:
                 }
                 for name, node in workers.items()
             ]
-            mine["counters"]["windows"] = self.closed()
+            mine["counters"] |= {"windows": self.closed(), "epochs": sum("epoch" in e for e in self.run.log)}
             lonely = standby.replace("-", "") in self.down
             mine["alarm"] = "нет резервного воркера" if lonely and not self.blind else ""
             if args[2:]:
@@ -604,6 +611,24 @@ class Scripts(unittest.TestCase):
         code, out = self.play("ac-2.sh", stand)
         self.assertEqual((code, "не подключились: timed out. Публичный порт" in out), (1, True), out)
         self.assertEqual(stand.back, 0, "агента уже незачем трогать")
+
+    def test_more_epochs_asked_inside_a_window(self):
+        """Номер эпохи в открытом окне отступает к базовой: считай мы по нему, хватило бы конца окна."""
+        script = """. "$(dirname "$0")/lib.sh"
+            MACHINE=mch_1 RUN=$(mktemp -d)
+            load_start redis && more_epochs 6 && load_stop"""
+        (self.home / "e2e/try.sh").write_text(script, encoding="utf-8")
+        for windows, full in [(0, False), (11, True)]:
+            with self.subTest(full=full):
+                stand = Stand(windows=True)
+                stand.run.protect()
+                for _ in range(windows):
+                    stand.run.epochs(40).window()
+                stand.run.epochs(40)
+                begin = stand.run.last
+                self.assertEqual(stand.window(), "FULL" if full else "GENERATION")
+                code, out = self.play("try.sh", stand)
+                self.assertEqual((code, stand.run.last >= begin + 6), (0, True), out)
 
     def test_interrupted_run_leaves_nothing(self):
         """Прервали, пока контроллер на паузе: он снова работает, машина снята с защиты и убрана."""

@@ -108,7 +108,8 @@ unit_or_no_load() {
     return 1
 }
 epoch_reach() { loaded_until "$E2E_WAIT_S" "эпоха $1" ".epoch >= $1"; }
-more_epochs() { epoch_reach $(($(unit .epoch) + $1)); }
+# Ещё столько подтверждённых. Не по номеру: пока окно открыто, контроллер показывает базовую эпоху, в полном — ноль.
+more_epochs() { loaded_until "$E2E_WAIT_S" "ещё эпох: $1" ".counters.epochs >= $(($(unit .counters.epochs) + $1))"; }
 
 # quiet — соединений нет, всё удержанное выпущено: эпохи не прибавляются E2E_QUIET_S секунд.
 quiet() {
