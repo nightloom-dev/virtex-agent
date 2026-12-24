@@ -9,7 +9,7 @@ e2e_start ac-5
 pool_has $((AC5_WINDOWS * 40)) "$PLACE"
 machine_up
 protect
-load_start --clients 8 --value-bytes 1024
+load_start redis --to "$TARGET" --clients 8 --value-bytes 1024
 loaded_until "$AC5_LIMIT_S" "$AC5_WINDOWS поколений" ".counters.windows >= $AC5_WINDOWS and .window == null"
 load_stop
 journal
