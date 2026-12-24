@@ -11,12 +11,45 @@ machine_init() {
     need VIRTAX_API VIRTAX_API_KEY
     need_cmd vx jq timeout
     OWNED=$(mktemp -d) # рабочая папка прогона: диск-шаблон и последняя ошибка vx
+    VX_ERROR=$OWNED/err
     RUN_LABEL=lazarus-run=$(date -u +%Y%m%d%H%M%S)-$$
     MADE=(--label "$RUN_LABEL" --json)
     result_cleanup machine_cleanup
 }
 
 now_ms() { date +%s%3N; }
+
+# Код 7 у vx — «кластер сейчас не может ответить»: нет связи, выбирают лидера. На тысячах вызовов это случится, поэтому
+# чтение и удаление повторяем: «нет такого» при повторном удалении значит, что прошло первое. Создание не повторяем:
+# ответ мог потеряться, и второй вызов сделал бы второй объект. Текст последней ошибки остаётся в $VX_ERROR.
+vx() {
+    local try rc
+    [[ -n $VX_ERROR ]] || { command vx "$@"; return; } # до machine_init
+    for try in 1 2 3 4 5; do
+        rc=0
+        command vx "$@" 2>"$VX_ERROR" || rc=$?
+        cat "$VX_ERROR" >&2
+        case ${2:-} in
+            get | list | pool | version | update | stop) ;;
+            remove | release) ((rc != 3 || try == 1)) || return 0 ;;
+            *) return "$rc" ;;
+        esac
+        ((rc == 7 && try < 5)) || return "$rc"
+        sleep 2
+    done
+}
+
+# vx_wait СРОК_С СЛОВА… — «vx … wait» со сроком; ошибка — в $VX_ERROR. Код 124 — срок вышел; нет связи (7) — ждём дальше.
+vx_wait() {
+    local limit=$1 rc end=$((SECONDS + $1))
+    shift
+    while :; do
+        rc=0
+        timeout --foreground "$limit" vx "$@" --json >/dev/null 2>"$VX_ERROR" || rc=$?
+        ((rc == 7 && SECONDS < end)) || return "$rc"
+        sleep 1
+    done
+}
 
 # make КОМАНДА… — vx, создающий объект; печатает ответ и падает, если в нём нет id.
 make() {
@@ -31,14 +64,23 @@ worker_node() {
     if [[ $LAZARUS_LAYOUT == single ]]; then echo control; else echo "${1/-/}"; fi
 }
 
-# pool_has ЭПОХ — в пуле свободно не меньше ЭПОХ × 64 МиБ (машина с одним диском, A-37), иначе die с обоими числами.
-# handed — выданное воркеру впрок, а не занятое: ему доступны остаток выданного и ещё не выданное, минус reserve.
-# Воркер машины заранее неизвестен, поэтому берётся наименьшее по воркерам.
+# place — на каком воркере живут машины прогона: в кластере на первом, на одном сервере он единственный.
+place() {
+    if [[ $LAZARUS_LAYOUT == single ]]; then echo worker-0; else echo worker-1; fi
+}
+
+# pool_has ЭПОХ ВОРКЕР [СРОК_С] — воркеру в пуле доступно не меньше ЭПОХ × 64 МиБ (машина с одним диском, A-37), иначе
+# die с обоими числами. handed — выданное воркерам впрок, а не занятое: этому доступны остаток своего и ещё никому не
+# выданное, минус reserve. Место удалённого диска возвращается через секунды: на это срок.
 pool_has() {
-    local free want=$(($1 * 64))
-    free=$(vx cluster pool --json | jq -er '.reserve as $r | [.volumes[] | (.size - .handed) as $rest |
-        [.by[] | .handed - .used + $rest] | min // $rest] | add - $r | . / 1048576 | floor')
-    ((free >= want)) || die "в пуле свободно $free МиБ, а на $1 эпох нужно $want МиБ"
+    local free want=$(($1 * 64)) end=$(($(now_ms) + ${3:-0} * 1000))
+    while :; do
+        free=$(vx cluster pool --json | jq -er --arg on "$2" '.reserve as $r | [.volumes[] | .size - .handed +
+            ([.by[] | select(.node == $on) | .handed - .used] | add // 0)] | [(add - $r) / 1048576 | floor, 0] | max')
+        ((free < want)) || return 0
+        (($(now_ms) < end)) || die "в пуле свободно $free МиБ для $2, а на $1 эпох нужно $want МиБ"
+        sleep 2
+    done
 }
 
 net_create() { make network create --name lazarus "${MADE[@]}" | jq -r .id; }
@@ -48,7 +90,7 @@ disk_template() {
     local id
     if [[ ! -s $OWNED/template ]]; then
         id=$(make disk from-image "$REDIS_IMAGE" "${MADE[@]}" | jq -r .id)
-        timeout --foreground 600 vx disk wait "$id" --json >/dev/null || die "диск из $REDIS_IMAGE не готов за 600 с"
+        vx_wait 600 disk wait "$id" || die "диск из $REDIS_IMAGE не готов за 600 с: $(<"$VX_ERROR")"
         echo "$id" >"$OWNED/template"
     fi
     cat "$OWNED/template"
@@ -57,7 +99,7 @@ disk_template() {
 disk_copy() {
     local id
     id=$(make disk copy "$1" "${MADE[@]}" | jq -r .id)
-    timeout --foreground 600 vx disk wait "$id" --json >/dev/null || die "копия диска $1 не готова за 600 с"
+    vx_wait 600 disk wait "$id" || die "копия диска $1 не готова за 600 с: $(<"$VX_ERROR")"
     echo "$id"
 }
 
@@ -70,7 +112,7 @@ mib() {
 }
 
 # redis_up ПАМЯТЬ СЕТЬ [ВОРКЕР] [IP] — машина с Redis без записи на диск под непрерывной записью в RAM; печатает ответ
-# vx machine create. Пустой ВОРКЕР выбирает кластер. Список пауз дольше 30 мс (нс) гость копит в ключе lazarus:gaps.
+# vx machine create. Пустой ВОРКЕР выбирает кластер.
 redis_up() {
     local memory=$1 net=$2 on=${3:-} ip=${4:-} half template disk script
     half=$(($(mib "$memory") / 2))
@@ -79,8 +121,6 @@ redis_up() {
     script="redis-server --save '' --appendonly no --protected-mode no --daemonize yes \
 --maxmemory ${half}mb --maxmemory-policy allkeys-lru
 until redis-cli ping >/dev/null 2>&1; do sleep 0.1; done
-(p=\$(date +%s%N); while sleep 0.01; do n=\$(date +%s%N); g=\$((n - p)); p=\$n
-[ \$g -le 30000000 ] || redis-cli rpush lazarus:gaps \$g >/dev/null; done) &
 exec redis-benchmark -q -t set -r $((half * 128)) -d 4096 -n 2000000000 -c 4 >/dev/null"
     make machine create "$disk" --name lazarus-redis --cpus 1 --memory "$memory" \
         --net "eth0=$net${ip:+:$ip}" ${on:+--on "$on"} --command sh --wait "${MADE[@]}" -- -c "$script"
@@ -102,8 +142,16 @@ redis_from_point() {
     make machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait "${MADE[@]}"
 }
 
-# guest МАШИНА КОМАНДА — sh -c внутри машины.
-guest() { vx machine exec "$1" --no-terminal -- sh -c "$2"; }
+# guest МАШИНА КОМАНДА — sh -c внутри машины, не дольше GUEST_LIMIT секунд: пропал воркер — vx ждёт ответа без конца
+# (видели в эмуляции).
+: "${GUEST_LIMIT:=60}"
+guest() {
+    local rc=0
+    timeout --foreground "$GUEST_LIMIT" vx machine exec "$1" --no-terminal -- sh -c "$2" 2>"$VX_ERROR" || rc=$?
+    ((rc != 124)) || echo "машина не ответила за $GUEST_LIMIT с" >"$VX_ERROR"
+    cat "$VX_ERROR" >&2
+    return "$rc"
+}
 
 # capture МАШИНА СРОК_С — снимок и ожидание готовности. Звать не в $(…). Итог — в CAPTURE_STATE: ready, refused (vx не
 # принял), failed, not-ready (срок вышел: так выглядит 64-й слой). Ещё CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
@@ -114,15 +162,27 @@ capture() {
     [[ $CAPTURE_STATE == refused ]] || capture_wait "$CAPTURE_ID" "$2" "$start"
 }
 
-# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending или refused.
+# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending или refused. Лишняя точка держала бы слои и
+# портила опыт, поэтому после потерянного ответа (код 7) сперва ищем её по метке попытки, а потом заказываем снова.
 capture_start() {
-    local start out
+    local start out rc try mark
     start=$(now_ms)
     CAPTURE_ID='' CAPTURE_ERROR='' READY_MS=- CAPTURE_STATE=pending
-    if out=$(vx machine capture "$1" "${MADE[@]}" 2>"$OWNED/err"); then
-        CAPTURE_ID=$(jq -er .id <<<"$out")
+    mark=lazarus-try=$start-$RANDOM
+    for try in 1 2 3; do
+        rc=0
+        out=$(vx machine capture "$1" --label "$mark" "${MADE[@]}" 2>/dev/null) || rc=$?
+        CAPTURE_ERROR=$(<"$VX_ERROR")
+        if ((rc == 7)); then
+            sleep 2
+            out=$(vx point list --label "$mark" --json | jq '.points[0] // empty')
+        fi
+        [[ $rc == 7 && -z $out && $try != 3 ]] || break
+    done
+    if [[ -n $out ]]; then
+        CAPTURE_ID=$(jq -er .id <<<"$out") CAPTURE_ERROR=''
     else
-        CAPTURE_STATE=refused CAPTURE_ERROR=$(<"$OWNED/err")
+        CAPTURE_STATE=refused
     fi
     CALL_MS=$(($(now_ms) - start))
 }
@@ -130,30 +190,43 @@ capture_start() {
 # capture_wait ТОЧКА СРОК_С НАЧАЛО_МС
 capture_wait() {
     local rc=0
-    timeout --foreground "$2" vx point wait "$1" --json >/dev/null 2>"$OWNED/err" || rc=$?
+    vx_wait "$2" point wait "$1" || rc=$?
     case $rc in
         0) CAPTURE_STATE=ready READY_MS=$(($(now_ms) - $3)) ;;
         124) CAPTURE_STATE=not-ready CAPTURE_ERROR="не готова за $2 с" ;;
-        *) CAPTURE_STATE=failed CAPTURE_ERROR=$(<"$OWNED/err") ;;
+        *) CAPTURE_STATE=failed CAPTURE_ERROR=$(<"$VX_ERROR") ;;
     esac
 }
 
 point_drop() { vx point remove "$1" --json >/dev/null; }
 
-# port_open МАШИНА ПОРТ — публичный порт из диапазона ports на eth0; печатает ответ vx.
-port_open() { make port allocate ports tcp --name lazarus --to "$1:eth0:$2" "${MADE[@]}"; }
+# port_open МАШИНА ПОРТ — публичный порт из диапазона ports на eth0; печатает ответ vx. Пускает только наших клиентов:
+# Redis в машине без пароля, и чужой FLUSHALL посреди прогона выглядел бы как потеря записей.
+port_open() {
+    local from
+    from=$(clients_from)
+    make port allocate ports tcp --name lazarus --to "$1:eth0:$2" --from "$from" "${MADE[@]}"
+}
+
+# clients_from — откуда приходят клиенты: LAZARUS_CLIENTS или адрес, с которого control видит эту машину.
+clients_from() {
+    local from=${LAZARUS_CLIENTS:-}
+    [[ -n $from ]] || from=$(ssh_node control "echo \"\${SSH_CONNECTION%% *}\"")/32
+    [[ $from =~ ^([0-9]+\.){3}[0-9]+/[0-9]+$ ]] || die "не понять, откуда клиенты: задай LAZARUS_CLIENTS=адрес/32"
+    echo "$from"
+}
 
 # Метка lazarus.protect=off говорит контроллеру, что остановка нарочная (ADR-0021). --label заменяет все метки сразу,
 # поэтому метка прогона названа рядом.
 machine_drop() {
     vx machine update "$1" --label "$RUN_LABEL" --label lazarus.protect=off --json >/dev/null &&
         vx machine stop "$1" --force --json >/dev/null &&
-        timeout --foreground 120 vx machine wait "$1" stopped --json >/dev/null &&
+        vx_wait 120 machine wait "$1" stopped &&
         vx machine remove "$1" --json >/dev/null
 }
 
-# labelled ВИД — id объектов этого вида с меткой прогона. В ответе списка берётся его единственный массив: ключи списков
-# дисков, сетей и портов не сняты.
+# labelled ВИД — id объектов этого вида с меткой прогона. В ответе списка его массив единственный (0.1.18): machines,
+# points, disks, networks, ports.
 labelled() {
     local out
     out=$(vx "$1" list --label "$RUN_LABEL" --json) &&
