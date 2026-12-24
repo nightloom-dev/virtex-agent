@@ -1,0 +1,327 @@
+//! `lazarus-bench report` на папках прогонов, написанных руками: правда о каждом отказе и замере известна заранее.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+/// Часы контроллера впереди ровно на 5 с; по двум опросам это «от 4 999 930 до 5 000 050 мкс».
+fn c(bench_us: i64) -> i64 {
+    bench_us + 5_000_000
+}
+
+fn lines(values: &[Value]) -> String {
+    values.iter().map(|v| format!("{v}\n")).collect()
+}
+
+fn meta(protected: bool) -> Value {
+    json!({"date": "2026-12-24", "commit": "abc", "virtax": "0.1.18", "hardware": ["control: 4 vCPU"],
+        "dead_after_s": 12, "layout": "control, worker1, worker2", "protected": protected})
+}
+
+fn clock() -> String {
+    lines(&[
+        json!({"sent_us": 100, "now_us": 5_000_150, "received_us": 200}),
+        json!({"sent_us": 1000, "now_us": 5_001_030, "received_us": 1100}),
+    ])
+}
+
+fn fault(kind: &str, from: i64) -> Value {
+    json!({"kind": kind, "node": "worker1", "from_us": from, "to_us": from + 10})
+}
+
+fn write(client: u32, key: &str, call: i64, ret: i64) -> Value {
+    json!({"client": client, "conn": 1, "op": "write", "value": key, "key": key, "call_us": call, "return_us": ret,
+        "outcome": "ok"})
+}
+
+/// Сверка отдельным читателем: ключа нет — запись потеряна.
+fn gone(key: &str, at: i64) -> Value {
+    json!({"client": 9, "conn": 1, "op": "read", "value": null, "key": key, "call_us": at, "return_us": at + 10,
+        "outcome": "ok"})
+}
+
+fn closed(client: u32, at: i64) -> Value {
+    json!({"client": client, "conn": 1, "op": "closed", "value": "сброс", "key": "", "call_us": at, "return_us": at,
+        "outcome": "ok"})
+}
+
+fn load(clients: &[(u32, &str, Option<i64>)], unread: usize) -> String {
+    let clients: Vec<Value> = clients
+        .iter()
+        .map(|(client, group, at)| {
+            let closed = at.map(|at| json!({"at_us": at, "why": "сброс"}));
+            json!({"client": client, "group": group, "acked": 1, "closed": closed, "longest_us": 1})
+        })
+        .collect();
+    json!({"clients": clients, "acked": 1, "seconds": 1.0, "rps": 1.0, "p50_us": 1, "p95_us": 1, "p99_us": 1,
+        "capped_refused": null, "refused": {"count": 0, "first": null}, "unread": unread})
+    .to_string()
+}
+
+fn event(run: &str, time: i64, what: &str, body: Value) -> Value {
+    json!({"at": 1, "time_us": c(time), "run": run, "unit": "mch_a", what: body})
+}
+
+fn step(term: u64, name: &str, time: i64) -> Value {
+    event("r1", time, "failover", json!({"step": name, "term": term, "epoch": 7, "machine": ""}))
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lazarus-report-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn folder(&self, name: &str, files: &[(&str, String)]) -> PathBuf {
+        let dir = self.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    /// Код выхода, БАЗА.json и БАЗА.md, если записаны.
+    fn report(&self, folders: &[PathBuf]) -> (i32, Option<(Value, String)>) {
+        let out = self.0.join("series.v1");
+        let status = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
+            .arg("report")
+            .args(folders)
+            .arg("--out")
+            .arg(&out)
+            .status()
+            .unwrap();
+        let read = |ext: &str| fs::read_to_string(format!("{}.{ext}", out.display())).ok();
+        let written = read("json").zip(read("md")).map(|(j, m)| (serde_json::from_str(&j).unwrap(), m));
+        (status.code().unwrap(), written)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn first_machine() -> Vec<(&'static str, String)> {
+    let history = [
+        write(1, "a", 9_000_000, 9_100_000),
+        // Ответы после первого failover.
+        write(1, "after-a1", 24_150_000, 24_200_000),
+        write(2, "after-a2", 24_150_000, 24_300_000),
+        write(3, "after-a3", 24_150_000, 24_250_000),
+        write(5, "after-a5", 24_150_000, 24_300_000),
+        gone("a", 25_000_000),
+        write(1, "b", 29_500_000, 29_600_000),
+        closed(3, 30_500_000),
+        gone("b", 35_000_000),
+        write(1, "c", 39_500_000, 39_600_000),
+        closed(5, 40_000_500),
+        gone("c", 45_000_000),
+        closed(2, 50_000_500),
+        closed(4, 9_000_000),
+        write(1, "after-d", 65_150_000, 65_400_000),
+    ];
+    let events = [
+        step(2, "VERDICT", 22_000_000),
+        step(2, "FENCED", 22_500_000),
+        step(2, "DISKS", 23_000_000),
+        step(2, "CREATED", 23_100_000),
+        step(2, "RUNNING", 24_000_000),
+        step(2, "PROMOTED", 24_100_000),
+        event("r1", 29_000_000, "window_opened", json!({"kind": "GENERATION"})),
+        event("r1", 31_000_000, "window_closed", json!({"kind": "GENERATION"})),
+        event("r1", 40_000_000, "window_opened", json!({"kind": "GENERATION"})),
+        event("r1", 41_000_000, "window_closed", json!({"kind": "GENERATION"})),
+        step(3, "VERDICT", 63_000_000),
+        step(3, "FENCED", 63_600_000),
+        step(3, "DISKS", 64_000_000),
+        step(3, "RUNNING", 65_000_000),
+        step(3, "PROMOTED", 65_100_000),
+        step(4, "VERDICT", 68_000_000),
+    ];
+    let faults = [
+        fault("reboot", 10_000_000),
+        fault("vmm", 30_000_000),
+        fault("reboot-fast", 40_000_000),
+        fault("reboot", 50_000_000),
+    ];
+    let clients = [
+        (1, "plain", None),
+        (2, "capped", Some(50_000_500)),
+        (3, "no-keepalive", Some(30_500_000)),
+        (4, "plain", Some(9_000_000)),
+        (5, "capped", Some(40_000_500)),
+    ];
+    vec![
+        ("meta.json", meta(true).to_string()),
+        ("clock.jsonl", clock()),
+        ("faults.jsonl", lines(&faults)),
+        ("events.jsonl", lines(&events)),
+        ("history-redis.jsonl", lines(&history)),
+        ("load-redis.json", load(&clients, 0)),
+    ]
+}
+
+/// Окно, оборванное сменой run, и окно, не закрытое до конца.
+fn second_machine() -> Vec<(&'static str, String)> {
+    let history = [
+        write(1, "d", 5_500_000, 5_600_000),
+        gone("d", 7_000_000),
+        write(1, "e", 9_000_000, 9_100_000),
+        gone("e", 12_000_000),
+        write(1, "f", 30_000_000, 30_100_000),
+    ];
+    let events = [
+        event("r1", 5_000_000, "window_opened", json!({"kind": "GENERATION"})),
+        event("r2", 7_500_000, "epoch", json!({"base": false})),
+        event("r2", 8_000_000, "epoch", json!({"base": true})),
+        event("r2", 20_000_000, "window_opened", json!({"kind": "FULL"})),
+    ];
+    let faults = [fault("reboot", 6_000_000), fault("reboot", 10_000_000), fault("reboot", 25_000_000)];
+    vec![
+        ("meta.json", meta(true).to_string()),
+        ("clock.jsonl", clock()),
+        ("faults.jsonl", lines(&faults)),
+        ("events.jsonl", lines(&events)),
+        ("history-redis.jsonl", lines(&history)),
+        ("load-redis.json", load(&[(1, "plain", None)], 2)),
+    ]
+}
+
+#[test]
+fn a_series_of_two_folders_is_told_truthfully() {
+    let dir = Dir::new("series");
+    let folders = [dir.folder("1", &first_machine()), dir.folder("2", &second_machine())];
+    let (code, written) = dir.report(&folders);
+    let (report, text) = written.unwrap();
+    assert_eq!(code, 1);
+    // a и e — вне окон, c — при неясном; b и d — внутри окон.
+    let losses = &report["losses"];
+    assert_eq!(
+        (&losses["outside"], &losses["unclear"], &losses["in_window"], &losses["unread"]),
+        (&json!(3), &json!(1), &json!(2), &json!(2))
+    );
+    let classes: Vec<&str> =
+        report["faults"].as_array().unwrap().iter().map(|f| f["class"].as_str().unwrap()).collect();
+    assert_eq!(classes, ["Outside", "Inside", "Unclear", "Outside", "Inside", "Outside", "Inside"]);
+    assert_eq!(report["spontaneous"], json!([{"folder": 1, "term": 4}]));
+    assert_eq!(report["unfinished"], 1);
+    for line in [
+        "**потеряно вне окон и при неясных отказах: 3**",
+        "| reboot | 2 | 3 | 0 |",
+        "| reboot-fast | 0 | 0 | 1 |",
+        "| vmm | 1 | 0 | 0 |",
+        "отказ без failover: 5 vmm (папка 1, 30000000), reboot-fast (папка 1, 40000000)",
+        "failover без отказа: 1 term 4 (папка 1)",
+        "| redis/plain | 2 | 1 | 0 |",
+        "| redis/capped | 2 | 0 | reboot: 1, reboot-fast: 1 |",
+        "| redis/no-keepalive | 1 | 0 | vmm: 1 |",
+        "клиенты с keepalive, без быстрого возврата и vmm: оборвалось 1 из 4",
+        "отдельно от критерия, reboot-fast: 1",
+        "отдельно от критерия, vmm: 0",
+        "Ширина ошибки часов: 120 мкс",
+        "redis/capped: без ответа после PROMOTED 1 раз",
+        "машину пересоздавали: 1",
+        "папка 2: окно с 10000000 пересекло разрыв журнала и закрыто первой базовой точкой после него (13000000)",
+        "папка 2: окно с 25000000 без WindowClosed тянется до конца серии",
+    ] {
+        assert!(text.contains(line), "нет «{line}» в\n{text}");
+    }
+
+    let rows: Vec<String> = report["rto"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let clients = r["clients"].as_str().unwrap_or("-");
+            format!(
+                "{} {} {clients} {} {} {} {}",
+                r["fault"], r["stage"], r["n"], r["p50_us"], r["p95_us"], r["p99_us"]
+            )
+            .replace('"', "")
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "reboot обнаружение - 2 12000070 13000070 13000070",
+            "reboot fencing - 2 500000 600000 600000",
+            "reboot диски - 2 400000 500000 500000",
+            "reboot старт - 2 1000000 1000000 1000000",
+            "reboot выпуск - 2 100000 100000 100000",
+            "reboot первый ответ после PROMOTED redis/capped 2 200050 200050 200050",
+            "reboot первый ответ после PROMOTED redis/no-keepalive 1 150050 150050 150050",
+            "reboot первый ответ после PROMOTED redis/plain 2 100050 300050 300050",
+            "reboot всего redis/capped 2 14300000 14300000 14300000",
+            "reboot всего redis/no-keepalive 1 14250000 14250000 14250000",
+            "reboot всего redis/plain 2 14200000 15400000 15400000",
+        ]
+    );
+    // Окна по широким краям ошибки часов: 3 000 240 из 56,4 с и 12 600 120 из 24,6 с.
+    let share = report["protected_share"].as_f64().unwrap();
+    assert!((share - (1.0 - 15_600_360.0 / 81_000_000.0)).abs() < 1e-12, "{share}");
+}
+
+#[test]
+fn a_control_run_needs_no_journal_and_shows_losses_and_cuts() {
+    let dir = Dir::new("control");
+    let history = [write(1, "a", 1_000, 2_000), closed(1, 6_000), gone("a", 9_000)];
+    let files = [
+        ("meta.json", meta(false).to_string()),
+        ("faults.jsonl", lines(&[fault("reboot", 5_000)])),
+        ("history-redis.jsonl", lines(&history)),
+        ("load-redis.json", load(&[(1, "plain", Some(6_000))], 0)),
+    ];
+    let (code, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!((code, &report["losses"]["outside"], &report["protected_share"]), (1, &json!(1), &Value::Null));
+    assert_eq!(report["connections"]["redis/plain"]["closed"], json!({"reboot": 1}));
+    assert!(text.contains("контрольный прогон без защиты") && !text.contains("RTO"), "{text}");
+}
+
+#[test]
+fn a_clean_run_is_green() {
+    let dir = Dir::new("clean");
+    let files = [
+        ("meta.json", meta(false).to_string()),
+        ("faults.jsonl", String::new()),
+        ("history-redis.jsonl", lines(&[write(1, "a", 1_000, 2_000)])),
+        ("load-redis.json", load(&[(1, "plain", None)], 0)),
+    ];
+    assert_eq!(dir.report(&[dir.folder("1", &files)]).0, 0);
+}
+
+#[test]
+fn an_empty_or_broken_input_writes_nothing() {
+    let dir = Dir::new("broken");
+    let good = first_machine();
+    let mut empty_hardware = meta(true);
+    empty_hardware["hardware"] = json!([]);
+    let mut empty_commit = meta(true);
+    empty_commit["commit"] = json!("");
+    let mut no_layout = meta(true);
+    no_layout.as_object_mut().unwrap().remove("layout");
+    for (i, (file, text)) in [
+        ("meta.json", empty_hardware.to_string()),
+        ("meta.json", empty_commit.to_string()),
+        ("meta.json", no_layout.to_string()),
+        ("meta.json", meta(false).to_string()),
+        ("events.jsonl", "не json\n".into()),
+        ("clock.jsonl", String::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = dir.folder(&format!("bad{i}"), &good);
+        fs::write(bad.join(file), text).unwrap();
+        // Первая папка цела: отчёта по половине серии тоже нет.
+        let (code, written) = dir.report(&[dir.folder("ok", &good), bad]);
+        assert_eq!((code, written), (2, None), "случай {i}");
+    }
+}

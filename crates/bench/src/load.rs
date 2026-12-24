@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use lazarus_bench::history::{Op, Outcome, Record};
-use serde::Serialize;
+use lazarus_bench::summary::{Client, Closed, Group, Refused, Summary, percentile};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::conn::{Conn, Group, Reply};
+use crate::conn::{Conn, Reply};
 
 /// Сколько по концу ждём ответа на уже посланное.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -72,49 +72,6 @@ impl History {
     }
 }
 
-#[derive(Serialize)]
-struct Closed {
-    at_us: i64,
-    why: String,
-}
-
-#[derive(Serialize)]
-struct Client {
-    client: u32,
-    group: Group,
-    /// Подтверждённые записи.
-    acked: u64,
-    closed: Option<Closed>,
-    /// Самое долгое ожидание ответа, в том числе не дождавшееся.
-    longest_us: i64,
-    #[serde(skip)]
-    latencies: Vec<i64>,
-}
-
-/// Команды, на которые сервер ответил ошибкой.
-#[derive(Default, Serialize)]
-struct Refused {
-    count: u64,
-    first: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Summary {
-    clients: Vec<Client>,
-    acked: u64,
-    seconds: f64,
-    /// Подтверждённые операции, записи и чтения, в секунду.
-    rps: f64,
-    p50_us: Option<i64>,
-    p95_us: Option<i64>,
-    p99_us: Option<i64>,
-    /// Ядро не приняло предел паузы: группа `capped` шла без него.
-    capped_refused: Option<String>,
-    refused: Refused,
-    /// Ключи, которые итоговая сверка не прочитала.
-    unread: usize,
-}
-
 /// Что пишется в ключ: сам ключ (он же значение в истории) и набивка до `bytes`.
 fn payload(key: &str, bytes: usize) -> Vec<u8> {
     let mut value = format!("{key}:").into_bytes();
@@ -132,11 +89,6 @@ fn seen(key: &str, bytes: usize, data: Option<Vec<u8>>) -> Op {
             format!("испорчено: {}", String::from_utf8_lossy(&d))
         }
     }))
-}
-
-/// Ближайший ранг по отсортированным задержкам.
-fn percentile(sorted: &[i64], p: usize) -> Option<i64> {
-    sorted.get((sorted.len() * p).div_ceil(100).saturating_sub(1)).copied()
 }
 
 /// Ждёт конца прогона и ещё `grace`.
@@ -397,13 +349,5 @@ mod tests {
             let Op::Read(Some(value)) = seen("k", 8, Some(broken.to_vec())) else { panic!("{broken:?}") };
             assert_ne!(value, "k", "{broken:?}");
         }
-    }
-
-    #[test]
-    fn percentile_is_the_nearest_rank() {
-        let hundred: Vec<i64> = (1..=100).collect();
-        assert_eq!([50, 95, 99].map(|p| percentile(&hundred, p)), [Some(50), Some(95), Some(99)]);
-        assert_eq!([50, 95, 99].map(|p| percentile(&[10, 20, 30], p)), [Some(20), Some(30), Some(30)]);
-        assert_eq!(percentile(&[], 50), None);
     }
 }

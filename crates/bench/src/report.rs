@@ -1,0 +1,579 @@
+//! Отчёт серии отказов по папкам прогонов — чистая логика: на входе тексты файлов. Формат и правила — docs/modules/bench.md.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
+
+use crate::check::{Class, Failures, Fault, Offset, Violation, Window, check};
+use crate::history::{Op, Outcome, Record, parse};
+use crate::summary::{Group, Summary, percentile};
+
+/// Файлы одной папки: имя -> содержимое.
+pub type Folder = BTreeMap<String, String>;
+
+const NO_FAULT: &str = "без отказа";
+/// A-25: эти отказы рвут соединения по замыслу, критерий 0 оборванных их не считает.
+const APART: [&str; 2] = ["reboot-fast", "vmm"];
+const STAGES: [&str; 5] = ["обнаружение", "fencing", "диски", "старт", "выпуск"];
+const STEPS: [&str; 5] = ["VERDICT", "FENCED", "DISKS", "RUNNING", "PROMOTED"];
+const FIRST_ANSWER: &str = "первый ответ после PROMOTED";
+const TOTAL: &str = "всего";
+
+#[derive(Deserialize)]
+struct Meta {
+    date: String,
+    commit: String,
+    virtax: String,
+    hardware: Vec<String>,
+    dead_after_s: f64,
+    layout: String,
+    protected: bool,
+}
+
+#[derive(Deserialize)]
+struct Cut {
+    kind: String,
+    from_us: i64,
+    to_us: i64,
+}
+
+#[derive(Deserialize)]
+struct Clock {
+    sent_us: i64,
+    now_us: i64,
+    received_us: i64,
+}
+
+/// Строка `lazarus events`: только то, что нужно отчёту.
+#[derive(Deserialize)]
+struct Event {
+    time_us: i64,
+    run: String,
+    unit: String,
+    epoch: Option<Epoch>,
+    window_opened: Option<IgnoredAny>,
+    window_closed: Option<IgnoredAny>,
+    failover: Option<Step>,
+    missed: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Epoch {
+    base: bool,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    step: String,
+    term: u64,
+}
+
+struct Failover {
+    term: u64,
+    /// Шаг -> время по часам контроллера.
+    steps: BTreeMap<String, i64>,
+    first_us: i64,
+}
+
+/// Шапка: все разные значения по папкам.
+#[derive(Debug, Default, Serialize)]
+pub struct Header {
+    pub date: BTreeSet<String>,
+    pub commit: BTreeSet<String>,
+    pub virtax: BTreeSet<String>,
+    pub hardware: BTreeSet<String>,
+    pub dead_after_s: BTreeSet<String>,
+    pub layout: BTreeSet<String>,
+    pub protected: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Losses {
+    /// Главная строка: вне окон вместе с неясными.
+    pub outside: usize,
+    /// Из главной строки — при неясных отказах.
+    pub unclear: usize,
+    pub in_window: usize,
+    pub unverified: usize,
+    pub unread: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Found {
+    pub folder: usize,
+    pub load: String,
+    #[serde(flatten)]
+    pub violation: Violation,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Injected {
+    pub folder: usize,
+    pub kind: String,
+    pub from_us: i64,
+    pub to_us: i64,
+    pub class: Class,
+    /// `term` failover этого отказа.
+    pub failover: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Spontaneous {
+    pub folder: usize,
+    pub term: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Connections {
+    pub total: usize,
+    pub never_connected: usize,
+    /// Вид последнего отказа перед обрывом -> сколько оборвалось.
+    pub closed: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rto {
+    pub fault: String,
+    pub stage: &'static str,
+    /// `нагрузка/группа` у клиентских строк.
+    pub clients: Option<String>,
+    pub n: usize,
+    pub p50_us: i64,
+    pub p95_us: i64,
+    pub p99_us: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub header: Header,
+    pub losses: Losses,
+    pub violations: Vec<Found>,
+    pub faults: Vec<Injected>,
+    pub spontaneous: Vec<Spontaneous>,
+    /// Failover, не дошедшие до PROMOTED.
+    pub unfinished: usize,
+    /// `нагрузка/группа` -> соединения.
+    pub connections: BTreeMap<String, Connections>,
+    pub rto: Vec<Rto>,
+    /// `нагрузка/группа` -> сколько раз живой клиент не получил ответа после PROMOTED до следующего отказа.
+    pub unanswered: BTreeMap<String, usize>,
+    pub clock_error_us: Option<i64>,
+    pub protected_share: Option<f64>,
+    pub recreated: usize,
+    /// Окна без WindowClosed и пропуски журнала.
+    pub notes: Vec<String>,
+}
+
+/// (вид отказа, этап, клиенты) -> замеры.
+type Samples = BTreeMap<(String, usize, Option<String>), Vec<i64>>;
+
+fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, String> {
+    let text = folder.get(name).ok_or_else(|| format!("нет файла {name}"))?;
+    let line = |(n, l): (usize, &str)| serde_json::from_str(l).map_err(|e| format!("{name}, строка {}: {e}", n + 1));
+    text.lines().enumerate().map(line).collect()
+}
+
+fn meta(folder: &Folder) -> Result<Meta, String> {
+    let text = folder.get("meta.json").ok_or("нет файла meta.json")?;
+    let meta: Meta = serde_json::from_str(text).map_err(|e| format!("meta.json: {e}"))?;
+    let texts = [("date", &meta.date), ("commit", &meta.commit), ("virtax", &meta.virtax), ("layout", &meta.layout)];
+    let mut empty = texts.iter().find(|(_, v)| v.trim().is_empty()).map(|(name, _)| *name);
+    if meta.hardware.is_empty() || meta.hardware.iter().any(|h| h.trim().is_empty()) {
+        empty = Some("hardware");
+    }
+    if meta.dead_after_s <= 0.0 {
+        empty = Some("dead_after_s");
+    }
+    empty.map_or(Ok(meta), |name| Err(format!("meta.json: пустое поле {name}")))
+}
+
+/// Расхождение часов: от наименьшего min до наибольшего max по всем опросам.
+fn offset(folder: &Folder) -> Result<Offset, String> {
+    let polls: Vec<Clock> = lines(folder, "clock.jsonl")?;
+    let each = polls.iter().map(|c| Offset::measure(c.sent_us, c.now_us, c.received_us));
+    each.reduce(|a, b| Offset { min_us: a.min_us.min(b.min_us), max_us: a.max_us.max(b.max_us) })
+        .ok_or_else(|| "clock.jsonl пуст".into())
+}
+
+/// Окна по журналу. Окно, чей конец мог пропасть (новый `run`, `Missed`), кончается первой подтверждённой базовой точкой
+/// после разрыва; нет её — концом серии.
+fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Window> {
+    let (mut done, mut open): (Vec<Window>, Vec<(i64, bool)>) = (Vec::new(), Vec::new());
+    let mut run = None;
+    for e in events {
+        if run.is_some_and(|r| r != &e.run) || e.missed.is_some() {
+            if e.missed.is_some() {
+                notes.push(format!("папка {number}: в журнале пропуск (Missed), окна и шаги в нём не видны"));
+            }
+            open.iter_mut().for_each(|w| w.1 = true);
+        }
+        run = Some(&e.run);
+        if e.window_opened.is_some() {
+            open.push((e.time_us, false));
+        }
+        let closed = e.window_closed.is_some();
+        let base = e.epoch.as_ref().is_some_and(|p| p.base);
+        open.retain(|&(from_us, cut)| {
+            let ends = closed || (cut && base);
+            if ends {
+                done.push(Window { from_us, to_us: Some(e.time_us) });
+                if cut {
+                    notes.push(format!(
+                        "папка {number}: окно с {from_us} пересекло разрыв журнала и закрыто первой базовой точкой после \
+                         него ({})",
+                        e.time_us
+                    ));
+                }
+            }
+            !ends
+        });
+    }
+    for (from_us, _) in open {
+        notes.push(format!("папка {number}: окно с {from_us} без WindowClosed тянется до конца серии"));
+        done.push(Window { from_us, to_us: None });
+    }
+    done
+}
+
+fn failovers(events: &[Event]) -> Vec<Failover> {
+    let mut all: Vec<Failover> = Vec::new();
+    for e in events {
+        let Some(Step { step, term }) = &e.failover else { continue };
+        match all.iter_mut().rev().find(|f| f.term == *term) {
+            Some(f) if !f.steps.contains_key(step) => {
+                f.steps.insert(step.clone(), e.time_us);
+            }
+            _ => {
+                let steps = BTreeMap::from([(step.clone(), e.time_us)]);
+                all.push(Failover { term: *term, steps, first_us: e.time_us });
+            }
+        }
+    }
+    all
+}
+
+/// Время под окнами внутри нагрузки `load` по часам bench. Окно берётся по самым широким краям ошибки часов.
+fn unprotected(windows: &[Window], offset: Offset, load: (i64, i64)) -> i64 {
+    let mut spans: Vec<(i64, i64)> = windows
+        .iter()
+        .map(|w| {
+            let from = (w.from_us - offset.max_us).max(load.0);
+            (from, w.to_us.map_or(load.1, |to| (to - offset.min_us).min(load.1)))
+        })
+        .collect();
+    spans.sort_unstable();
+    let (mut sum, mut end) = (0, load.0);
+    for (from, to) in spans {
+        sum += (to - from.max(end)).max(0);
+        end = end.max(to);
+    }
+    sum
+}
+
+pub fn build(folders: &[Folder]) -> Result<Report, String> {
+    let mut report = Report { recreated: folders.len().saturating_sub(1), ..Report::default() };
+    let mut samples = Samples::new();
+    let (mut loaded, mut open) = (0, 0);
+    for (i, folder) in folders.iter().enumerate() {
+        let number = i + 1;
+        one(folder, number, &mut report, &mut samples, (&mut loaded, &mut open))
+            .map_err(|e| format!("папка {number}: {e}"))?;
+    }
+    for ((fault, stage, clients), mut values) in samples {
+        values.sort_unstable();
+        let [p50_us, p95_us, p99_us] = [50, 95, 99].map(|p| percentile(&values, p).unwrap_or_default());
+        let stage = *STAGES.get(stage).unwrap_or(if stage == STAGES.len() { &FIRST_ANSWER } else { &TOTAL });
+        report.rto.push(Rto { fault, stage, clients, n: values.len(), p50_us, p95_us, p99_us });
+    }
+    if report.header.protected && loaded > 0 {
+        report.protected_share = Some(1.0 - open as f64 / loaded as f64);
+    }
+    Ok(report)
+}
+
+/// Одна папка: добавляет своё в отчёт, замеры RTO и время под нагрузкой и под окнами.
+fn one(
+    folder: &Folder,
+    number: usize,
+    report: &mut Report,
+    samples: &mut Samples,
+    (loaded, open): (&mut i64, &mut i64),
+) -> Result<(), String> {
+    let meta = meta(folder)?;
+    let header = &mut report.header;
+    if number > 1 && header.protected != meta.protected {
+        return Err("контрольный прогон и защищённый в одной серии".into());
+    }
+    header.protected = meta.protected;
+    header.date.insert(meta.date);
+    header.commit.insert(meta.commit);
+    header.virtax.insert(meta.virtax);
+    header.hardware.extend(meta.hardware);
+    header.dead_after_s.insert(meta.dead_after_s.to_string());
+    header.layout.insert(meta.layout);
+
+    let mut cuts: Vec<Cut> = lines(folder, "faults.jsonl")?;
+    cuts.sort_by_key(|c| c.from_us);
+    if let Some(c) = cuts.iter().find(|c| c.to_us < c.from_us || c.kind.is_empty()) {
+        return Err(format!("faults.jsonl: отказ с {}: пустой kind или to_us раньше from_us", c.from_us));
+    }
+    // Контрольный прогон: ни журнала, ни окон, и часы сверять не с чем.
+    let (events, offset) = if meta.protected {
+        (lines::<Event>(folder, "events.jsonl")?, offset(folder)?)
+    } else {
+        (Vec::new(), Offset::default())
+    };
+    let units: BTreeSet<&str> = events.iter().map(|e| e.unit.as_str()).filter(|u| !u.is_empty()).collect();
+    if units.len() > 1 {
+        return Err("events.jsonl: несколько защищённых машин, окна одной извиняли бы потери другой".into());
+    }
+    if meta.protected {
+        let width = offset.max_us - offset.min_us;
+        report.clock_error_us = report.clock_error_us.max(Some(width));
+    }
+    let windows = windows(&events, number, &mut report.notes);
+    let faults: Vec<Fault> = cuts.iter().map(|c| Fault { from_us: c.from_us, to_us: c.to_us }).collect();
+    let failures = Failures { faults: &faults, windows: &windows, offset };
+
+    let names: BTreeSet<&str> = folder
+        .keys()
+        .filter_map(|n| {
+            let history = n.strip_prefix("history-").and_then(|n| n.strip_suffix(".jsonl"));
+            history.or_else(|| n.strip_prefix("load-").and_then(|n| n.strip_suffix(".json")))
+        })
+        .collect();
+    if names.is_empty() {
+        return Err("нет ни одной нагрузки: history-<имя>.jsonl и load-<имя>.json".into());
+    }
+    let mut loads: Vec<(&str, Vec<Record>, Summary)> = Vec::new();
+    for name in names {
+        let file = |f: String| folder.get(&f).ok_or_else(|| format!("нет файла {f}"));
+        let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("история {name}: {e}"))?;
+        let summary =
+            serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
+        loads.push((name, history, summary));
+    }
+
+    // Failover принадлежит последнему отказу, начавшемуся не позже вердикта, и у отказа он один.
+    let mut own: Vec<Option<Failover>> = faults.iter().map(|_| None).collect();
+    let all = failovers(&events);
+    report.unfinished += all.iter().filter(|f| !f.steps.contains_key("PROMOTED")).count();
+    for f in all {
+        let latest = f.first_us - offset.min_us;
+        match faults.iter().rposition(|c| c.from_us <= latest) {
+            Some(at) if own[at].is_none() => own[at] = Some(f),
+            _ => report.spontaneous.push(Spontaneous { folder: number, term: f.term }),
+        }
+    }
+
+    let classes = check(&[], failures)?.faults;
+    for ((cut, class), failover) in cuts.iter().zip(classes).zip(&own) {
+        report.faults.push(Injected {
+            folder: number,
+            kind: cut.kind.clone(),
+            from_us: cut.from_us,
+            to_us: cut.to_us,
+            class,
+            failover: failover.as_ref().map(|f| f.term),
+        });
+    }
+
+    let (mut start, mut end) = (i64::MAX, i64::MIN);
+    for (name, history, summary) in &loads {
+        let found = check(history, failures).map_err(|e| format!("история {name}: {e}"))?;
+        report.losses.outside += found.lost_acked(false);
+        report.losses.in_window += found.lost_acked(true);
+        report.losses.unclear += found.violations.iter().filter(|v| v.unclear).count();
+        report.losses.unverified += found.unverified;
+        report.losses.unread += summary.unread;
+        let of_name = |violation| Found { folder: number, load: (*name).to_owned(), violation };
+        report.violations.extend(found.violations.into_iter().map(of_name));
+        for client in &summary.clients {
+            let group = match client.group {
+                Group::Plain => "plain",
+                Group::Capped => "capped",
+                Group::NoKeepalive => "no-keepalive",
+            };
+            let key = format!("{name}/{group}");
+            let mine = || history.iter().filter(|r| r.client == client.client);
+            for r in mine() {
+                (start, end) = (start.min(r.call_us), end.max(r.return_us.unwrap_or(r.call_us)));
+            }
+            let row = report.connections.entry(key.clone()).or_default();
+            // Одна строка `closed` без операций — клиент не подключился: это не обрыв живого соединения.
+            if client.closed.is_some() && mine().all(|r| matches!(r.op, Op::Closed(_))) {
+                row.never_connected += 1;
+                continue;
+            }
+            row.total += 1;
+            if let Some(closed) = &client.closed {
+                let after = cuts.iter().rev().find(|c| c.from_us <= closed.at_us);
+                *row.closed.entry(after.map_or(NO_FAULT, |c| c.kind.as_str()).to_owned()).or_default() += 1;
+            }
+            for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
+                let Some(&promoted) = failover.as_ref().and_then(|f| f.steps.get("PROMOTED")) else { continue };
+                if client.closed.as_ref().is_some_and(|c| c.at_us < cut.from_us) {
+                    continue;
+                }
+                let next = cuts.get(at + 1).map_or(i64::MAX, |c| c.from_us);
+                let earliest = promoted - offset.max_us;
+                let answer = mine()
+                    .filter(|r| r.outcome == Outcome::Ok && !matches!(r.op, Op::Closed(_)))
+                    .filter_map(|r| r.return_us)
+                    .filter(|t| *t >= earliest && *t < next)
+                    .min();
+                let Some(answer) = answer else {
+                    *report.unanswered.entry(key.clone()).or_default() += 1;
+                    continue;
+                };
+                for (stage, value) in [(STAGES.len(), answer - earliest), (STAGES.len() + 1, answer - cut.from_us)] {
+                    samples.entry((cut.kind.clone(), stage, Some(key.clone()))).or_default().push(value);
+                }
+            }
+        }
+    }
+
+    for (cut, failover) in cuts.iter().zip(&own) {
+        let Some(f) = failover else { continue };
+        for (stage, step) in STEPS.iter().enumerate() {
+            let Some(&to) = f.steps.get(*step) else { continue };
+            // Обнаружение — через двое часов: берётся наибольшее, какое допускает ошибка.
+            let value = match stage.checked_sub(1) {
+                None => Some(to - offset.min_us - cut.from_us),
+                Some(before) => f.steps.get(STEPS[before]).map(|from| to - from),
+            };
+            if let Some(value) = value {
+                samples.entry((cut.kind.clone(), stage, None)).or_default().push(value);
+            }
+        }
+    }
+    if start < end {
+        *loaded += end - start;
+        *open += unprotected(&windows, offset, (start, end));
+    }
+    Ok(())
+}
+
+impl Report {
+    /// Есть нарушения вне окон.
+    pub fn broken(&self) -> bool {
+        self.violations.iter().any(|f| !f.violation.in_window)
+    }
+
+    pub fn markdown(&self) -> String {
+        let mut out = String::new();
+        // Запись в String не падает.
+        let _ = self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) -> std::fmt::Result {
+        let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join("; ");
+        let h = &self.header;
+        writeln!(out, "# Серия отказов{}\n", if h.protected { "" } else { ": контрольный прогон без защиты" })?;
+        for (name, value) in [
+            ("дата", &h.date),
+            ("коммит", &h.commit),
+            ("virtax", &h.virtax),
+            ("железо", &h.hardware),
+            ("dead_after, с", &h.dead_after_s),
+            ("расстановка", &h.layout),
+        ] {
+            writeln!(out, "- {name}: {}", join(value))?;
+        }
+        let l = &self.losses;
+        writeln!(out, "\n## Подтверждённые записи\n")?;
+        writeln!(out, "- **потеряно вне окон и при неясных отказах: {}**", l.outside)?;
+        writeln!(out, "- из них при неясных отказах: {}", l.unclear)?;
+        writeln!(out, "- потеряно внутри окон (отдельно, в сумму не входит): {}", l.in_window)?;
+        writeln!(out, "- unverified: {}, unread: {}", l.unverified, l.unread)?;
+        let mut kinds: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+        for f in &self.violations {
+            kinds.entry(format!("{:?}", f.violation.kind)).or_default()[usize::from(f.violation.in_window)] += 1;
+        }
+        writeln!(out, "\nНарушения линеаризуемости:{}\n", if kinds.is_empty() { " нет" } else { "" })?;
+        for (kind, [outside, inside]) in kinds {
+            writeln!(out, "- {kind}: вне окон {outside}, внутри окон {inside}")?;
+        }
+
+        writeln!(out, "\n## Отказы\n\n| вид | в окне | вне окна | неясно |\n| --- | --- | --- | --- |")?;
+        let mut classes: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
+        for f in &self.faults {
+            let column = match f.class {
+                Class::Inside => 0,
+                Class::Outside => 1,
+                Class::Unclear => 2,
+            };
+            classes.entry(&f.kind).or_default()[column] += 1;
+        }
+        for (kind, [inside, outside, unclear]) in classes {
+            writeln!(out, "| {kind} | {inside} | {outside} | {unclear} |")?;
+        }
+        if h.protected {
+            let lonely = self.faults.iter().filter(|f| f.failover.is_none());
+            let lonely: Vec<String> =
+                lonely.map(|f| format!("{} (папка {}, {})", f.kind, f.folder, f.from_us)).collect();
+            let extra: Vec<String> =
+                self.spontaneous.iter().map(|f| format!("term {} (папка {})", f.term, f.folder)).collect();
+            writeln!(out, "\n- отказ без failover: {} {}", lonely.len(), lonely.join(", "))?;
+            writeln!(out, "- failover без отказа: {} {}", extra.len(), extra.join(", "))?;
+            writeln!(out, "- failover не дошёл до PROMOTED: {}", self.unfinished)?;
+        }
+
+        writeln!(out, "\n## Соединения\n\n| клиенты | было | не подключились | оборвалось после отказа |")?;
+        writeln!(out, "| --- | --- | --- | --- |")?;
+        let (mut kept, mut cut, mut apart) = (0, 0, [0; APART.len()]);
+        for (key, c) in &self.connections {
+            let closed: Vec<String> = c.closed.iter().map(|(kind, n)| format!("{kind}: {n}")).collect();
+            let closed = if closed.is_empty() { "0".into() } else { closed.join(", ") };
+            writeln!(out, "| {key} | {} | {} | {closed} |", c.total, c.never_connected)?;
+            if !key.ends_with("/no-keepalive") {
+                kept += c.total;
+                for (kind, n) in &c.closed {
+                    match APART.iter().position(|a| a == kind) {
+                        Some(i) => apart[i] += n,
+                        None => cut += n,
+                    }
+                }
+            }
+        }
+        writeln!(out, "\n- клиенты с keepalive, без быстрого возврата и vmm: оборвалось {cut} из {kept}")?;
+        for (kind, n) in APART.iter().zip(apart) {
+            writeln!(out, "- отдельно от критерия, {kind}: {n}")?;
+        }
+
+        if h.protected {
+            writeln!(out, "\n## RTO, мкс\n")?;
+            writeln!(
+                out,
+                "Ширина ошибки часов: {} мкс. Этапы через двое часов (обнаружение, первый ответ) взяты по наибольшему, \
+                 «обнаружение» и «всего» — от начала промежутка отказа; сумма этапов не равна «всего».\n",
+                self.clock_error_us.unwrap_or_default()
+            )?;
+            writeln!(
+                out,
+                "| отказ | этап | клиенты | n | p50 | p95 | p99 |\n| --- | --- | --- | --- | --- | --- | --- |"
+            )?;
+            for r in &self.rto {
+                let clients = r.clients.as_deref().unwrap_or("—");
+                let (fault, stage, n) = (&r.fault, r.stage, r.n);
+                writeln!(out, "| {fault} | {stage} | {clients} | {n} | {} | {} | {} |", r.p50_us, r.p95_us, r.p99_us)?;
+            }
+            for (key, n) in &self.unanswered {
+                writeln!(out, "\n- {key}: без ответа после PROMOTED {n} раз, в RTO этих случаев нет")?;
+            }
+        }
+
+        writeln!(out, "\n## Прогон\n")?;
+        if let Some(share) = self.protected_share {
+            writeln!(out, "- доля защищённого времени: {:.2}%", share * 100.0)?;
+        }
+        writeln!(out, "- машину пересоздавали: {}", self.recreated)?;
+        for note in &self.notes {
+            writeln!(out, "- {note}")?;
+        }
+        Ok(())
+    }
+}

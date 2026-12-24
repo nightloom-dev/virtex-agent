@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use lazarus_bench::check::{FailuresFile, check};
 use lazarus_bench::history::parse;
+use lazarus_bench::report::{self, Folder};
 
 #[derive(Parser)]
 #[command(name = "lazarus-bench")]
@@ -29,6 +30,13 @@ enum Command {
         #[arg(long)]
         failures: Option<PathBuf>,
     },
+    /// Отчёт серии отказов по папкам прогонов: БАЗА.json и БАЗА.md, код 1 при нарушениях вне окон.
+    Report {
+        #[arg(required = true)]
+        folders: Vec<PathBuf>,
+        #[arg(long)]
+        out: String,
+    },
 }
 
 #[tokio::main]
@@ -36,6 +44,7 @@ async fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Command::Redis(args) => load::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Check { history, failures } => verify(&history, failures.as_deref()),
+        Command::Report { folders, out } => summarize(&folders, &out),
     };
     done.unwrap_or_else(|e| {
         eprintln!("lazarus-bench: {e:#}");
@@ -43,8 +52,35 @@ async fn main() -> ExitCode {
     })
 }
 
+fn read(p: &Path) -> Result<String> {
+    std::fs::read_to_string(p).with_context(|| format!("не прочитан {}", p.display()))
+}
+
+/// Все файлы одной папки прогона, имя -> содержимое.
+fn folder(dir: &Path) -> Result<Folder> {
+    let mut files = Folder::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("не прочитана папка {}", dir.display()))?
+    {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+        if name.ends_with(".json") || name.ends_with(".jsonl") {
+            files.insert(name, read(&path)?);
+        }
+    }
+    Ok(files)
+}
+
+fn summarize(folders: &[PathBuf], out: &str) -> Result<ExitCode> {
+    let folders: Vec<Folder> = folders.iter().map(|d| folder(d)).collect::<Result<_>>()?;
+    let report = report::build(&folders).map_err(|e| anyhow!("{e}"))?;
+    for (ext, text) in [("json", serde_json::to_string_pretty(&report)? + "\n"), ("md", report.markdown())] {
+        let path = format!("{out}.{ext}");
+        std::fs::write(&path, text).with_context(|| format!("не записан {path}"))?;
+    }
+    Ok(if report.broken() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
 fn verify(history: &Path, failures: Option<&Path>) -> Result<ExitCode> {
-    let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("не прочитан {}", p.display()));
     let failures: FailuresFile = match failures {
         Some(p) => serde_json::from_str(&read(p)?).context("файл отказов")?,
         None => FailuresFile::default(),

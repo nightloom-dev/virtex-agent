@@ -2,3 +2,5 @@
 
 pub mod check;
 pub mod history;
+pub mod report;
+pub mod summary;
