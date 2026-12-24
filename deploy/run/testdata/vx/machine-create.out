@@ -1,0 +1,52 @@
+{
+  "id": "mch_af666922c65750a3d55f",
+  "inside": {
+    "args": [
+      "python3"
+    ],
+    "command": [
+      "/main.sh"
+    ],
+    "env": {
+      "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "envFrom": [],
+    "files": [],
+    "services": [],
+    "workdir": "/"
+  },
+  "labels": {},
+  "made": "2026-12-23T23:31:54.542565645Z",
+  "name": "lab-m",
+  "needs": {
+    "architecture": "x86-64"
+  },
+  "on": "worker-1",
+  "phase": "stopped",
+  "shape": {
+    "cpus": 1,
+    "devices": [
+      {
+        "disk": "dsk_749d753326874d26b061",
+        "kind": "block",
+        "name": "boot"
+      },
+      {
+        "address": "10.140.0.50",
+        "egress": false,
+        "kind": "net",
+        "name": "eth0",
+        "names": [],
+        "network": "net_929ebb80f664859d1990"
+      }
+    ],
+    "kind": "oci",
+    "memory": 268435456,
+    "most": {
+      "cpus": 1,
+      "memory": 268435456
+    }
+  },
+  "tags": [],
+  "wanted": "running"
+}

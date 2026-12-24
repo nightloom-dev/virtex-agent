@@ -1,0 +1,12 @@
+{"at":140,"disk":"dsk_fb3e410497bb0d2626cc","time":"2026-12-23T23:46:24.827778800Z","what":"disk-created"}
+{"at":140,"of":"mch_af666922c65750a3d55f","point":"pnt_90008b96a8a72e57a34b","time":"2026-12-23T23:46:24.827778800Z","what":"point-captured"}
+{"at":145,"disk":"dsk_fb3e410497bb0d2626cc","time":"2026-12-23T23:46:25.926216535Z","what":"disk-ready"}
+{"at":149,"of":"mch_af666922c65750a3d55f","point":"pnt_90008b96a8a72e57a34b","time":"2026-12-23T23:46:34.104977563Z","what":"point-ready"}
+{"at":150,"node":"worker-1","time":"2026-12-23T23:47:04.926977094Z","to":"dead","what":"node-health"}
+{"at":151,"gone":false,"id":"mch_af666922c65750a3d55f","of":"machine","time":"2026-12-23T23:47:05.416922451Z","what":"changed"}
+{"at":152,"machine":"mch_af666922c65750a3d55f","time":"2026-12-23T23:47:05.689571833Z","what":"machine-removed"}
+{"at":152,"gone":false,"id":"prt_60c440423d194e8d7791","of":"port","time":"2026-12-23T23:47:05.689571833Z","what":"changed"}
+{"at":153,"disk":"dsk_3d19a8df1b646a5ff2bf","time":"2026-12-23T23:47:05.934862059Z","what":"disk-created"}
+{"at":154,"machine":"mch_91a42b72304e5f8883db","time":"2026-12-23T23:47:06.148675897Z","what":"machine-created"}
+{"at":156,"from":"stopped","machine":"mch_91a42b72304e5f8883db","time":"2026-12-23T23:47:10.895694713Z","to":"running","what":"machine-phase"}
+{"at":157,"gone":false,"id":"prt_60c440423d194e8d7791","of":"port","time":"2026-12-23T23:47:10.979966506Z","what":"changed"}

@@ -1,0 +1,59 @@
+{
+  "disks": [
+    {
+      "disk": "dsk_65fb3ac3423549db9798",
+      "name": "boot"
+    }
+  ],
+  "id": "pnt_1ad306f9754b8906186d",
+  "inside": {
+    "args": [
+      "python3"
+    ],
+    "command": [
+      "/main.sh"
+    ],
+    "env": {
+      "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "envFrom": [],
+    "files": [],
+    "services": [],
+    "workdir": "/"
+  },
+  "labels": {
+    "lazarus": "exp"
+  },
+  "made": "2026-12-23T23:23:46.999074177Z",
+  "name": "lab-t1",
+  "needs": {
+    "architecture": "x86-64"
+  },
+  "of": "mch_d3330b59bee9a8d00cdd",
+  "ready": false,
+  "shape": {
+    "cpus": 1,
+    "devices": [
+      {
+        "disk": "dsk_166e1fc09cdb203d4c42",
+        "kind": "block",
+        "name": "boot"
+      },
+      {
+        "address": "10.140.0.60",
+        "egress": false,
+        "kind": "net",
+        "name": "eth0",
+        "names": [],
+        "network": "net_929ebb80f664859d1990"
+      }
+    ],
+    "kind": "oci",
+    "memory": 268435456,
+    "most": {
+      "cpus": 1,
+      "memory": 268435456
+    }
+  },
+  "tags": []
+}
