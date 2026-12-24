@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Отказы для экспериментов, e2e, demo и chaos: перезагрузка узла, обрыв его сети, смерть процесса машины. Подключать
-# сразу после machine.sh, до result_start: уборка ждёт узлов раньше, чем берётся за машины на них. Роняет только
-# воркеры из LAZARUS_FAULT_NODES (ADR-0007). Функции и пределы — в deploy/run/README.md.
+# Отказы для экспериментов, e2e, demo и chaos: перезагрузка узла, обрыв его сети, смерть процесса машины или
+# lazarus-host, закрытый пул. Подключать сразу после machine.sh, до result_start: уборка ждёт узлов раньше, чем берётся
+# за машины на них. Роняет только воркеры из LAZARUS_FAULT_NODES (ADR-0007). Функции и пределы — в deploy/run/README.md.
 : "${FAULT_SILENCE_S:=3}" # после стольких секунд тишины узел считается упавшим
 : "${FAULT_BACK_S:=600}"  # сколько уборка ждёт узел, который ещё не вернулся
 
@@ -18,7 +18,7 @@ fault_allowed() {
 }
 
 # fault ВИД УЗЕЛ КОД КОМАНДА… — устроить отказ и напечатать строку faults.jsonl. КОД — чем кончается ssh, если отказ
-# удался: 255 — узел замолчал, 0 — он жив, а процесс машины убит. Узел шлёт строки до самого отказа, поэтому тот — не
+# удался: 255 — узел замолчал, 0 — он жив, а процесс на нём убит. Узел шлёт строки до самого отказа, поэтому тот — не
 # дальше полусекунды от последней дошедшей, если до узла быстрее.
 fault() {
     local kind=$1 node=$2 want=$3 last code=0
@@ -60,6 +60,8 @@ fault_cut() {
         need "$name"
         at+=("${!name}")
     done
+    need LAZARUS_INGRESS_AT # у ingress может быть своя карта
+    at+=("$LAZARUS_INGRESS_AT")
     mark=$(now_us)
     fault_expect "$1" "$mark"
     # shellcheck disable=SC2016 # откуда пришёл ssh, знает узел: эта карта может быть не той, что ведёт к control
@@ -73,6 +75,73 @@ fault_vmm() {
     node=$(worker_node "$on")
     fault_allowed "$node"
     fault vmm "$node" 0 vmm "$1"
+}
+
+# fault_host УЗЕЛ — SIGKILL его lazarus-host. Поднимает его сам virtax, функция этого не ждёт.
+fault_host() {
+    fault_allowed "$1"
+    fault host "$1" 0 host
+}
+
+# vmm_at УЗЕЛ МАШИНА — pid её процесса virtax-vmm на узле или «-». Узнать не вышло — ненулевой код и пустой stdout. Не
+# die: в цикле ожидания каждая неудачная попытка попала бы в файл результата.
+vmm_at() {
+    local out
+    fault_allowed "$1"
+    if ! out=$(on_node "$1" vmm-at "$2") || [[ ! $out =~ ^([0-9]+|-)$ ]]; then
+        echo "$1: не узнать, жив ли процесс машины $2" >&2
+        return 1
+    fi
+    echo "$out"
+}
+
+# pool_each КОМАНДА… — faults-node.sh на всех воркерах сразу; когда пришла каждая строка узла — в $OWNED/pool-УЗЕЛ.
+pool_each() {
+    local node list failed=''
+    local -A pids=()
+    list=$(workers)
+    for node in $list; do
+        on_node "$node" "$@" 2>"$OWNED/pool-$node.err" | while read -r _; do now_us; done >"$OWNED/pool-$node" &
+        pids[$node]=$!
+    done
+    for node in $list; do
+        wait "${pids[$node]}" || failed+=" $node: $(<"$OWNED/pool-$node.err")"
+    done
+    [[ -z $failed ]] || die "отказ 'pool' не удался:$failed"
+}
+
+# fault_pool СЕКУНД — закрыть пул обоим воркерам; откроют его их таймеры через СЕКУНД от начала вызова. Возвращается,
+# когда в закрытый пул постучались оба. Печатает строку faults.jsonl.
+fault_pool() {
+    local start node list left shut
+    start=$(now_us)
+    [[ $LAZARUS_LAYOUT == cluster ]] || die "пул закрывают только в кластере: на одном сервере он локальный"
+    [[ $1 =~ ^[1-9][0-9]*$ ]] || die "на сколько секунд закрыть пул: '$1'"
+    need LAZARUS_NVME_PATH
+    [[ $LAZARUS_NVME_PATH =~ ^([0-9.]+):([0-9]+)$ ]] || die "LAZARUS_NVME_PATH: нужен IPv4:порт"
+    local address=${BASH_REMATCH[1]} port=${BASH_REMATCH[2]}
+    list=$(workers)
+    for node in $list; do fault_allowed "$node"; done
+    pool_each pool-check "$address" "$port"
+    left=$(($1 * 1000 - ($(now_us) - start) / 1000))
+    ((left > 0)) || die "пул не закрыт: проверка заняла дольше $1 с"
+    for node in $list; do echo $((start + $1 * 1000000)) >"$OWNED/shut-$node"; done
+    pool_each pool-shut "$left" "$address" "$port"
+    shut=$(for node in $list; do head -n 1 "$OWNED/pool-$node"; done | sort -n)
+    printf '{"kind":"pool","node":"%s","from_us":%d,"to_us":%d}\n' "${list}" \
+        $(($(head -n 1 <<<"$shut") - 500000)) $(($(tail -n 1 <<<"$shut") + 500000))
+}
+
+# pool_back УЗЕЛ — ждать, пока правила пула сняты. До срока таймера не верим и открытому пулу: команда, посланная перед
+# прерыванием, могла до узла ещё не дойти.
+pool_back() {
+    local start=$SECONDS due
+    due=$(<"$OWNED/shut-$1")
+    until (($(now_us) >= due)) && [[ $(on_node "$1" pool-state 2>/dev/null) == open ]]; do
+        ((SECONDS - start < FAULT_BACK_S)) || die "$1: пул всё ещё закрыт через $FAULT_BACK_S с"
+        sleep 1
+    done
+    rm "$OWNED/shut-$1"
 }
 
 # node_back УЗЕЛ СРОК_С — ждать, пока упавший узел вернётся в строй; печатает, сколько ждали.
@@ -102,6 +171,9 @@ faults_cleanup() {
     [[ -n ${OWNED:-} ]] || return 0
     for file in "$OWNED"/fault-*; do
         [[ ! -s $file ]] || (node_back "${file##*/fault-}" "$FAULT_BACK_S") || failed=1
+    done
+    for file in "$OWNED"/shut-*; do
+        [[ ! -s $file ]] || (pool_back "${file##*/shut-}") || failed=1
     done
     return "$failed"
 }

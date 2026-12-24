@@ -44,8 +44,8 @@
 | `labelled ВИД` | id объектов `port`, `machine`, `point`, `disk`, `network` с меткой прогона |
 | `port_open МАШИНА ПОРТ` | публичный порт из диапазона `ports` на `eth0`; JSON `vx port allocate`. Пускает только `LAZARUS_CLIENTS` (`адрес/32`), по умолчанию — адрес, с которого `control` видит эту машину |
 
-Отказы узла и машины (`fault_reboot`, `fault_cut`, `fault_vmm`, `node_back`) — `deploy/run/faults.sh`, описаны в
-`deploy/run/README.md`. Роняют только воркеры из `LAZARUS_FAULT_NODES` (ADR-0007).
+Отказы (`fault_reboot`, `fault_cut`, `fault_vmm`, `fault_host`, `fault_pool`, `node_back`) и `vmm_at` —
+`deploy/run/faults.sh`, описаны в `deploy/run/README.md`. Роняют только воркеры из `LAZARUS_FAULT_NODES` (ADR-0007).
 
 ## Эксперимент 1: `deploy/run/exp-1.sh`
 
