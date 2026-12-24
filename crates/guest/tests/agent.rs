@@ -1,6 +1,6 @@
 //! Бинарь агента на настоящем ядре машины разработки (не гостевом ядре virtax): два сетевых namespace и veth. В одном —
 //! агент и TCP-сервер под ним, из другого приходит клиент, там же подделка `Door` и перехват всех пакетов с veth.
-//! Нужны права root и программы `ip`, `iptables-legacy`. Отбрасывание IPv6 здесь не проверено:
+//! Нужны права root и программы `ip`, `iptables-legacy`, `unshare`, `mount`, `sh`. Отбрасывание IPv6 здесь не проверено:
 //! ядро машины разработки загружено с `ipv6.disable=1`. Ожидания настоящие: пакеты и таймеры TCP — в ядре.
 
 use std::fs::File;
@@ -41,6 +41,10 @@ fn run(command: &str) -> String {
 
 fn lockfile() -> PathBuf {
     std::env::temp_dir().join(format!("lazarus-agent-{}.lock", std::process::id()))
+}
+
+fn socket_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("lazarus-agent-{}-{name}.sock", std::process::id()))
 }
 
 fn netns() -> File {
@@ -184,7 +188,11 @@ async fn start(socket: &Path, path: &str) -> Agent {
 
 impl Agent {
     async fn configure(&mut self) {
-        let ask = ConfigureRequest { config: format!("{{\"door\":\"{DOOR}\"}}"), ..Default::default() };
+        self.configure_with(&format!("{{\"door\":\"{DOOR}\"}}")).await;
+    }
+
+    async fn configure_with(&mut self, config: &str) {
+        let ask = ConfigureRequest { config: config.into(), ..Default::default() };
         assert!(self.guest.configure(ask).await.unwrap().into_inner().configured);
     }
 
@@ -204,6 +212,20 @@ impl Agent {
             () = pump => unreachable!(),
             () = sleep(Duration::from_secs(20)) => panic!("не дождались за 20 с выпуска эпох"),
         }
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill без указателей; процесс — наш ещё не собранный потомок.
+        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, signal) }, 0);
+    }
+
+    /// Шлёт запрос остановленному агенту и только потом будит его.
+    async fn resume_with<T>(&self, call: impl Future<Output = T>) -> T {
+        let wake = async {
+            sleep(Duration::from_millis(100)).await;
+            self.signal(libc::SIGCONT);
+        };
+        tokio::join!(call, wake).0
     }
 
     async fn held(&mut self) -> u32 {
@@ -229,7 +251,7 @@ fn rules() -> String {
 #[tokio::test]
 async fn output_waits_for_release_and_survives_kill_of_the_agent() {
     let net = Net::new();
-    let socket = std::env::temp_dir().join(format!("lazarus-agent-{}.sock", std::process::id()));
+    let socket = socket_path("main");
     let path = std::env::var("PATH").unwrap();
     let door = FakeDoor::default();
     let listener = net.in_client(|| std::net::TcpListener::bind(DOOR).unwrap());
@@ -239,7 +261,7 @@ async fn output_waits_for_release_and_survives_kill_of_the_agent() {
 
     let mut agent = start(&socket, &path).await;
     agent.configure().await;
-    for (name, value) in [("tcp_rto_max_ms", "1000"), ("tcp_retries2", "255")] {
+    for (name, value) in [("tcp_rto_max_ms", "1000"), ("tcp_retries2", "255"), ("tcp_min_tso_segs", "64")] {
         assert_eq!(std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).unwrap().trim(), value);
     }
     let installed = rules();
@@ -347,4 +369,145 @@ async fn output_waits_for_release_and_survives_kill_of_the_agent() {
     assert_eq!(rules(), installed);
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(lockfile());
+}
+
+#[tokio::test]
+async fn null_config_is_the_default_and_loopback_needs_no_release() {
+    let net = Net::new();
+    let socket = socket_path("null");
+    let mut agent = start(&socket, &std::env::var("PATH").unwrap()).await;
+    agent.configure().await;
+    agent.configure_with("null").await;
+    let installed = rules();
+    assert!(installed.contains("-d 10.64.255.201/32") && !installed.contains("10.9.0.2"), "{installed}");
+
+    // И `127.0.0.1`, и свой адрес идут через `lo`: байты ходят в обе стороны без единого Seal и Release.
+    for at in ["127.0.0.1:81", "10.9.0.1:81"] {
+        let app = TcpListener::bind(at).await.unwrap();
+        let talk = async {
+            let mut client = TcpStream::connect(at).await.unwrap();
+            let (mut served, _) = app.accept().await.unwrap();
+            let mut got = [0; 4];
+            client.write_all(b"ping").await.unwrap();
+            served.read_exact(&mut got).await.unwrap();
+            served.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"pong");
+        };
+        timeout(Duration::from_secs(5), talk).await.expect("трафик через lo удержан");
+    }
+    assert_eq!(agent.held().await, 0);
+    assert_eq!(net.leaked(), 0);
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn seal_and_status_count_packets_queued_while_the_agent_was_stopped() {
+    let net = Net::new();
+    let socket = socket_path("stop");
+    let agent = start(&socket, &std::env::var("PATH").unwrap()).await;
+    let _app = TcpListener::bind("10.9.0.1:80").await.unwrap();
+    let to: SocketAddr = "10.9.0.1:80".parse().unwrap();
+    // Каждое новое соединение — SYN-ACK в очереди.
+    let connect = || tokio::spawn(net.in_client(|| TcpSocket::new_v4().unwrap()).connect(to));
+
+    agent.signal(libc::SIGSTOP);
+    let _first: Vec<_> = (0..5).map(|_| connect()).collect();
+    sleep(Duration::from_millis(200)).await;
+    let mut guard = agent.guard.clone();
+    let status = agent.resume_with(guard.status(StatusRequest {})).await.unwrap().into_inner();
+    assert!(status.held_packets >= 5, "{status:?}");
+    assert_eq!(status.unsealed_packets, status.held_packets);
+
+    agent.signal(libc::SIGSTOP);
+    let _second: Vec<_> = (0..5).map(|_| connect()).collect();
+    sleep(Duration::from_millis(200)).await;
+    let sealed = agent.resume_with(guard.seal(SealRequest { term: 1, epoch: 1 })).await.unwrap().into_inner();
+    assert!(sealed.held >= 10, "{sealed:?}");
+    assert_eq!(net.leaked(), 0);
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn silent_door_does_not_pile_up_connections() {
+    let net = Net::new();
+    let socket = socket_path("silent");
+    // Адрес с готовой записью соседа, за которой никого нет: SYN уходят, ответа не будет.
+    run("ip neigh add 10.9.0.3 lladdr 02:00:00:00:00:01 dev srv");
+    let mut agent = start(&socket, &std::env::var("PATH").unwrap()).await;
+    agent.configure_with(r#"{"door":"10.9.0.3:7601"}"#).await;
+    let _app = TcpListener::bind("10.9.0.1:80").await.unwrap();
+    let to: SocketAddr = "10.9.0.1:80".parse().unwrap();
+    let _connecting = tokio::spawn(net.in_client(|| TcpSocket::new_v4().unwrap()).connect(to));
+    sleep(Duration::from_secs(3)).await;
+
+    let mut seen = 0;
+    for _ in 0..100 {
+        // Колонки: номер, свой адрес, чужой (порт 7601 = 1DB1), состояние (02 — SYN_SENT).
+        let table = std::fs::read_to_string("/proc/thread-self/net/tcp").unwrap();
+        let pending = table.lines().filter(|line| {
+            let mut columns = line.split_whitespace().skip(2);
+            columns.next().is_some_and(|to| to.ends_with(":1DB1")) && columns.next() == Some("02")
+        });
+        let pending = pending.count();
+        assert!(pending <= 2, "{table}");
+        seen = seen.max(pending);
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen > 0, "агент не пробует соединиться");
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn large_response_takes_few_epochs() {
+    const SIZE: usize = 300_000;
+    let net = Net::new();
+    let socket = socket_path("large");
+    let mut agent = start(&socket, &std::env::var("PATH").unwrap()).await;
+    // У BBR свой наименьший буфер, `tcp_min_tso_segs` он не читает (ADR-0020), а на машине разработки он по умолчанию.
+    std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "reno").unwrap();
+    let app = TcpListener::bind("10.9.0.1:80").await.unwrap();
+    let to: SocketAddr = "10.9.0.1:80".parse().unwrap();
+    let mut epoch = 0;
+    let connecting = net.in_client(|| TcpSocket::new_v4().unwrap()).connect(to);
+    let mut client = agent.release_until(&mut epoch, connecting).await.unwrap();
+    let (mut served, _) = agent.release_until(&mut epoch, app.accept()).await.unwrap();
+
+    let before = epoch;
+    let (response, mut got) = (vec![7; SIZE], vec![0; SIZE]);
+    let answer = async { tokio::join!(served.write_all(&response), client.read_exact(&mut got)) };
+    let (wrote, read) = agent.release_until(&mut epoch, answer).await;
+    wrote.unwrap();
+    read.unwrap();
+    assert_eq!(got, response);
+    assert!(epoch - before < 20, "ответ шёл {} эпох", epoch - before);
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn unreadable_boot_id_ends_the_agent_with_output_locked() {
+    let _net = Net::new();
+    let socket = socket_path("boot");
+    // Свой mount namespace с пустым каталогом поверх `/proc/sys/kernel/random`: читать `boot_id` нечего.
+    let hide = r#"mount -t tmpfs none /proc/sys/kernel/random && exec "$0" "$1""#;
+    let mut child = Command::new("unshare")
+        .args(["-m", "sh", "-c", hide, env!("CARGO_BIN_EXE_lazarus-guest")])
+        .arg(&socket)
+        .env("XTABLES_LOCKFILE", lockfile())
+        .spawn()
+        .expect("тесту нужна программа unshare");
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if began.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("агент без boot_id не вышел");
+        }
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(status.code(), Some(1));
+    let installed = rules();
+    assert_eq!(installed.matches("-j NFQUEUE").count(), 1, "{installed}");
 }
