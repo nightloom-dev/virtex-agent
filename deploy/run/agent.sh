@@ -5,6 +5,8 @@
 # shellcheck source=deploy/run/machine.sh
 . "$(dirname "${BASH_SOURCE[0]}")/machine.sh"
 DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml: к нему агент пропускает без удержания
+# Агент во флагах vx machine create. Пустой массив — та же машина без агента: с ней сравнивают.
+AGENT_SERVICE=(--service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}")
 : "${AGENT_MEMORY:=256M}"
 : "${AGENT_WAIT_S:=120}" # срок любого ответа из машины: Redis, агент, очередь
 
@@ -17,8 +19,7 @@ agent_create() {
     template=$(disk_template)
     disk=$(disk_copy "$template")
     out=$(make machine create "$disk" --name lazarus-agent --on "$on" --cpus 1 --memory "$AGENT_MEMORY" \
-        --net "eth0=$net" --egress eth0=none \
-        --service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}" --wait "${MADE[@]}" "$@")
+        --net "eth0=$net" --egress eth0=none "${AGENT_SERVICE[@]}" --wait "${MADE[@]}" "$@")
     MACHINE=$(jq -er .id <<<"$out")
     ADDRESS=$(jq -er '.shape.devices[] | select(.kind == "net") | .address' <<<"$out")
     GUARD_TERM=1 GUARD_EPOCH=0
