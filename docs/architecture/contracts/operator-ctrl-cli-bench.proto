@@ -32,7 +32,7 @@ message UnitsAnswer {
 }
 
 enum State {                   // SPEC §3.5
-  STATE_UNSPECIFIED = 0;
+  STATE_UNSPECIFIED = 0;       // в StateChanged.to: защиту сняли, машины больше нет в Status (ADR-0021)
   STATE_ARMING = 1;
   STATE_PROTECTED = 2;
   STATE_COMPACTING = 3;

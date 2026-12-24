@@ -93,21 +93,28 @@ impl Journal {
         lock(&self.inner).units.get(id).cloned()
     }
 
+    /// Помеченная машина видна ещё до подготовки. `false` — журнал её уже знает и остаётся как был.
+    pub(crate) fn expect(&self, id: &str, name: &str, term: u64, standby: &str) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.units.contains_key(id) {
+            return false;
+        }
+        let mut unit = Unit { name: name.to_owned(), term, standby: standby.to_owned(), ..unknown(id) };
+        unit.set_state(State::Arming);
+        inner.units.insert(id.to_owned(), unit);
+        true
+    }
+
     /// Машина подготовлена. Счётчики идут с начала запуска и новую подготовку переживают.
     pub(crate) fn add(&self, id: &str, name: &str, term: u64) {
         let mut inner = lock(&self.inner);
-        let unit = inner.units.entry(id.to_owned()).or_insert_with(|| Unit {
-            unit: id.to_owned(),
-            machine: id.to_owned(),
-            counters: Some(Counters::default()),
-            ..Unit::default()
-        });
+        let unit = inner.units.entry(id.to_owned()).or_insert_with(|| unknown(id));
         unit.set_state(State::Arming);
         (unit.name, unit.term) = (name.to_owned(), term);
         (unit.epoch, unit.chain, unit.point) = (0, 0, String::new());
     }
 
-    /// То, о чём событий нет. Неподготовленной машины здесь нет.
+    /// То, о чём событий нет. Машину, которой в журнале нет, не заводит.
     pub(crate) fn update(&self, id: &str, change: impl FnOnce(&mut Unit, &mut Counters)) {
         if let Some(unit) = lock(&self.inner).units.get_mut(id) {
             let mut counters = unit.counters.take().unwrap_or_default();
@@ -134,6 +141,11 @@ impl Journal {
     fn event(&self, at: u64, unit: &str, what: What) -> Event {
         Event { at, time_us: now_us(), run: self.run.clone(), unit: unit.to_owned(), what: Some(what) }
     }
+}
+
+/// Машина, о которой пока известен только id.
+fn unknown(id: &str) -> Unit {
+    Unit { unit: id.to_owned(), machine: id.to_owned(), counters: Some(Counters::default()), ..Unit::default() }
 }
 
 /// Что событие меняет в машине и её счётчиках.

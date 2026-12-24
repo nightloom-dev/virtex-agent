@@ -2,9 +2,10 @@
 //! сначала читает, потом меняет; «уже сделано» — это успех. Метки и догадки о virtax — docs/modules/ctrl.md.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use contracts::GUEST_SERVICE;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tonic::Status;
 use virtax::{Client, Conflict, Error, Machine, Member, Missing, Point, PointState, Unavailable, UsesService};
 use virtax_control_api::inside::{CallRequest, CallStart, Chunk, call_request};
@@ -20,6 +21,11 @@ const BOOT_ID: &str = "lazarus.boot_id";
 pub(crate) const STANDBY: &str = "lazarus.standby";
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.
 const QUEUED: usize = 64;
+
+/// Поколение контроллера с метки машины; без неё — первое.
+pub(crate) fn term(labels: &BTreeMap<String, String>) -> u64 {
+    labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1)
+}
 
 /// Почему действие не вышло.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,20 +108,24 @@ pub trait Cloud: Inside {
 /// [`Cloud`] на Control API.
 #[derive(Clone)]
 pub struct Virtax {
-    client: Client,
+    pub(crate) client: Client,
+    /// Стоянку заводит кто-то один (`failover`).
+    pub(crate) parking: Arc<Mutex<()>>,
 }
 
 impl Virtax {
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self { client, parking: Arc::default() }
     }
 }
 
 /// «Нет такой вещи» — не отказ, а ответ.
-fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, Failure> {
+pub(crate) fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, Failure> {
     match answer {
         Ok(thing) => Ok(Some(thing)),
-        Err(Error::Missing(Missing::NoSuchMachine { .. } | Missing::NoSuchPoint { .. })) => Ok(None),
+        Err(Error::Missing(
+            Missing::NoSuchMachine { .. } | Missing::NoSuchPoint { .. } | Missing::NoSuchDisk { .. },
+        )) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -143,8 +153,14 @@ impl Cloud for Virtax {
         };
         // Заданные метки заменяют унаследованные целиком, а с точки они переходят на поднятую из неё машину.
         let mut labels = now.labels;
+        // Машина, поднятая из точки человеком, защищаемой не становится.
+        labels.remove(STANDBY);
         labels.extend(mark.labels().map(|(key, value)| (key.to_owned(), value)));
-        let capture = self.client.machine(machine).capture();
+        let mut capture = self.client.machine(machine).capture();
+        // Имя точки получит поднятая из неё машина (`failover`).
+        if !now.name.is_empty() {
+            capture = capture.name(now.name);
+        }
         Ok(labels.into_iter().fold(capture, |capture, (key, value)| capture.label(key, value)).await?)
     }
 

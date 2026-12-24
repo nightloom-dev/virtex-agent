@@ -607,6 +607,76 @@ async fn reread_catches_up_with_events_that_passed_by() {
     rig.state(&machine, State::Fencing).await;
 }
 
+/// Помечает машину, как прошлый запуск, и заводит новый контроллер.
+async fn restart_over_a_marked_machine(rig: &mut Rig, machine: &str, settings: Settings) {
+    rig.cloud.set_standby(machine, WORKERS[1]).await.expect("метка");
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings);
+    rig.at = 0;
+}
+
+#[tokio::test]
+async fn marked_machine_is_shown_even_if_the_operator_came_before_the_list() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    rig.fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+    let settings = Settings { arm_within: Duration::from_secs(2), ..Settings::default() };
+    restart_over_a_marked_machine(&mut rig, &machine, settings).await;
+    // Без ожиданий между запуском и вызовом: список помеченных ещё не прочитан.
+    let mut call = rig.fleet.protect(&machine, WORKERS[1]);
+    let refused = call.recv().await.expect("ответ оператору").expect_err("агент молчит");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let units = rig.fleet.journal().units("");
+    let [unit] = &units[..] else { panic!("{units:?}") };
+    assert_eq!(unit.state(), State::Failed);
+    assert!(unit.alarm.contains("агент молчит"), "{unit:?}");
+}
+
+#[tokio::test]
+async fn failed_marked_machine_is_protected_again_with_a_fresh_alarm() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    *rig.fault.lock().unwrap() = "правило не встало".into();
+    restart_over_a_marked_machine(&mut rig, &machine, Settings::default()).await;
+    let _host = rig.host(0).await;
+    rig.state(&machine, State::Failed).await;
+    let failed = rig.fleet.journal().units("").remove(0);
+    assert!(failed.alarm.contains("правило не встало"), "{failed:?}");
+
+    rig.fault.lock().unwrap().clear();
+    rig.fleet.protect(&machine, WORKERS[0]).recv().await.expect("ответ").expect("Protect");
+    rig.state(&machine, State::Protected).await;
+    let again = rig.fleet.journal().units("").remove(0);
+    assert!(again.alarm.contains("только от смерти VMM"), "{again:?}");
+}
+
+#[tokio::test]
+async fn machine_rebooted_without_the_controller_stays_shut_until_the_operator_says() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.dirty(&host, &machine, "before").await;
+    rig.released(&machine).await;
+    // Последняя готовая точка — другой загрузки, чем та, в которой агент сейчас: машину перезагрузили.
+    let mark = Mark { term: 1, epoch: 1000, boot_id: "прежняя загрузка".into() };
+    let point = rig.cloud.capture(&machine, &mark).await.expect("снимок").id.to_string();
+    rig.client.point(point.as_str()).ready().await.expect("готова");
+    let released = rig.releases.lock().unwrap().len();
+
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, Settings::default());
+    rig.at = 0;
+    drop(host);
+    let _host = rig.host(0).await;
+    let why = rig.state(&machine, State::Failed).await;
+    assert!(why.contains("перезагрузилась без контроллера"), "{why}");
+    assert!(matches!(rig.next().await.what, Some(What::Alarm(alarm)) if alarm.raised));
+    rig.status(&machine).await;
+    rig.fake.packet(&machine, "after").expect("пакет");
+    rig.quiet().await;
+    assert_eq!(rig.fake.sent(&machine), ["before"]);
+    assert_eq!(rig.releases.lock().unwrap().len(), released);
+
+    rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    rig.state(&machine, State::Protected).await;
+}
+
 const SECRET: &str = "operator";
 
 type Asker = OperatorClient<Channel>;

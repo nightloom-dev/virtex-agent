@@ -1,4 +1,169 @@
-# lazarus
+# Lazarus
 
-Проект на Longhaul Solo: правила для Claude — `CLAUDE.md`, ТЗ — `docs/spec/SPEC.md`,
-вехи и как запустить демо — `docs/state/MILESTONES.md`.
+Lazarus keeps an unmodified [virtax](https://docs.virtax.dev) machine alive when the worker under it dies. Redis with
+persistence off, Postgres on `tmpfs`, an SSH session with `vim` open: they continue on another worker with the same
+memory, the same processes and the same TCP connections.
+
+On its own, virtax takes the machines of a dead worker down until that worker comes back, and their memory is lost.
+Lazarus adds Remus-style fault tolerance from the outside, through the public API. virtax itself is not patched.
+
+> **Status: work in progress, no measurements yet.** Nothing here has run on a virtax cluster with KVM. The table below
+> says what was checked and where. Every number in this file is either a goal or a figure published by the virtax team,
+> and is labelled as such.
+
+## What was checked, and where
+
+| What | Checked on | What that does not show |
+| --- | --- | --- |
+| The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace; an emulated virtax cluster | latency |
+| Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready, also when the agent is killed or its queue overflows. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
+| A machine moves to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed; an isolated worker drops the old machine when it returns. An open SSH session survived a power loss | the same emulated cluster, with our agent; a person started the steps, once with the controller's own failover code | automatic failover, recovery time |
+| The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
+| The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
+
+## How it works
+
+The rule is *output commit*: nothing leaves the machine until the state that produced it is safe on another disk.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as lazarus-guest (in the machine)
+    participant K as lazarus-ctrl
+    participant V as virtax
+    C->>G: request
+    Note over G: the reply waits in NFQUEUE
+    G->>K: output is waiting
+    K->>G: Seal(term, epoch)
+    K->>V: Machine/Capture
+    V-->>K: PointReady
+    K->>G: Release(term, epoch)
+    G->>C: reply
+```
+
+- **Epochs.** The agent holds outgoing packets in `NFQUEUE`. The controller seals an epoch, captures the machine and
+  waits until virtax reports the point ready. Only then are the packets of that epoch released. A client never sees a
+  reply whose state could still be lost. The price is latency: every reply waits for a point.
+- **Generations.** virtax keeps at most 64 memory layers per machine, and layers under a live point cannot be merged.
+  After at most 40 epochs Lazarus opens a short *compaction window*: it drops all points but one and lets the layers
+  merge. A failure inside a window can lose acknowledged writes. Windows are measured and reported, not hidden.
+- **Failover.** The worker is declared dead. The controller raises the *term*, points the public ports at a stopped
+  machine so that nobody answers clients with a reset, removes the old machine, starts a new one from the last ready
+  point with the same address on another worker, points the ports at it and lets it speak. The guest kernel still has
+  the TCP state, so connections carry on.
+- **Split brain.** An isolated worker keeps running the old machine. Its output stays locked, because a release names a
+  term the old machine no longer holds.
+
+| Part | Where it runs | What it does |
+| --- | --- | --- |
+| `lazarus-guest` | inside the protected machine, as a guest service | holds outgoing packets by epoch |
+| `lazarus-host` | on every worker, as a host service | heartbeats, passes calls to the agent |
+| `lazarus-ctrl` | on the control node | epochs, generations, fencing, failover |
+| `lazarus` | the operator's machine | `protect`, `status`, `events` |
+| `lazarus-bench` | the load machine | load, faults, and a verifier that judges the run by what clients saw |
+
+It uses these parts of virtax: points and captures, disk copies, public ports, cluster events, host services (`WhoIs`,
+`Hosted.Call`) and guest services with hooks. The version is pinned: **0.1.18** for the cluster, `vx` and the Rust SDK.
+
+## Run it from scratch
+
+You need Linux x86_64 with Rust, `just`, `vx` 0.1.18, `ssh` and Docker on your side, and servers on the other:
+
+- **one server** — enough for the epoch loop and for killing a machine's VMM;
+- **a cluster** — needed to survive the death of a worker: one server for control and ingress, two workers, and a
+  storage pool both workers can reach (NVMe over TCP, or a bucket).
+
+Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`. On Google Cloud, set
+`net.ipv4.conf.all.rp_filter = 2` on them.
+
+1. Copy `.env.example` to `.env` and fill it in. The file is ignored by git. The main values:
+
+   | Variable | Meaning |
+   | --- | --- |
+   | `LAZARUS_LAYOUT` | `single` or `cluster` |
+   | `LAZARUS_CONTROL_SSH`, `LAZARUS_WORKER1_SSH`, `LAZARUS_WORKER2_SSH` | how you reach each server: `user@host` or a name from `~/.ssh/config` |
+   | `LAZARUS_CONTROL_AT`, `LAZARUS_WORKER1_AT`, `LAZARUS_WORKER2_AT` | the address by which the servers see each other |
+   | `LAZARUS_PUBLIC_ADDRESS`, `LAZARUS_INGRESS_IF` | the address for public ports and the interface that carries it |
+   | `LAZARUS_INGRESS_AT` | a second address of the control server, for the ingress node |
+   | `LAZARUS_OUTSIDE_IF`, `LAZARUS_DNS` | the workers' uplink interface and a DNS server they can use |
+   | `LAZARUS_NVME_*`, `LAZARUS_WORKER*_HOST_ID` | the shared pool; host ids come from `uuidgen` |
+   | `LAZARUS_POOL_SIZE` | `single` only: size of the pool file |
+   | `LAZARUS_HOST_IMAGE`, `LAZARUS_GUEST_IMAGE`, `LAZARUS_CTRL_BIN` | the two images and the controller binary |
+
+2. `just first-day` checks the servers and changes nothing on them.
+3. `just secrets` creates a CA, a certificate for the controller and two tokens in `.lazarus-state/`.
+4. `just install base` installs virtax with its own installer. Keep `.virtax-state/`: without it the cluster cannot be
+   changed again. Put the address of the control node and the key from `.virtax-state/api-key` into `.env` as
+   `VIRTAX_API` and `VIRTAX_API_KEY`.
+5. `just images`, `just virtax-secrets`, `just ctrl`, then `just install full` adds the two services to the cluster. The
+   last step restarts the control node and drains the workers, so do it before the demo, not during it.
+
+`just demo`, `just bench` and `just chaos` are not written yet.
+
+### Settings on the client
+
+A connection survives only if the client is patient and keeps knocking:
+
+- TCP keepalive of 1 second. Without it, a client waiting for a reply that was already released may wait forever. It is
+  not free: the guest answers every probe, the answer is output, and output costs an epoch. One idle connection with a
+  1-second keepalive means about one epoch per second. A longer interval saves epochs and pool space but lets such a
+  client wait longer after a failover.
+- `TCP_RTO_MAX_MS = 1000` (Linux 6.15+) together with `TCP_USER_TIMEOUT` of two minutes or more. The first keeps retries
+  frequent, so the pause does not grow longer than the failover itself. On its own it makes the connection die sooner.
+  The second is how long the client waits for an answer before it gives the connection up.
+- For SSH: `ServerAliveInterval 1` and `ServerAliveCountMax 120`. With the default count `ssh` gives up after about four
+  seconds.
+
+The agent sets the same retry limits inside the machine. A program that opened its listening socket before the agent
+started keeps the old limits until it is restarted.
+
+## Results
+
+None yet. These are the goals the runs will be judged by:
+
+| Measure | Goal | Measured |
+| --- | --- | --- |
+| Acknowledged writes lost outside compaction windows, 50 worker failures | 0 | — |
+| Packets leaked by the old machine during a network split | 0 | — |
+| TCP connections with keepalive that survive a worker's death | 100% | — |
+| Recovery time, p95 | `dead_after` + 3 s on bare metal, + 5 s on Google Cloud | — |
+| Share of time under protection, under load | at least 90% | — |
+| 60 minutes of load | no refused captures, pool usage does not grow | — |
+
+For scale: the virtax team reports a median of 0.118 s from capture to a ready point, over three runs of an idle machine
+on bare metal. Every reply of a protected machine waits at least that long.
+
+Results will go to `results/`, one file per run, with the hardware and the exact command.
+
+## Limits
+
+- **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
+  dies inside a full compaction (one window in twelve), the whole memory of the machine is lost.
+- **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits
+  for several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
+- **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
+  Inbound connections through a public port survive.
+- **Clients without keepalive** may hang after a failover if they were waiting for a reply that had been released.
+- **Output through virtax itself** — `vx machine exec`, `vx machine logs`, `vx gateway` — bypasses the network interface
+  and is not held. To protect SSH, run `sshd` in the machine behind a public port.
+- **`oci` machines only.** `efi` machines have no guest services.
+- **A worker that reboots quickly** starts its machines cold from their disks before anyone calls it dead. The data is
+  restored from the last point, but connections may break.
+- **One controller and one ingress node.** Losing either is not survived in this version.
+- **Pool space.** In emulation every epoch took at least 64 MiB of the pool per disk and did not give it back while the
+  disk existed. Until this is measured on real hardware, plan the pool generously.
+- **Root inside the machine is trusted.** It can remove the rule that holds the packets.
+
+## In this repository
+
+| Path | What is there |
+| --- | --- |
+| `crates/` | the five programs, the shared contracts and the fake Control API |
+| `deploy/`, `justfile` | cluster templates, installation, experiments |
+| `e2e/` | acceptance scenarios and a virtual test cluster |
+| `docs/architecture/` | architecture, decisions (`adr/`), what we learned about virtax 0.1.18 |
+
+Working documents are in Russian. `scripts/verify` builds and tests everything that does not need a cluster.
+
+The code, the deployment and the documents were made during the virtax Holiday Hackathon (21 December 2026 – 2 January
+2027). The task and review scripts in `scripts/`, `.longhaul/` and `.claude/` come from a template, Longhaul Solo.

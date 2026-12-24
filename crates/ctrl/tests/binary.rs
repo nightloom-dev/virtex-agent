@@ -17,6 +17,7 @@ use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{Heartbeat, HostSaid, ProtectRequest, State, Unit, UnitsRequest};
+use contracts::{CTRL_NAME, CTRL_PORT};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,10 +25,11 @@ use tonic::Code;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 use virtax::Client;
 
-const PORT: u16 = 7600;
 const HOST: &str = "host-token-7c1e";
 const OPERATOR: &str = "operator-token-9a4f";
 const API_KEY: &str = "api-key-52bd";
+/// Ключ, по ошибке записанный в `VIRTAX_API`: адресом он не разбирается.
+const MISPLACED: &str = "api_key_8d03";
 const STANDBY: &str = "worker-2";
 
 /// Процесс, которого не переживёт ни один провал теста, и всё, что он напечатал.
@@ -137,8 +139,9 @@ fn ctrl(environment: &[(&str, String)]) -> Process {
 }
 
 async fn connect(process: &Process, ca: &str) -> Channel {
-    let trust = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)).domain_name("lazarus-ctrl");
-    let endpoint = Channel::from_static("https://127.0.0.1:7600").tls_config(trust).expect("TLS");
+    let trust = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)).domain_name(CTRL_NAME);
+    let endpoint =
+        Channel::from_shared(format!("https://127.0.0.1:{CTRL_PORT}")).expect("адрес").tls_config(trust).expect("TLS");
     let until = Instant::now() + WITHIN;
     loop {
         match endpoint.connect().await {
@@ -180,17 +183,17 @@ async fn unit(channel: &Channel, process: &Process, what: impl Fn(&Unit) -> bool
 async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     let dir = Dir(std::env::temp_dir().join(format!("lazarus-ctrl-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).expect("папка");
-    let cert = rcgen::generate_simple_self_signed(vec!["lazarus-ctrl".into()]).expect("сертификат");
+    let cert = rcgen::generate_simple_self_signed(vec![CTRL_NAME.into()]).expect("сертификат");
     let (ca, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     std::fs::write(dir.0.join("ctrl.pem"), &ca).expect("сертификат");
     std::fs::write(dir.0.join("ctrl.key"), &key).expect("ключ");
     let (_fake, api) = fake(&dir.0).await;
     let good = environment(&dir.0, &api);
-    let secrets = [HOST, OPERATOR, API_KEY, key.lines().nth(1).expect("тело ключа")];
+    let secrets = [HOST, OPERATOR, API_KEY, MISPLACED, key.lines().nth(1).expect("тело ключа")];
     let mut outputs = Vec::new();
 
     // Порт занят тестом: отказ по окружению должен случиться раньше, чем процесс до него дойдёт.
-    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).expect("порт 7600 нужен тесту свободным");
+    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, CTRL_PORT)).expect("порт 7600 нужен тесту свободным");
     let without = |name: &str| good.iter().filter(|(set, _)| *set != name).cloned().collect::<Vec<_>>();
     let with = |name: &'static str, value: &str| {
         let mut changed = without(name);
@@ -199,6 +202,7 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     };
     let mut refused: Vec<_> = good[..6].iter().map(|(name, _)| (without(name), *name)).collect();
     refused.push((with("LAZARUS_OPERATOR_TOKEN", HOST), "одинаковы"));
+    refused.push((with("VIRTAX_API", MISPLACED), "без порта"));
     refused.push((with("LAZARUS_TLS_KEY", "/нет/такого"), "/нет/такого"));
     refused.push((with("LAZARUS_TLS_CERT", &good[1].1), "TLS"));
     for (environment, why) in refused {

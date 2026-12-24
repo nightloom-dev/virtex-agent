@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{Cloud, CloudEvent, Node, STANDBY, TERM};
+use crate::cloud::{self, Cloud, CloudEvent, Node, STANDBY};
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
@@ -84,7 +84,7 @@ pub struct Fleet {
 
 impl Fleet {
     /// `heard` — канал того же `link`; `table` — `LAZARUS_WORKER_ADDRS` для [`Workers::new`]. Машины, защищённые прошлым
-    /// запуском, берутся под защиту снова и видны в журнале при любом исходе.
+    /// запуском, берутся под защиту снова и видны в журнале при любом исходе; перезагрузившиеся без контроллера — `FAILED`.
     pub fn start(
         cloud: Arc<dyn Cloud>,
         link: Link,
@@ -123,7 +123,7 @@ impl Fleet {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
         } else {
-            begin(&self.common, &mut units, machine, standby, reply);
+            begin(&self.common, &mut units, machine, standby, Some(reply));
         }
         answered
     }
@@ -146,7 +146,13 @@ impl Fleet {
 }
 
 /// Заводит исполнителя машины на место прежнего.
-fn begin(common: &Arc<Common>, units: &mut HashMap<String, Unit>, machine: &str, standby: String, reply: Reply) {
+fn begin(
+    common: &Arc<Common>,
+    units: &mut HashMap<String, Unit>,
+    machine: &str,
+    standby: String,
+    reply: Option<Reply>,
+) {
     let (inbox, received) = mpsc::unbounded_channel();
     let worker = Place::default();
     units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
@@ -165,16 +171,13 @@ async fn restore(common: Arc<Common>, units: Units) {
     for machine in machines {
         let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
         let id = machine.id.to_string();
+        // Сначала журнал, потом приём: помеченная видна в `Status`, чем бы ни кончилась уже идущая подготовка. Знакомую
+        // журналу подготовил `protect` оператора.
+        let new = common.journal.expect(&id, &machine.name, cloud::term(&machine.labels), &standby);
         let mut units = lock(&units);
-        if units.get(&id).is_some_and(|unit| !unit.inbox.is_closed()) {
-            continue;
+        if new && units.get(&id).is_none_or(|unit| unit.inbox.is_closed()) {
+            begin(&common, &mut units, &id, standby, None);
         }
-        let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);
-        common.journal.add(&id, &machine.name, term);
-        common.journal.update(&id, |unit, _| unit.standby.clone_from(&standby));
-        // Ответа никто не ждёт: исход виден в журнале.
-        let (reply, _) = mpsc::channel(1);
-        begin(&common, &mut units, &id, standby, reply);
     }
 }
 

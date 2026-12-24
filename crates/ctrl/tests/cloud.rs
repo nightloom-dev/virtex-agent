@@ -4,9 +4,13 @@
 use std::time::Duration;
 
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
-use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
+use lazarus_ctrl::failover::{Failover, decided};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
 use tokio::sync::mpsc::Receiver;
-use virtax::{Client, Net, Point, PointState, Size, UsesService};
+use virtax::{
+    Block, Bytes, Client, DiskId, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size, Target,
+    UsesService,
+};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -88,6 +92,16 @@ async fn repeated_capture_gives_the_same_point_with_its_marks() {
     let kept = points.iter().find(|p| p.id == first.id).expect("первая");
     assert_eq!(Mark::read(&kept.labels), Some(mark(1)));
     assert_eq!(kept.labels["app"], "redis", "метки машины переходят на точку");
+}
+
+#[tokio::test]
+async fn point_does_not_carry_the_mark_of_protection() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    cloud.set_standby(&machine, "worker-2").await.expect("метка");
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок");
+    assert!(!point.labels.contains_key("lazarus.standby"), "{:?}", point.labels);
+    assert_eq!(point.labels["app"], "redis");
 }
 
 #[tokio::test]
@@ -207,4 +221,231 @@ async fn cut_before_any_event_asks_to_reread() {
     fake.cut();
     // Позиции ещё нет: что случилось за обрыв, по потоку не узнать.
     assert_eq!(next(&mut events).await, CloudEvent::Reread);
+}
+
+/// Машина с загрузочным диском и диском данных, защищаемая от потери воркера.
+async fn with_data(client: &Client) -> String {
+    let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
+    let data = client.disks().create(Bytes::gib(1)).wait().await.expect("диск данных");
+    let block = Block::new("data", &data.id).mount_at("/data");
+    let create = client.machines().create_oci(&boot.id, Size::default()).block(block);
+    // Не младший свободный адрес: его подделка выдала бы и без просьбы.
+    let net = Net::new("net0", NETWORK).address("10.232.0.50");
+    let create = create.net(net).name("cache").label("app", "redis");
+    let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+    arrived.machine().id.to_string()
+}
+
+async fn until(client: &Client, machine: &str, phase: Phase) {
+    let handle = client.machine(machine);
+    tokio::time::timeout(WITHIN, handle.until(phase)).await.expect("вовремя").expect("фаза");
+}
+
+async fn read(client: &Client, machine: &str) -> Machine {
+    client.machine(machine).get().await.expect("машина")
+}
+
+fn disks_of(machine: &Machine) -> Vec<DiskId> {
+    machine.shape.blocks().map(|block| block.disk.clone()).collect()
+}
+
+fn address_of(machine: &Machine) -> Option<String> {
+    machine.shape.nets().next().expect("карта").address.clone()
+}
+
+fn card() -> [String; 1] {
+    ["net0".to_owned()]
+}
+
+#[tokio::test]
+async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
+    let (fake, client, cloud) = start().await;
+    let old = with_data(&client).await;
+    let public = client.ports().allocate("public", PortProtocol::Tcp);
+    let public = public.to(Target::new(old.as_str(), "net0", 6379)).await.expect("порт").id.to_string();
+    let point = cloud.capture(&old, &mark(7)).await.expect("снимок").id.to_string();
+    ready(&client, &point).await;
+    let parking = cloud.parking(&card()).await.expect("стоянка");
+    assert_eq!(read(&client, &parking).await.wanted, Phase::Stopped, "остановлена сразу после заведения");
+    assert_eq!(cloud.parking(&card()).await.expect("повтор"), parking);
+    let before = read(&client, &old).await;
+
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.kill_worker(WORKERS[0]);
+    an_hour_later().await;
+    fake.set_delays(Delays::default());
+
+    for _ in 0..2 {
+        cloud.decide(&point, 4).await.expect("решение");
+        cloud.stop(&old).await.expect("остановка");
+    }
+    let ports = cloud.ports(&old).await.expect("порты");
+    assert_eq!(ports.len(), 1);
+    for _ in 0..2 {
+        cloud.move_port(&ports[0], &parking).await.expect("на стоянку");
+    }
+    for _ in 0..2 {
+        cloud.remove(&old).await.expect("удаление");
+        cloud.stop(&old).await.expect("останавливать нечего");
+    }
+    let copies = cloud.copy_disks(&point, 4).await.expect("копии");
+    assert_eq!(cloud.copy_disks(&point, 4).await.expect("повтор"), copies);
+    assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
+    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 7).await.expect("машина");
+    assert_eq!(cloud.raise(&point, &copies, WORKERS[1], 4, 7).await.expect("повтор"), new);
+    for _ in 0..2 {
+        cloud.move_port(&ports[0], &new).await.expect("на новую машину");
+        cloud.running(&new, WITHIN).await.expect("работает");
+    }
+    assert_eq!(cloud.copy_disks(&point, 4).await.expect("копии заняты машиной"), copies);
+    for disk in disks_of(&before) {
+        cloud.remove_disk(disk.as_ref()).await.expect("старый диск");
+        cloud.remove_disk(disk.as_ref()).await.expect("повтор");
+        assert!(client.disk(&disk).get().await.is_err());
+    }
+
+    let made = read(&client, &new).await;
+    assert_eq!(made.on.as_ref().map(ToString::to_string).as_deref(), Some(WORKERS[1]));
+    assert_eq!(address_of(&made), address_of(&before));
+    assert_eq!(made.name, "cache");
+    assert_eq!(made.shape.nets().next().expect("карта").egress, Egress::Nothing);
+    let data = made.shape.blocks().find(|b| b.name == "data").expect("диск данных");
+    assert_eq!((&data.disk, data.mount_at.as_deref()), (&copies["data"], Some("/data")));
+    let labels = [("app", "redis"), ("lazarus.term", "4"), ("lazarus.e_last", "7")];
+    for (key, value) in labels {
+        assert_eq!(made.labels.get(key).map(String::as_str), Some(value), "{key}");
+    }
+    assert_eq!(decided(&made.labels), None, "решение остаётся на точке");
+    let kept = client.point(point.as_str()).get().await.expect("точка");
+    assert_eq!((decided(&kept.labels), Mark::read(&kept.labels)), (Some(4), Some(mark(7))));
+    assert!(matches!(cloud.decide(&point, 3).await, Err(Failure::Refused(_))));
+
+    // Две старые машины нет, есть новая и стоянка.
+    assert_eq!(client.machines().list().await.expect("машины").len(), 2);
+    let at = client.port(public.as_str()).get().await.expect("порт");
+    assert_eq!(at.to, Some(Target::new(new.as_str(), "net0", 6379)));
+    // `Refused` — это порт без цели.
+    let seen = fake.reached(&public);
+    assert!(!seen.contains(&Reach::Refused), "{seen:?}");
+    assert_eq!(seen.last(), Some(&Reach::Machine(new)));
+}
+
+#[tokio::test]
+async fn running_machine_is_removed_only_after_it_stops() {
+    let (fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
+    assert!(matches!(cloud.remove(&machine).await, Err(Failure::Retry(_))));
+    cloud.stop(&machine).await.expect("остановка");
+    assert!(matches!(cloud.remove(&machine).await, Err(Failure::Retry(_))), "ещё не остановлена");
+}
+
+#[tokio::test]
+async fn parking_is_one_and_outlives_the_controller() {
+    let (fake, client, cloud) = start().await;
+    let nets = card();
+    let (first, second) = tokio::join!(cloud.parking(&nets), cloud.parking(&nets));
+    let parking = first.expect("стоянка");
+    assert_eq!(second.expect("вторая защита"), parking);
+    until(&client, &parking, Phase::Stopped).await;
+
+    let restarted = Virtax::new(connect(&fake).await);
+    assert_eq!(restarted.parking(&nets).await.expect("после рестарта"), parking);
+    assert_eq!(client.machines().list().await.expect("машины").len(), 1);
+    assert_eq!(client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 1);
+    let networks = client.networks().list().label("lazarus", "parking").await.expect("сети");
+    assert_eq!(networks.len(), 1);
+}
+
+#[tokio::test]
+async fn a_machine_with_another_card_gets_its_own_parking() {
+    let (_fake, client, cloud) = start().await;
+    let first = cloud.parking(&card()).await.expect("стоянка");
+    let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
+    let create = client.machines().create_oci(&boot.id, Size::default()).net(Net::new("lan0", NETWORK));
+    let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+    let machine = arrived.machine().id.to_string();
+    let public = client.ports().allocate("public", PortProtocol::Tcp);
+    public.to(Target::new(machine.as_str(), "lan0", 6379)).await.expect("порт");
+
+    let lan = ["lan0".to_owned()];
+    let second = cloud.parking(&lan).await.expect("вторая стоянка");
+    assert_ne!(second, first);
+    let ports = cloud.ports(&machine).await.expect("порты");
+    cloud.move_port(&ports[0], &second).await.expect("на стоянку");
+    assert_eq!(cloud.ports(&second).await.expect("порты стоянки").len(), 1);
+
+    assert_eq!(cloud.parking(&lan).await.expect("повтор второй"), second);
+    assert_eq!(cloud.parking(&card()).await.expect("повтор первой"), first);
+    let kept = read(&client, &first).await;
+    assert_eq!(kept.wanted, Phase::Stopped);
+    assert_eq!(kept.shape.nets().map(|net| net.name.as_str()).collect::<Vec<_>>(), ["net0"]);
+    assert_eq!(client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 2);
+}
+
+#[tokio::test]
+async fn machines_with_the_same_term_are_not_mixed_up() {
+    let (fake, client, cloud) = start().await;
+    let mut old = Vec::new();
+    for number in [6379, 5432] {
+        let id = machine(&client).await;
+        let public = client.ports().allocate("public", PortProtocol::Tcp);
+        public.to(Target::new(id.as_str(), "net0", number)).await.expect("порт");
+        let point = cloud.capture(&id, &mark(1)).await.expect("снимок").id.to_string();
+        ready(&client, &point).await;
+        let address = address_of(&read(&client, &id).await);
+        old.push((id, point, address, number));
+    }
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.kill_worker(WORKERS[0]);
+    an_hour_later().await;
+    fake.set_delays(Delays::default());
+
+    let mut new = Vec::new();
+    for (id, point, address, number) in &old {
+        let ports = cloud.ports(id).await.expect("порты");
+        assert_eq!(ports.len(), 1);
+        cloud.stop(id).await.expect("остановка");
+        cloud.remove(id).await.expect("удаление");
+        let copies = cloud.copy_disks(point, 4).await.expect("копии");
+        let made = cloud.raise(point, &copies, WORKERS[1], 4, 1).await.expect("машина");
+        cloud.move_port(&ports[0], &made).await.expect("на новую машину");
+        let machine = read(&client, &made).await;
+        assert_eq!(&address_of(&machine), address);
+        assert_eq!(disks_of(&machine), [copies["boot"].clone()]);
+        let at = cloud.ports(&made).await.expect("порты новой");
+        assert_eq!(at.iter().filter_map(|p| p.to.as_ref()).map(|to| to.port).collect::<Vec<_>>(), [*number]);
+        new.push(made);
+    }
+    assert_ne!(new[0], new[1]);
+}
+
+#[tokio::test]
+async fn running_parking_is_stopped() {
+    let (_fake, client, cloud) = start().await;
+    let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
+    // Запустить остановленную подделка не умеет: работающая — сразу с меткой стоянки.
+    let create = client.machines().create_oci(&boot.id, Size::default()).label("lazarus", "parking");
+    let create = create.net(Net::new("net0", NETWORK));
+    let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+    let parking = arrived.machine().id.to_string();
+    assert_eq!(cloud.parking(&card()).await.expect("стоянка"), parking);
+    until(&client, &parking, Phase::Stopped).await;
+}
+
+#[tokio::test]
+async fn machine_that_does_not_start_is_reported_with_its_worker() {
+    let (fake, client, cloud) = start().await;
+    let old = machine(&client).await;
+    let point = cloud.capture(&old, &mark(1)).await.expect("снимок").id.to_string();
+    ready(&client, &point).await;
+    cloud.stop(&old).await.expect("остановка");
+    until(&client, &old, Phase::Stopped).await;
+    cloud.remove(&old).await.expect("удаление");
+    let copies = cloud.copy_disks(&point, 4).await.expect("копии");
+    fake.set_delays(Delays { start: HOUR * 2, ..Delays::default() });
+    let new = cloud.raise(&point, &copies, WORKERS[1], 4, 1).await.expect("машина");
+    tokio::time::pause();
+    let late = cloud.running(&new, HOUR).await;
+    assert!(matches!(&late, Err(Failure::Retry(why)) if why.contains(WORKERS[1])), "{late:?}");
 }
