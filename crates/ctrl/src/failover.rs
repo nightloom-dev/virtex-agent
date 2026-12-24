@@ -32,6 +32,17 @@ pub fn decided(labels: &BTreeMap<String, String>) -> Option<u64> {
     labels.get(DECIDED)?.parse().ok()
 }
 
+/// Как поднимать машину из точки.
+pub struct Raise<'a> {
+    /// Воркер.
+    pub on: &'a str,
+    pub term: u64,
+    /// Эпоха точки.
+    pub e_last: u64,
+    /// Метки защиты поверх унаследованных.
+    pub marks: &'a [(&'a str, &'a str)],
+}
+
 #[tonic::async_trait]
 pub trait Failover: Send + Sync {
     /// Пишет на точку `E_last` метку решения. Решение с большим `term` назад не переписывается.
@@ -45,16 +56,8 @@ pub trait Failover: Send + Sync {
     /// Готовые копии всех дисков точки по именам блоков.
     async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure>;
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
-    /// выходом. `marks` — метки защиты поверх унаследованных. Ответ не значит, что она работает.
-    async fn raise(
-        &self,
-        point: &str,
-        disks: &BTreeMap<String, DiskId>,
-        on: &str,
-        term: u64,
-        e_last: u64,
-        marks: &[(&str, &str)],
-    ) -> Result<String, Failure>;
+    /// выходом. Ответ не значит, что она работает.
+    async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure>;
     /// Ждёт фазу `running` не дольше `within`. Кластер отменил старт — сразу `Refused` с его причиной.
     async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure>;
     /// Публичные порты, ведущие на машину.
@@ -138,15 +141,8 @@ impl Failover for Virtax {
         Ok(copies)
     }
 
-    async fn raise(
-        &self,
-        point: &str,
-        disks: &BTreeMap<String, DiskId>,
-        on: &str,
-        term: u64,
-        e_last: u64,
-        marks: &[(&str, &str)],
-    ) -> Result<String, Failure> {
+    async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure> {
+        let &Raise { on, term, e_last, marks } = how;
         let list = self.client.machines().list().label(TERM, term.to_string()).label(FROM, point);
         if let Some(made) = list.await?.into_iter().next() {
             return Ok(made.id.to_string());

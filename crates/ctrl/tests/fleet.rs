@@ -1006,7 +1006,7 @@ async fn five_worker_deaths_in_a_row_need_no_hands() {
         let promotes = rig.promotes.lock().unwrap().clone();
         let at_promote: Vec<_> = promotes.iter().filter(|(machine, _)| *machine == new).collect();
         assert!(!at_promote.is_empty() && at_promote.iter().all(|(_, sent)| sent.is_empty()), "{at_promote:?}");
-        assert_eq!(rig.fake.sent(&new), [held.clone()], "удержанный ответ вышел после Promote");
+        assert_eq!(rig.fake.sent(&new), std::slice::from_ref(&held), "удержанный ответ вышел после Promote");
         released.push(held);
         let written = rig.fake.written(&new);
         assert!(released.iter().all(|packet| written.contains(packet)), "{released:?} в {written:?}");

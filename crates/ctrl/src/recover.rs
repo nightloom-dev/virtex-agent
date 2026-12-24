@@ -13,7 +13,7 @@ use virtax::{DiskId, PublicPort};
 
 use crate::alarms::{Alarms, Cause};
 use crate::cloud::{Failure, STANDBY};
-use crate::failover::UNIT;
+use crate::failover::{Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
 use crate::unit::within;
 
@@ -142,7 +142,8 @@ impl Recovery {
         let copies: BTreeMap<_, _> = within(limit, cloud.copy_disks(&self.point, self.term)).await?;
         self.tell(common, Step::Disks);
         let marks = [(STANDBY, self.from.as_str()), (UNIT, self.unit.as_str())];
-        let raised = cloud.raise(&self.point, &copies, &self.to, self.term, self.epoch, &marks);
+        let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
+        let raised = cloud.raise(&self.point, &copies, &how);
         let machine = within(limit, raised).await?;
         lock(&self.memo).made.clone_from(&machine);
         lock(&self.place).machine.clone_from(&machine);
