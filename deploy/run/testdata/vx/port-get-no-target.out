@@ -1,0 +1,12 @@
+{
+  "address": "192.0.2.100",
+  "from": [],
+  "id": "prt_f9f2f6dfccdff71be789",
+  "labels": {},
+  "made": "2026-12-24T00:18:47.615854311Z",
+  "name": "lab-x",
+  "port": 30126,
+  "protocol": "tcp",
+  "range": "ports",
+  "tags": []
+}

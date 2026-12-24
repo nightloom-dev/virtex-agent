@@ -1,0 +1,22 @@
+{
+  "architecture": "x86-64",
+  "frozen": false,
+  "id": "dsk_d5f77b985941abf177e2",
+  "labels": {},
+  "made": "2026-12-23T23:17:09.257838255Z",
+  "name": "lab-img",
+  "ready": true,
+  "says": {
+    "args": [
+      "python3"
+    ],
+    "command": [],
+    "env": {
+      "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "image": "registry.example/lab:2",
+    "workdir": "/"
+  },
+  "size": 10737418240,
+  "tags": []
+}

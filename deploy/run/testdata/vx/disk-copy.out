@@ -1,0 +1,22 @@
+{
+  "architecture": "x86-64",
+  "frozen": false,
+  "id": "dsk_2cdd8646d910f99d9acb",
+  "labels": {},
+  "made": "2026-12-23T23:24:14.481052815Z",
+  "name": "lab-t2",
+  "ready": true,
+  "says": {
+    "args": [
+      "python3"
+    ],
+    "command": [],
+    "env": {
+      "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "image": "registry.example/lab:2",
+    "workdir": "/"
+  },
+  "size": 10737418240,
+  "tags": []
+}

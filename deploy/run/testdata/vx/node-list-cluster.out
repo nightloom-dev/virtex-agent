@@ -1,0 +1,91 @@
+{
+  "controls": [
+    {
+      "applies": {
+        "from": 5,
+        "to": 9
+      },
+      "architecture": "x86-64",
+      "at": "192.0.2.10",
+      "build": "b987270b0e13a273",
+      "cpus": 2,
+      "kind": "control",
+      "memoryTotal": 2057719808,
+      "name": "ctl-0"
+    }
+  ],
+  "leader": "ctl-0",
+  "members": [
+    {
+      "applies": {
+        "from": 5,
+        "to": 9
+      },
+      "at": "192.0.2.20",
+      "build": "b987270b0e13a273",
+      "cpus": 3,
+      "disk": 40424828928,
+      "diskCached": 0,
+      "diskUnpushed": 0,
+      "diskUsed": 1630674944,
+      "has": {
+        "architecture": "x86-64"
+      },
+      "health": "alive",
+      "kind": "worker",
+      "membership": "serving",
+      "memoryGiven": 0,
+      "memoryInUse": 695873536,
+      "memoryReclaimable": 43106304,
+      "memoryTotal": 6207881216,
+      "name": "worker-0",
+      "overcommit": 2.0,
+      "placement": "included",
+      "pool": 68719476736,
+      "poolFree": 66907537408
+    },
+    {
+      "applies": {
+        "from": 5,
+        "to": 9
+      },
+      "at": "192.0.2.21",
+      "build": "b987270b0e13a273",
+      "cpus": 3,
+      "disk": 40424828928,
+      "diskCached": 40960,
+      "diskUnpushed": 0,
+      "diskUsed": 1624862720,
+      "has": {
+        "architecture": "x86-64"
+      },
+      "health": "alive",
+      "kind": "worker",
+      "membership": "serving",
+      "memoryGiven": 268435456,
+      "memoryInUse": 692076544,
+      "memoryReclaimable": 57610240,
+      "memoryTotal": 6207889408,
+      "name": "worker-1",
+      "overcommit": 2.0,
+      "placement": "included",
+      "pool": 68719476736,
+      "poolFree": 67377299456
+    },
+    {
+      "applies": {
+        "from": 5,
+        "to": 9
+      },
+      "architecture": "x86-64",
+      "at": "192.0.2.11",
+      "build": "b987270b0e13a273",
+      "cpus": 2,
+      "health": "alive",
+      "kind": "ingress",
+      "membership": "serving",
+      "memoryTotal": 2057719808,
+      "name": "ingress-0"
+    }
+  ]
+}

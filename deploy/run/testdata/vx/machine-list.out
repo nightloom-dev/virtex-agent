@@ -1,0 +1,148 @@
+{
+  "machines": [
+    {
+      "id": "mch_0cf6b4b45fd40a003c99",
+      "inside": {
+        "args": [],
+        "command": [
+          "/none"
+        ],
+        "env": {},
+        "envFrom": [],
+        "files": [],
+        "services": []
+      },
+      "labels": {},
+      "made": "2026-12-23T23:59:15.230859594Z",
+      "name": "lab-park",
+      "needs": {
+        "architecture": "x86-64"
+      },
+      "phase": "stopped",
+      "shape": {
+        "cpus": 1,
+        "devices": [
+          {
+            "disk": "dsk_48681f76a2f60f141e33",
+            "kind": "block",
+            "name": "boot"
+          },
+          {
+            "address": "10.140.0.0",
+            "egress": true,
+            "kind": "net",
+            "name": "eth0",
+            "names": [],
+            "network": "net_929ebb80f664859d1990"
+          }
+        ],
+        "kind": "oci",
+        "memory": 134217728,
+        "most": {
+          "cpus": 1,
+          "memory": 134217728
+        }
+      },
+      "tags": [],
+      "wanted": "stopped"
+    },
+    {
+      "id": "mch_1b91f92d2e3f59faba9f",
+      "inside": {
+        "args": [],
+        "command": [
+          "/none"
+        ],
+        "env": {},
+        "envFrom": [],
+        "files": [],
+        "services": []
+      },
+      "labels": {},
+      "made": "2026-12-24T00:09:35.580302351Z",
+      "name": "lazarus-parking",
+      "needs": {
+        "architecture": "x86-64"
+      },
+      "phase": "stopped",
+      "shape": {
+        "cpus": 1,
+        "devices": [
+          {
+            "disk": "dsk_f4d670b6c5e3040ef97a",
+            "kind": "block",
+            "name": "boot"
+          },
+          {
+            "address": "10.128.0.2",
+            "egress": true,
+            "kind": "net",
+            "name": "eth0",
+            "names": [],
+            "network": "net_a675449a200e6b73363d"
+          }
+        ],
+        "kind": "oci",
+        "memory": 134217728,
+        "most": {
+          "cpus": 1,
+          "memory": 134217728
+        }
+      },
+      "tags": [],
+      "wanted": "stopped"
+    },
+    {
+      "id": "mch_52cfb9401c3c72c2f0e4",
+      "inside": {
+        "args": [
+          "python3"
+        ],
+        "command": [
+          "/main.sh"
+        ],
+        "env": {
+          "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        },
+        "envFrom": [],
+        "files": [],
+        "services": [],
+        "workdir": "/"
+      },
+      "labels": {},
+      "made": "2026-12-24T00:11:34.114650783Z",
+      "name": "lab-m",
+      "needs": {
+        "architecture": "x86-64"
+      },
+      "on": "worker-1",
+      "phase": "running",
+      "shape": {
+        "cpus": 1,
+        "devices": [
+          {
+            "disk": "dsk_fc3e0f9c1fa3cd2e55e9",
+            "kind": "block",
+            "name": "boot"
+          },
+          {
+            "address": "10.140.0.50",
+            "egress": false,
+            "kind": "net",
+            "name": "eth0",
+            "names": [],
+            "network": "net_929ebb80f664859d1990"
+          }
+        ],
+        "kind": "oci",
+        "memory": 268435456,
+        "most": {
+          "cpus": 1,
+          "memory": 268435456
+        }
+      },
+      "tags": [],
+      "wanted": "running"
+    }
+  ]
+}

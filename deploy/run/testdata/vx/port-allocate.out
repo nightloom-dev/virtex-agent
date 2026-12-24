@@ -1,0 +1,17 @@
+{
+  "address": "192.0.2.100",
+  "from": [],
+  "id": "prt_bb6339621126b4097064",
+  "labels": {},
+  "made": "2026-12-23T23:23:46.492155899Z",
+  "name": "lab-t",
+  "port": 30415,
+  "protocol": "tcp",
+  "range": "ports",
+  "tags": [],
+  "to": {
+    "machine": "mch_d3330b59bee9a8d00cdd",
+    "net": "eth0",
+    "port": 6379
+  }
+}
