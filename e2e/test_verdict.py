@@ -4,12 +4,16 @@ import contextlib
 import io
 import json
 import pathlib
+import socket
+import struct
 import tempfile
 import unittest
+import unittest.mock
 
 import verdict as v
 
 MS = 1000
+SECOND = 1000 * MS
 START = 1_800_000_000_000_000
 WINDOW_END = ["window_closed", "state", "epoch"]  # порядок контракта
 
@@ -21,9 +25,11 @@ class Run:
         self.unit, self.now, self.log, self.wire = unit, START, [], []
         self.term, self.last, self.base = 1, 0, 0
         self.release = 2 * MS
+        self.life = "r1"  # запуск контроллера
 
-    def put(self, run="r1", **what):
-        self.log.append({"at": len(self.log) + 1, "time_us": self.now, "run": run, "unit": self.unit, **what})
+    def put(self, run=None, **what):
+        head = {"at": len(self.log) + 1, "time_us": self.now, "run": run or self.life, "unit": self.unit}
+        self.log.append({**head, **what})
         return self
 
     def state(self, to, before="PROTECTED"):
@@ -160,6 +166,22 @@ def tcpdump(captured, received=None, dropped=0):
     return f"{captured} packets captured\n{received} packets received by filter\n{dropped} packets dropped by kernel\n"
 
 
+def ipv4(source, body, proto=6):
+    addresses = socket.inet_aton(source) + socket.inet_aton("198.51.100.7")
+    return struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 1, 0x4000, 64, proto, 0) + addresses + body
+
+
+def tunnel(at, inner=None, kind=0x6558, options=b"", cut=None, source="192.0.2.7"):
+    """Пакет туннеля virtax, как его печатает `tcpdump -tt -x -i any`: UDP 6082, в нём Geneve, в нём ответ машины."""
+    if inner is None:
+        inner = b"\2\0\0\0\0\1\2\0\0\0\0\2\x08\0" + ipv4(source, b"\x18\xeb+OK\r\n")
+    geneve = struct.pack(">BBHI", len(options) // 4, 0, kind, 5 << 8) + options + inner
+    data = ipv4("192.0.2.20", struct.pack(">HHHH", 51000, 6082, 8 + len(geneve), 0) + geneve, proto=17)[:cut]
+    head = f"{at // 10**6}.{at % 10**6:06d} eth0  In  IP 192.0.2.20.51000 > 192.0.2.10.6082: UDP, length {len(geneve)}"
+    rows = [data[n : n + 16] for n in range(0, len(data), 16)]
+    return "\n".join([head, *(f"\t0x{16 * n:04x}:  {row.hex(' ', -2)}" for n, row in enumerate(rows))])
+
+
 class Reading(unittest.TestCase):
     def test_incomplete_journal_gives_no_verdict(self):
         gap = Run().protect().epochs(3)
@@ -224,6 +246,36 @@ class Reading(unittest.TestCase):
         ]:
             with self.subTest(name), self.assertRaises(v.Broken):
                 v.packets(lines, log)
+
+
+class Tunnel(unittest.TestCase):
+    """Чьи пакеты пришли на ingress с воркера: туннель у всех машин воркера один."""
+
+    def test_only_our_machine_counts(self):
+        ethernet = b"\2\0\0\0\0\1\2\0\0\0\0\2"
+        printed = [
+            tunnel(START),
+            tunnel(START + 1, options=b"\1\2\3\1abcd"),
+            tunnel(START + 2, inner=ipv4("192.0.2.7", b"\0" * 8), kind=0x0800),
+            tunnel(START + 3, source="192.0.2.8"),
+            tunnel(START + 4, inner=ethernet + b"\x08\x06" + ipv4("192.0.2.7", b"")),  # не IPv4
+        ]
+        seen = v.tunnelled("\n".join(printed).splitlines(), tcpdump(5), "192.0.2.7")
+        self.assertEqual(seen, [START, START + 1, START + 2])
+
+    def test_what_was_not_seen_whole_is_no_verdict(self):
+        lines = tunnel(START).splitlines()
+        for name, given, log in [
+            ("потерял пакеты", lines, tcpdump(1, dropped=1)),
+            ("напечатал не всё", lines, tcpdump(1, received=2)),
+            ("обрезан внутри Geneve", tunnel(START, cut=32).splitlines(), tcpdump(1)),
+            ("обрезан внутри пакета машины", tunnel(START, cut=60).splitlines(), tcpdump(1)),
+            ("без -x", lines[:1], tcpdump(1)),
+            ("начало потеряно", lines[1:], tcpdump(1)),
+            ("не разобрать", ["1800000000.000123 eth0  In  IP6 ::1 > ::2: ICMP6"], tcpdump(1)),
+        ]:
+            with self.subTest(name), self.assertRaises(v.Broken):
+                v.tunnelled(given, log, "192.0.2.7")
 
 
 class Ac1(unittest.TestCase):
@@ -574,6 +626,114 @@ def lives(count=5, at=None, **spoiled):
     return rows
 
 
+def cut_off():
+    """Прогон AC-9: воркера нет в сети две минуты, failover — в это время. И границы этого времени."""
+    run = Run().protect().epochs(5)
+    begin = run.now + 100 * MS
+    run.failover().epochs(5)
+    run.now = begin + 120_000 * MS
+    return run.epochs(5), (begin, begin + 120_000 * MS)
+
+
+class Ac9(unittest.TestCase):
+    def judge(self, *more, away=lambda begin, end: (begin, end), run=None):
+        """more — секунды от обрыва, когда на ingress видели старую машину; до обрыва видели всё, что она выпустила."""
+        whole, (begin, end) = cut_off()
+        seen = [at for at in whole.wire if at < begin] if run is None else run
+        return v.ac9(whole.events(), seen + [begin + int(s * 1e6) for s in more], away(begin, end))
+
+    def test_whole_and_broken(self):
+        r = self.judge()
+        self.assertEqual((r.bad, "после обрыва: 0" in r.lines), ([], True))
+        for name, at in {"сразу после обрыва": 0.001, "посреди failover": 0.5, "когда воркер вернулся": 121}.items():
+            with self.subTest(name):
+                self.assertTrue(self.judge(at).bad)
+
+    def test_silence_that_proves_nothing(self):
+        for name, kw in {
+            "и до обрыва пусто": {"run": []},
+            "вернулся раньше, чем кончился failover": {"away": lambda begin, end: (begin, begin + 200 * MS)},
+            "отрезан после failover": {"away": lambda begin, end: (end - 1000 * MS, end)},
+        }.items():
+            with self.subTest(name), self.assertRaises(v.Broken):
+                self.judge(**kw)
+        with self.assertRaises(v.Broken):
+            v.ac9(Run().protect().epochs(5).events(), [START], (START, START + 1))
+
+
+def no_pool(leak=None, ready=None, after=5, tail=0):
+    """Прогон AC-11 без пула: 20 секунд ни точек, ни вывода. tail — на сколько выпуск перед ними затянулся, ready —
+    сколько пакетов у эпохи, чья точка стала готова и без пула."""
+    run = Run().protect().epochs(5)
+    begin, end = run.now - tail, run.now + 20_000 * MS
+    if ready is not None:
+        run.epoch(packets=ready)
+    if leak is not None:
+        run.wire.append(begin + leak)
+    run.now = end
+    return run.epochs(after), (begin, end)
+
+
+class Ac11(unittest.TestCase):
+    def judge(self, **kw):
+        run, shut = no_pool(**kw)
+        return " ".join(v.no_pool(run.events(), sorted(run.wire), shut).bad)
+
+    def test_no_pool(self):
+        self.assertEqual(self.judge(), "")
+        self.assertEqual(self.judge(tail=2 * MS + 1), "", "начатый до закрытия выпуск вправе кончиться")
+        self.assertIn("без пула наружу вышло пакетов: 1", self.judge(leak=5_000 * MS))
+        self.assertIn("утечка: не меньше 1", self.judge(leak=-100 * MS), "и до закрытия пула вывод не течёт")
+        self.assertIn("без пула стали готовы точки эпох [7]", self.judge(ready=0))
+        with self.assertRaises(v.Broken):
+            self.judge(after=0)
+
+    def test_pool_that_was_shut_before_the_first_epoch_proves_nothing(self):
+        run, (_, end) = no_pool()
+        with self.assertRaises(v.Broken):
+            v.no_pool(run.events(), sorted(run.wire), (START, end))
+
+    def test_point_that_was_ready_before_the_pool_came_back_is_not_a_recovery(self):
+        run, (begin, end) = no_pool(after=1)
+        with self.assertRaises(v.Broken):
+            v.no_pool(run.events(), sorted(run.wire), (begin, end + 252 * MS))
+
+    def test_protection_goes_on(self):
+        def left(run):
+            r = v.Report()
+            v.unmoved(run.events(), r)
+            return r.bad
+
+        self.assertEqual(left(Run().protect().epochs(3).state("SUSPECT").state("PROTECTED").window().epochs(2)), [])
+        for name, run in {
+            "машину сочли погибшей": Run().protect().state("FENCING"),
+            "защита началась заново": Run().protect().state("ARMING"),
+            "защиту сняли": Run().protect().state("UNSPECIFIED"),
+            "был failover": Run().protect().epochs(2).step("VERDICT"),
+        }.items():
+            with self.subTest(name):
+                self.assertTrue(left(run))
+        with self.assertRaises(v.Broken):
+            left(Run().state("ARMING", "UNSPECIFIED"))
+
+    def test_controller_died_in_the_middle(self):
+        def left(steps):
+            """Столько шагов успел первый запуск, а второй начал с последнего из них."""
+            run = Run().protect().epochs(3).failover(steps=v.STEPS[:steps])
+            first, run.log, run.life = run.log, [], "r2"
+            for step in v.STEPS[max(steps - 1, 0) :] if steps < len(v.STEPS) else []:
+                run.step(step)
+            run.log = first + run.log
+            log, r = run.events(runs=2), v.Report()
+            v.midway(log, r)
+            return v.chain(log, 1).bad, r.bad
+
+        for steps in (1, 3, 6):
+            self.assertEqual(left(steps), ([], []), steps)
+        whole, late = left(len(v.STEPS))
+        self.assertEqual((whole, bool(late)), ([], True), "контроллер упал уже после failover")
+
+
 class Same(unittest.TestCase):
     def judge(self, rows, count=5, moved=True):
         r = v.Report()
@@ -691,6 +851,39 @@ class Files(unittest.TestCase):
                         code, out = self.call(*argv, *ahead, **given)
                         self.assertEqual((code, why in out), (want, bool(want)), out)
 
+    def test_ac9(self):
+        run, (begin, end) = cut_off()
+        seen = "\n".join(map(tunnel, (at for at in run.wire if at < begin)))
+        count = seen.count("UDP")
+        argv = ["ac9", "log", "packets", "err", "--away", f"{begin},{end}", "--machine"]
+        given = {"log": "\n".join(run.lines()), "packets": seen, "err": tcpdump(count)}
+        for machine, more, want, why in [
+            ("192.0.2.7", [], 0, "после обрыва: 0"),
+            ("192.0.2.7", [tunnel(begin + SECOND)], 1, "старая машина отвечала: пакетов 1, первый через 1.000 с"),
+            ("192.0.2.7", [tunnel(begin + SECOND, source="192.0.2.8")], 0, "после обрыва: 0"),
+            ("192.0.2.8", [], 1, "вывода нет"),
+        ]:
+            with self.subTest(why, machine=machine, more=len(more)):
+                files = {**given, "packets": "\n".join([seen, *more]), "err": tcpdump(count + len(more))}
+                code, out = self.call(*argv, machine, **files)
+                self.assertEqual((code, why in out), (want, True), out)
+
+    def test_ac11(self):
+        run, (begin, end) = no_pool()
+        pool = ["pool", "log", "packets", "err", "--shut", f"{begin},{end}"]
+        self.assertEqual(self.call(*pool, **run.files()), (0, unittest.mock.ANY))
+        self.assertEqual(self.call(*pool, "--ahead", f"{30 * MS}", **run.files(ahead=30 * MS))[0], 0)
+        run.state("FENCING")
+        self.assertEqual(self.call(*pool, **run.files())[0], 1, "без пула защита не прерывается")
+        self.assertEqual(self.call("stay", "log", log="\n".join(run.lines()))[0], 1)
+        whole = Run().protect().epochs(4)
+        code, out = self.call("stay", "log", log="\n".join(whole.lines()))
+        self.assertEqual((code, "эпох подтверждено: 5" in out), (0, True), out)
+        one = "\n".join(Run().protect().epochs(2).failover().lines())
+        self.assertEqual(self.call("chain", "log", "--count", "1", log=one)[0], 0)
+        code, out = self.call("chain", "log", "--count", "1", "--midway", log=one)
+        self.assertEqual((code, "рестарт мимо" in out), (1, True), out)
+
     def test_filter(self):
         """Кроме Door кластера мимо очереди идёт адрес по умолчанию: его агент зовёт, пока не получил конфиг."""
         for door, doors in [
@@ -699,6 +892,7 @@ class Files(unittest.TestCase):
         ]:
             want = f"ip and src host 192.0.2.7 and not (({doors}) and tcp dst port 7601)\n"
             self.assertEqual(self.call("filter", "192.0.2.7", door), (0, want))
+        self.assertEqual(self.call("tunnel", "192.0.2.20"), (0, "udp port 6082 and src host 192.0.2.20\n"))
 
 
 if __name__ == "__main__":
