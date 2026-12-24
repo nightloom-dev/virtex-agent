@@ -19,5 +19,6 @@
 5. `vx cluster version --json` — `build` равен `b987270b0e13a273`, `differing` пуст (так отвечает 0.1.18). Прогоны
    сверяют это и номер релиза на control-узле сами.
 6. Образы: `just images`, `just check-images`, затем `just publish` (нужен `docker login`; тег в `LAZARUS_*_IMAGE` —
-   коммит). Когда они в реестре: `just virtax-secrets`, `just ctrl`, `just install full`. Последнее перезапускает
+   коммит). Машине из `LAZARUS_DEMO_IMAGE` нужны переменные окружения `LAZARUS_DEMO_PASSWORD` (пароль postgres) и
+   `LAZARUS_SSH_KEY` (открытый ключ, вход `root`). Redis в ней без пароля. Когда образы в реестре: `just virtax-secrets`, `just ctrl`, `just install full`. Последнее перезапускает
    control-узлы и освобождает воркеры: делать не во время демо, на одном сервере сначала остановить машины.

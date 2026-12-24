@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Образы lazarus-guest и lazarus-host из scratch. Всё внутри статическое: корень сервису virtax не меняет, и библиотеки
-# брались бы из машины приложения. Имена образов — из окружения; в реестр не отправляет (это publish.sh).
+# Образы lazarus-guest, lazarus-host и lazarus-demo. Первые два — из scratch и целиком статические: корень сервису virtax
+# не меняет, и библиотеки брались бы из машины приложения. Имена образов — из окружения; в реестр не отправляет (это publish.sh).
 # Нужны cargo, musl-gcc, make, curl, заголовки ядра, readelf и docker с buildx.
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "$0")/../run/lib.sh"
@@ -10,9 +10,9 @@ IPTABLES_VERSION=1.8.11
 IPTABLES_SHA256=d87303d55ef8c92bcad4dd3f978b26d272013642b029425775f5bad1009fe7b2
 TARGET=x86_64-unknown-linux-musl
 
-need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE
+need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE LAZARUS_DEMO_IMAGE
 # Воркер не берёт новый образ под старым тегом (проверено в эмуляции), поэтому тег — коммит.
-for name in LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE; do
+for name in LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE LAZARUS_DEMO_IMAGE; do
     ref=${!name}
     [[ ${ref##*/} == *:* && $ref != *:latest ]] || die "$name: нужен свой тег, не latest (например, коммит)"
 done
@@ -74,4 +74,7 @@ for service in guest host; do
     printf 'FROM scratch\nCOPY . /\n' |
         docker buildx build --load --provenance=false --platform linux/amd64 -t "${!name}" -f - "$work/$service"
 done
-echo "образы собраны; проверить iptables: just check-images, отправить в реестр: just publish"
+# Демо-машина — обычная Ubuntu с пакетами.
+docker buildx build --load --provenance=false --platform linux/amd64 -t "$LAZARUS_DEMO_IMAGE" \
+    "$ROOT/deploy/images/demo"
+echo "образы собраны; проверить: just check-images, отправить в реестр: just publish"
