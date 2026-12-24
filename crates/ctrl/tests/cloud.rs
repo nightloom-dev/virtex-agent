@@ -11,12 +11,15 @@ use virtax::{Client, Net, Point, PointState, Size, UsesService};
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
 
+async fn connect(fake: &Fake) -> Client {
+    let key = "secret".parse::<virtax::ApiKey>().expect("ключ");
+    Client::connect(&fake.ip().to_string().parse().expect("адрес API"), key).await.expect("клиент")
+}
+
 async fn start() -> (Fake, Client, Virtax) {
     let fake = Fake::start_free().await.expect("свободный адрес");
-    let api = fake.ip().to_string().parse().expect("адрес API");
-    let client = Client::connect(&api, "secret".parse::<virtax::ApiKey>().expect("ключ")).await.expect("клиент");
-    let cloud = Virtax::new(client.clone());
-    (fake, client, cloud)
+    let client = connect(&fake).await;
+    (fake, client.clone(), Virtax::new(client))
 }
 
 async fn machine(client: &Client) -> String {
