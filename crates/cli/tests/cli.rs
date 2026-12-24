@@ -13,6 +13,7 @@ use contracts::lazarus::{
     Event, EventsRequest, ProtectAnswer, ProtectRequest, State, StateChanged, Unit, UnitsAnswer, UnitsRequest, Window,
     Worker,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -343,4 +344,61 @@ async fn a_broken_connection_is_not_called_a_refusal() {
     let (ok, _, err) = stand.run(&PROTECT).await;
     assert!(!ok);
     assert_eq!(err, "lazarus: контроллер недоступен (Unknown): transport error\n");
+}
+
+/// `lazarus dashboard` в псевдотерминале 120×36: дождаться на экране `until`, нажать `key`. Возвращает всё сказанное;
+/// первая и последняя строки — режим терминала до и после.
+async fn in_a_terminal(stand: &Stand, until: &[&str], key: &[u8]) -> String {
+    let line = format!("stty -g; stty rows 36 cols 120; '{}' dashboard; stty -g", env!("CARGO_BIN_EXE_lazarus"));
+    let mut command = Command::new("script");
+    command.args(["-qec", &line, "/dev/null"]).env("LAZARUS_CTRL", &stand.address).env("LAZARUS_CA", &stand.ca);
+    command.env("LAZARUS_TOKEN", TOKEN).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+    let mut child = command.spawn().expect("нужна программа script (util-linux)");
+    let (mut keys, mut screen) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let mut said = Vec::new();
+    let mut pressed = false;
+    let seen = async {
+        let mut chunk = [0; 4096];
+        loop {
+            let read = screen.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            said.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&said);
+            if !pressed && until.iter().all(|word| text.contains(word)) {
+                keys.write_all(key).await.unwrap();
+                pressed = true;
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), seen).await;
+    let said = String::from_utf8_lossy(&said).into_owned();
+    assert!(ended.is_ok() && pressed, "экран не дождался {until:?} или клавиши: {said:?}");
+    assert!(child.wait().await.unwrap().success(), "{said:?}");
+    said
+}
+
+#[tokio::test]
+async fn the_dashboard_leaves_the_terminal_as_it_was() {
+    for key in [&b"q"[..], b"\x03", b"\x1b"] {
+        let event = Event { at: 1, run: "r1".into(), unit: "mch_a".into(), ..Event::default() };
+        let stand = stand(Script { events: vec![event], ..states(&[State::Protected]) }).await;
+        let said = in_a_terminal(&stand, &["WORKERS", "redis"], key).await;
+        let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+        assert!(lines[lines.len() - 1].ends_with(lines[0]), "{said:?}");
+        let at = |code: &str| said.rfind(code).unwrap_or_else(|| panic!("нет {code:?} в {said:?}"));
+        assert!(at("\x1b[?1049l") > at("\x1b[?1049h") && at("\x1b[?25h") > at("\x1b[?25l"));
+    }
+}
+
+#[tokio::test]
+async fn the_dashboard_marks_a_lost_link_and_reads_on_from_the_same_place() {
+    let event = Event { at: 7, run: "r1".into(), unit: "mch_a".into(), ..Event::default() };
+    let statuses = VecDeque::from([answer(vec![unit(State::Protected)]), Err(Status::unavailable("перезапуск"))]);
+    let stand = stand(Script { events: vec![event], statuses: Mutex::new(statuses), ..Script::default() }).await;
+    // Отметка о связи появляется через секунду молчания, к этому времени поток переподключён не раз.
+    in_a_terminal(&stand, &["connection"], b"q").await;
+    let asked: Vec<String> = stand.asked().into_iter().filter(|asked| asked.starts_with("events")).collect();
+    assert_eq!(asked[..2], ["events 0 true r1", "events 7 true r1"]);
 }

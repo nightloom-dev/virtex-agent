@@ -1,7 +1,9 @@
 //! lazarus — команда оператора (ADR-0014). Назначение и правила — docs/modules/cli.md.
 
 mod client;
+mod dashboard;
 mod json;
+mod live;
 mod table;
 
 use std::io::Write;
@@ -69,6 +71,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Живой экран кластера (текст на экране английский)
+    Dashboard {
+        /// Машина; без неё — первая под защитой
+        unit: Option<String>,
+        /// Отчёт `lazarus-bench report` (БАЗА.json): из него Lost writes
+        #[arg(long, value_name = "ФАЙЛ")]
+        report: Option<PathBuf>,
+    },
     /// Журнал контроллера: строка JSON на событие
     Events {
         /// Только события после этого места
@@ -119,6 +129,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 false => print(&table::render(&answer, &unit)),
             }
         }
+        Command::Dashboard { unit, report } => live::run(&ctrl, unit.unwrap_or_default(), report.as_deref()).await,
         Command::Events { after, follow, run } => events(&ctrl, after, follow, run).await,
     }
 }
