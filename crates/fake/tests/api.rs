@@ -78,6 +78,11 @@ async fn keeping(fake: &Fake, client: &Client) -> (Machine, Point) {
     (running, point)
 }
 
+async fn refused_as_stopped(client: &Client, id: &MachineId) {
+    let refused = client.machine(id).capture().await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
+}
+
 /// Точка, когда она готова или провалена.
 async fn settled(client: &Client, point: &PointId) -> Point {
     tokio::time::timeout(WITHIN, client.point(point).ready()).await.expect("вовремя").expect("точка")
@@ -247,8 +252,7 @@ async fn refusals_reach_the_sdk_typed() {
     assert_eq!(of_point, [format!("captured {}", point.id), format!("failed {}", point.id)]);
     let refused = client.disk(&frozen).copy().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NeverReady { .. }))), "{refused:?}");
-    let refused = client.machine(&running.id).capture().await;
-    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
+    refused_as_stopped(&client, &running.id).await;
 
     client.point(&point.id).remove().await.expect("удаление точки");
     let gone = client.disk(&frozen).get().await;
@@ -315,8 +319,7 @@ async fn create_answers_before_the_machine_runs() {
     assert_eq!(made.phase, Phase::Stopped);
     a_second_later().await;
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
-    let refused = client.machine(&made.id).capture().await;
-    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
+    refused_as_stopped(&client, &made.id).await;
     an_hour_later().await;
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Running);
 }
@@ -727,8 +730,7 @@ async fn a_machine_whose_vmm_died_stays_stopped() {
     assert!(!fake.alive(running.id.as_ref()));
     let told = events(&client, before, None).await;
     assert_eq!(told.into_iter().map(|(_, what)| what).collect::<Vec<_>>(), [format!("phase {}", running.id)]);
-    let refused = client.machine(&running.id).capture().await;
-    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
+    refused_as_stopped(&client, &running.id).await;
     assert_eq!(fake.reach(&public), Some(Reach::Silent));
     assert!(fake.kill_vmm(running.id.as_ref()).is_err());
 }
