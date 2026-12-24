@@ -14,6 +14,7 @@ machine_init() {
     VX_ERROR=$OWNED/err
     RUN_LABEL=lazarus-run=$(date -u +%Y%m%d%H%M%S)-$$
     MADE=(--label "$RUN_LABEL" --json)
+    printf 'Метка прогона: %s\n\n' "$RUN_LABEL" >>"$RESULT" # после kill -9 уборки нет, и своё ищут по ней
     result_cleanup machine_cleanup
 }
 
@@ -39,7 +40,8 @@ vx() {
     done
 }
 
-# vx_wait СРОК_С СЛОВА… — «vx … wait» со сроком; ошибка — в $VX_ERROR. Код 124 — срок вышел; нет связи (7) — ждём дальше.
+# vx_wait СРОК_С СЛОВА… — «vx … wait» со сроком; ошибка — в $VX_ERROR. Код 124 — срок вышел. Связь пропала: machine wait
+# выходит с кодом 7, и мы зовём его снова; point wait и disk wait не выходят, а ждут её до срока.
 vx_wait() {
     local limit=$1 rc end=$((SECONDS + $1))
     shift
@@ -154,15 +156,16 @@ guest() {
 }
 
 # capture МАШИНА СРОК_С — снимок и ожидание готовности. Звать не в $(…). Итог — в CAPTURE_STATE: ready, refused (vx не
-# принял), failed, not-ready (срок вышел: так выглядит 64-й слой). Ещё CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
+# принял), failed, not-ready (срок вышел: так выглядит 64-й слой), lost (нет связи с кластером, и это не отказ). Ещё
+# CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
 capture() {
     local start
     start=$(now_ms)
     capture_start "$1"
-    [[ $CAPTURE_STATE == refused ]] || capture_wait "$CAPTURE_ID" "$2" "$start"
+    [[ -z $CAPTURE_ID ]] || capture_wait "$CAPTURE_ID" "$2" "$start"
 }
 
-# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending или refused. Лишняя точка держала бы слои и
+# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending, refused или lost. Лишняя точка держала бы слои и
 # портила опыт, поэтому после потерянного ответа (код 7) сперва ищем её по метке попытки, а потом заказываем снова.
 capture_start() {
     local start out rc try mark
@@ -181,6 +184,8 @@ capture_start() {
     done
     if [[ -n $out ]]; then
         CAPTURE_ID=$(jq -er .id <<<"$out") CAPTURE_ERROR=''
+    elif ((rc == 7)); then
+        CAPTURE_STATE=lost
     else
         CAPTURE_STATE=refused
     fi
@@ -190,12 +195,33 @@ capture_start() {
 # capture_wait ТОЧКА СРОК_С НАЧАЛО_МС
 capture_wait() {
     local rc=0
+    CAPTURE_ERROR='' READY_MS=- # от прошлой точки
     vx_wait "$2" point wait "$1" || rc=$?
     case $rc in
         0) CAPTURE_STATE=ready READY_MS=$(($(now_ms) - $3)) ;;
-        124) CAPTURE_STATE=not-ready CAPTURE_ERROR="не готова за $2 с" ;;
+        7) CAPTURE_STATE=lost CAPTURE_ERROR=$(<"$VX_ERROR") ;;
+        124) capture_late "$1" "$2" ;;
         *) CAPTURE_STATE=failed CAPTURE_ERROR=$(<"$VX_ERROR") ;;
     esac
+}
+
+# capture_late ТОЧКА СРОК_С — срок вышел: точка не готова или связь пропадала? Отказ — только если связь была и кластер
+# сам говорит «не готова». Почему, virtax пишет лишь в waiting машины.
+capture_late() {
+    local point why
+    CAPTURE_STATE=lost
+    if grep -q 'Waiting for the API' "$VX_ERROR"; then
+        CAPTURE_ERROR="связь пропадала, пока ждали готовности"
+    elif ! point=$(timeout --foreground "$2" vx point get "$1" --json 2>"$VX_ERROR"); then
+        CAPTURE_ERROR="за $2 с ответа о точке нет"
+        [[ ! -s $VX_ERROR ]] || CAPTURE_ERROR+=": $(<"$VX_ERROR")"
+    elif jq -e .ready <<<"$point" >/dev/null; then
+        CAPTURE_ERROR="точка готова, но за $2 с ответ об этом не дошёл"
+    else
+        CAPTURE_STATE=not-ready
+        why=$(vx machine get "$(jq -r .of <<<"$point")" --json | jq -r '.waiting // empty') || true
+        CAPTURE_ERROR="не готова за $2 с: ${why:-причины virtax не назвал}"
+    fi
 }
 
 point_drop() { vx point remove "$1" --json >/dev/null; }
