@@ -15,10 +15,13 @@ use tonic::{Code, Status};
 use virtax::{Kind, Phase, Point, PointState};
 
 use crate::cloud::{Failure, Mark, TERM};
-use crate::fleet::{Common, Place, Seen, lock};
+use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Event, Machine, PointId, State};
 
-/// Что разводка говорит исполнителю.
+/// Куда ответить на `Protect`.
+pub(crate) type Reply = mpsc::Sender<Result<(), Status>>;
+
+/// Что разводка и `Protect` говорят исполнителю.
 #[derive(Clone, Debug)]
 pub(crate) enum Input {
     Dirty {
@@ -31,6 +34,11 @@ pub(crate) enum Input {
     /// Сама машина могла измениться.
     Look,
     NodeDead,
+    /// Повторный `Protect`.
+    Protect {
+        standby: String,
+        reply: Reply,
+    },
 }
 
 /// Что дала подготовка.
@@ -40,11 +48,18 @@ struct Armed {
     term: u64,
     /// Выше этого номера эпох ещё не было.
     epoch: u64,
+    name: String,
+    /// Сколько пакетов очередь агента потеряла до защиты.
+    dropped: u32,
 }
 
 /// Чем кончилась задача.
 enum Done {
-    Prepared(Result<Armed, String>),
+    Prepared(Result<Armed, Status>),
+    /// Годен ли новый резервный воркер.
+    Standby(String, Reply, Result<(), Status>),
+    /// `Status` после `PointReady` этой эпохи.
+    Checked(u64, StatusAnswer),
     Event(Event),
     Captured(u64, Box<Point>),
     Points(Vec<Point>),
@@ -92,6 +107,11 @@ struct Runner {
     common: Arc<Common>,
     id: String,
     standby: String,
+    inbox: mpsc::UnboundedReceiver<Input>,
+    /// Вызовы `Protect`, ждущие конца подготовки.
+    waiting: Vec<(String, Reply)>,
+    /// Счётчик потерь агента на прошлом ответе `Status`.
+    dropped: u32,
     place: Place,
     machine: Machine,
     began: Instant,
@@ -109,16 +129,19 @@ struct Runner {
 pub(crate) async fn run(
     common: Arc<Common>,
     id: String,
-    standby: String,
+    (standby, reply): (String, Reply),
     place: Place,
-    mut inbox: mpsc::UnboundedReceiver<Input>,
+    inbox: mpsc::UnboundedReceiver<Input>,
 ) {
     let machine = Machine::new(common.settings.machine, 1);
     let mut poll = tokio::time::interval(common.settings.poll);
     let mut runner = Runner {
         common,
         id,
-        standby,
+        standby: standby.clone(),
+        inbox,
+        waiting: vec![(standby, reply)],
+        dropped: 0,
         place,
         machine,
         began: Instant::now(),
@@ -135,7 +158,7 @@ pub(crate) async fn run(
     while !matches!(runner.machine.state(), State::Failed | State::Fencing) {
         let deadline = runner.machine.deadline().map(|at| runner.began + at);
         tokio::select! {
-            input = inbox.recv() => match input {
+            input = runner.inbox.recv() => match input {
                 Some(input) => runner.heard(input),
                 None => return,
             },
@@ -159,6 +182,13 @@ async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, Failure
 
 impl Runner {
     fn heard(&mut self, input: Input) {
+        if let Input::Protect { standby, reply } = input {
+            match self.boot_id {
+                Some(_) => self.stand_by(standby, reply),
+                None => self.waiting.push((standby, reply)),
+            }
+            return;
+        }
         // Неподготовленной машины для событий ещё нет: что случилось за время подготовки, перечитываем после неё.
         if self.boot_id.is_none() {
             return;
@@ -173,6 +203,7 @@ impl Runner {
             }
             Input::Points => self.read_points(),
             Input::Look => self.look(),
+            Input::Protect { .. } => unreachable!("разобран выше"),
         }
     }
 
@@ -182,6 +213,9 @@ impl Runner {
                 self.term = armed.term;
                 self.machine.resume(armed.term, armed.epoch);
                 self.boot_id = Some(armed.boot_id.clone());
+                self.dropped = armed.dropped;
+                self.common.journal.add(&self.id, &armed.name, armed.term);
+                self.common.journal.update(&self.id, |unit, _| unit.standby.clone_from(&self.standby));
                 self.settle(armed.worker);
                 self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
                 if self.common.silent(&self.worker) {
@@ -189,8 +223,24 @@ impl Runner {
                 }
                 // Машина могла остановиться после того, как подготовка её прочитала: событие об этом уже отброшено.
                 self.look();
+                for (standby, reply) in std::mem::take(&mut self.waiting) {
+                    self.stand_by(standby, reply);
+                }
             }
-            Done::Prepared(Err(why)) => self.apply(Event::Rejected, &why),
+            Done::Prepared(Err(refusal)) => self.refuse(&refusal),
+            Done::Standby(standby, reply, fit) => {
+                if fit.is_ok() {
+                    self.standby = standby;
+                    self.common.journal.update(&self.id, |unit, _| unit.standby.clone_from(&self.standby));
+                    self.check_standby();
+                }
+                // Спросивший мог уйти.
+                let _ = reply.try_send(fit);
+            }
+            Done::Checked(epoch, status) => {
+                self.count_drops(status.dropped);
+                self.apply(Event::Status { epoch, boot_id: status.boot_id }, "");
+            }
             Done::Event(event) => self.apply(event, ""),
             // Точка могла быть готовой или проваленной уже в ответе.
             Done::Captured(epoch, point) => {
@@ -213,6 +263,7 @@ impl Runner {
             Done::Polled(status) => {
                 self.polling = false;
                 let Some(status) = status else { return };
+                self.count_drops(status.dropped);
                 let same = self.boot_id.as_ref() == Some(&status.boot_id);
                 if !same || status.unsealed_packets > 0 {
                     self.apply(Event::Dirty { boot_id: status.boot_id }, "");
@@ -226,12 +277,69 @@ impl Runner {
 
     fn settle(&mut self, worker: String) {
         *lock(&self.place) = Some(worker.clone());
+        self.common.journal.update(&self.id, |unit, _| unit.worker.clone_from(&worker));
         self.worker = worker;
+        self.check_standby();
+    }
+
+    /// Защиту не начать: отвечаем всем спросившим. Приём закрыт до записи в журнал, чтобы повтор начал заново.
+    fn refuse(&mut self, refusal: &Status) {
+        self.inbox.close();
+        self.apply(Event::Rejected, refusal.message());
+        while let Ok(input) = self.inbox.try_recv() {
+            if let Input::Protect { standby, reply } = input {
+                self.waiting.push((standby, reply));
+            }
+        }
+        for (_, reply) in self.waiting.drain(..) {
+            let _ = reply.try_send(Err(refusal.clone()));
+        }
+    }
+
+    /// `Protect` для уже защищаемой машины: новый резервный воркер должен быть в кластере.
+    fn stand_by(&mut self, standby: String, reply: Reply) {
+        if standby == self.standby {
+            let _ = reply.try_send(Ok(()));
+            return;
+        }
+        let common = self.common.clone();
+        self.jobs.spawn(async move {
+            let fit = match within(common.settings.cloud_timeout, common.cloud.nodes()).await {
+                Ok(nodes) if nodes.iter().any(|node| node.name == standby) => Ok(()),
+                Ok(_) => Err(Status::failed_precondition(format!("резервного воркера {standby} нет"))),
+                Err(why) => Err(Status::unavailable(format!("узлы не прочитаны: {why:?}"))),
+            };
+            Done::Standby(standby, reply, fit)
+        });
+    }
+
+    /// Тревога висит, пока резервный воркер — тот же, где машина.
+    fn check_standby(&self) {
+        let Some(unit) = self.common.journal.unit(&self.id) else { return };
+        let same = self.standby == self.worker;
+        if same == !unit.alarm.is_empty() {
+            return;
+        }
+        let text = match same {
+            true => format!("резервный воркер {} — тот же, где машина: защита только от смерти VMM", self.worker),
+            false => unit.alarm,
+        };
+        self.tell(What::Alarm(proto::Alarm { text, raised: same }));
+    }
+
+    /// Агент считает потери с запуска; меньше прежнего — это новый запуск.
+    fn count_drops(&mut self, total: u32) {
+        let new = total.checked_sub(self.dropped).unwrap_or(total);
+        self.dropped = total;
+        self.common.journal.update(&self.id, |_, counters| counters.packets_dropped += u64::from(new));
     }
 
     /// Отдаёт автомату событие, пишет наблюдения и запускает действия.
     fn apply(&mut self, event: Event, why: &str) {
         self.time(&event);
+        if matches!(event, Event::Failed(Action::Capture { .. })) {
+            self.common.journal.update(&self.id, |_, counters| counters.captures_refused += 1);
+        }
         let rebooted = match &event {
             Event::Dirty { boot_id } | Event::Sealed { boot_id, .. } | Event::Status { boot_id, .. } => {
                 self.boot_id.as_ref() != Some(boot_id)
@@ -245,6 +353,13 @@ impl Runner {
         let now_confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
         if now_confirmed != confirmed {
             self.chain = if confirmed.is_some() { self.chain + 1 } else { 0 };
+            if let Some((epoch, point)) = self.machine.e_last() {
+                self.common.journal.update(&self.id, |unit, counters| {
+                    (unit.epoch, unit.chain) = (epoch, self.chain);
+                    unit.point.clone_from(&point.0);
+                    counters.epochs += 1;
+                });
+            }
         }
         // Второй ответ на повторённый Release эпоху не закрывает: `since` уже снят.
         if released && self.trace.release.since.take().is_some() {
@@ -296,8 +411,7 @@ impl Runner {
     }
 
     fn tell(&self, what: What) {
-        // Получателя нет только при остановке контроллера.
-        let _ = self.common.seen.send(Seen { unit: self.id.clone(), what });
+        self.common.journal.record(&self.id, what);
     }
 
     fn changed(&self, from: proto::State, why: &str) {
@@ -431,7 +545,7 @@ async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, actio
         }
         Action::Status { epoch } => {
             let answered = link.call(worker, id, &StatusRequest {}, agent).await.map_err(said);
-            answered.map(|status| Done::Event(Event::Status { epoch: *epoch, boot_id: status.boot_id }))
+            answered.map(|status| Done::Checked(*epoch, status))
         }
         Action::Release { term, epoch, run } => {
             let asked = ReleaseRequest { term: *term, epoch: *epoch, run: run.clone() };
@@ -461,13 +575,14 @@ fn said(status: Status) -> Failure {
 }
 
 /// Проверяет машину и резервный воркер, даёт ей агента и дожидается его ответа. Отказ — словами для человека.
-async fn prepare(common: &Common, id: &str, standby: &str) -> Result<Armed, String> {
+async fn prepare(common: &Common, id: &str, standby: &str) -> Result<Armed, Status> {
     let mut last = "кластер не ответил".to_owned();
     let trying = async {
         loop {
             match attempt(common, id, standby).await {
-                Ok(armed) => return Ok(armed),
-                Err(Failure::Refused(why)) => return Err(why),
+                Ok(Some(armed)) => return Ok(armed),
+                Ok(None) => return Err(Status::not_found(format!("машины {id} нет"))),
+                Err(Failure::Refused(why)) => return Err(Status::failed_precondition(why)),
                 Err(Failure::Retry(why)) => last = why,
             }
             tokio::time::sleep(common.settings.machine.retry).await;
@@ -475,13 +590,14 @@ async fn prepare(common: &Common, id: &str, standby: &str) -> Result<Armed, Stri
     };
     let limit = common.settings.arm_within;
     let done = tokio::time::timeout(limit, trying).await;
-    done.unwrap_or_else(|_| Err(format!("не готова за {limit:?}: {last}")))
+    done.unwrap_or_else(|_| Err(Status::failed_precondition(format!("не готова за {limit:?}: {last}"))))
 }
 
-async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Armed, Failure> {
+/// `None` — такой машины нет.
+async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Armed>, Failure> {
     let refused = |why: String| Err(Failure::Refused(why));
     let cloud = &common.cloud;
-    let Some(machine) = cloud.machine(id).await? else { return refused(format!("машины {id} нет")) };
+    let Some(machine) = cloud.machine(id).await? else { return Ok(None) };
     if machine.shape.kind != Kind::Oci {
         return refused("машина не oci: агенту в ней не жить".to_owned());
     }
@@ -502,5 +618,6 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Armed, Fail
     let taken = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|mark| mark.epoch).max();
     let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);
     let epoch = status.sealed.max(taken.unwrap_or_default());
-    Ok(Armed { worker, boot_id: status.boot_id, term, epoch })
+    let (boot_id, dropped, name) = (status.boot_id, status.dropped, machine.name);
+    Ok(Some(Armed { worker, boot_id, term, epoch, name, dropped }))
 }

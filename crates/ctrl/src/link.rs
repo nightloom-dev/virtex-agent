@@ -66,7 +66,8 @@ struct State {
     open: HashMap<String, Open>,
     /// С какого момента у воркера нет потока; не было ни одного — с запуска.
     gone: HashMap<String, Instant>,
-    beats: HashMap<String, watch::Sender<()>>,
+    /// Когда пришёл последний heartbeat воркера, чей поток хоть раз открывался.
+    beats: HashMap<String, watch::Sender<Instant>>,
     /// Номера потоков и вызовов; начинаются с времени запуска в микросекундах.
     last: u64,
 }
@@ -126,6 +127,13 @@ impl Link {
     /// Пойдут ли вызовы этому воркеру запасным путём: у него нет потока дольше 1 с.
     pub fn around(&self, worker: &str) -> bool {
         self.absent(&self.state(), worker)
+    }
+
+    /// Открыт ли поток воркера и сколько нет его heartbeat; не было ни одного потока — с запуска.
+    pub fn heard(&self, worker: &str) -> (bool, Duration) {
+        let state = self.state();
+        let beat = state.beats.get(worker).map_or(self.0.started, |beats| *beats.borrow());
+        (state.open.contains_key(worker), beat.elapsed())
     }
 
     fn absent(&self, state: &State, worker: &str) -> bool {
@@ -200,7 +208,7 @@ impl Link {
             tracing::info!(worker, "поток открыт");
         }
         state.beats.entry(worker.clone()).or_insert_with(|| {
-            let (beat, beats) = watch::channel(());
+            let (beat, beats) = watch::channel(Instant::now());
             tokio::spawn(count_heartbeats(worker.clone(), beats, self.0.events.clone()));
             beat
         });
@@ -234,7 +242,7 @@ impl Link {
                         tracing::info!(worker, name = heartbeat.worker, "первый heartbeat");
                     }
                     if let Some(beat) = state.beats.get(&worker) {
-                        beat.send_replace(());
+                        beat.send_replace(Instant::now());
                     }
                 }
                 // Получателя нет только при остановке контроллера.
@@ -264,7 +272,11 @@ impl Link {
 }
 
 /// Счёт переживает поток: оборванный или новый без heartbeat — та же тишина.
-async fn count_heartbeats(worker: String, mut beats: watch::Receiver<()>, events: mpsc::UnboundedSender<LinkEvent>) {
+async fn count_heartbeats(
+    worker: String,
+    mut beats: watch::Receiver<Instant>,
+    events: mpsc::UnboundedSender<LinkEvent>,
+) {
     loop {
         match tokio::time::timeout(LOST_AFTER, beats.changed()).await {
             Ok(Ok(())) => {}

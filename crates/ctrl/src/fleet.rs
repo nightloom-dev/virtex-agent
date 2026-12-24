@@ -4,15 +4,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use contracts::lazarus::event::What;
+use contracts::lazarus::{self as proto, Worker};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
+use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{Cloud, CloudEvent};
+use crate::cloud::{Cloud, CloudEvent, Node};
+use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
-use crate::unit::{self, Input};
+use crate::unit::{self, Input, Reply};
 
 /// Сроки исполнителя. Значения по умолчанию — догадки, не замеры.
 #[derive(Clone, Copy, Debug)]
@@ -40,20 +42,14 @@ impl Default for Settings {
     }
 }
 
-/// Наблюдение для журнала: `State`, `Epoch` или `PointFailed` из контракта оператора.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Seen {
-    /// Id защищаемой машины.
-    pub unit: String,
-    pub what: What,
-}
-
 /// Что исполнители и разводка знают вместе.
 pub(crate) struct Common {
     pub(crate) cloud: Arc<dyn Cloud>,
     pub(crate) link: Link,
     pub(crate) settings: Settings,
-    pub(crate) seen: mpsc::UnboundedSender<Seen>,
+    pub(crate) journal: Arc<Journal>,
+    /// Воркеры, как их последний раз назвал кластер.
+    nodes: Mutex<Vec<Node>>,
     /// Воркеры, чей heartbeat сейчас пропал.
     silent: Mutex<HashSet<String>>,
 }
@@ -94,29 +90,54 @@ impl Fleet {
         heard: mpsc::UnboundedReceiver<LinkEvent>,
         table: String,
         settings: Settings,
-    ) -> (Self, mpsc::UnboundedReceiver<Seen>) {
-        let (seen, observed) = mpsc::unbounded_channel();
-        let common = Arc::new(Common { cloud, link, settings, seen, silent: Mutex::default() });
+    ) -> Self {
+        let (journal, nodes, silent) = Default::default();
+        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent });
         let units = Units::default();
         let stale = Arc::new(Notify::new());
         let mut routing = JoinSet::new();
         routing.spawn(route_link(common.clone(), units.clone(), heard));
         routing.spawn(route_cloud(common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
-        (Self { common, units, _routing: routing }, observed)
+        Self { common, units, _routing: routing }
     }
 
-    /// Начать защиту. Чем кончилась подготовка, скажут наблюдения. Повтор для защищаемой машины ничего не меняет; после
-    /// отказа начинает заново.
-    pub fn protect(&self, machine: &str, standby: &str) {
+    /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
+    /// готовится дальше, конец виден в журнале. Повтор для защищаемой машины меняет резервный воркер, после `FAILED`
+    /// начинает заново, после `FENCING` ничего не делает: прошлому поколению выпускать нечего (ADR-0006).
+    pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
+        let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
-        if units.get(machine).is_some_and(|unit| !unit.inbox.is_closed()) {
-            return;
+        let standby = standby.to_owned();
+        if let Some(unit) = units.get(machine).filter(|unit| !unit.inbox.is_closed()) {
+            // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
+            let _ = unit.inbox.send(Input::Protect { standby, reply });
+        } else if self.common.journal.unit(machine).is_some_and(|unit| unit.state() == proto::State::Fencing) {
+            let _ = reply.try_send(Ok(()));
+        } else {
+            let (inbox, received) = mpsc::unbounded_channel();
+            let worker = Place::default();
+            units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
+            let id = machine.to_owned();
+            tokio::spawn(unit::run(self.common.clone(), id, (standby, reply), worker, received));
         }
-        let (inbox, received) = mpsc::unbounded_channel();
-        let worker = Place::default();
-        units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
-        tokio::spawn(unit::run(self.common.clone(), machine.to_owned(), standby.to_owned(), worker, received));
+        answered
+    }
+
+    /// События и состояние защищаемых машин.
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.common.journal
+    }
+
+    /// Воркеры кластера: жив ли по словам virtax и слышен ли его хост.
+    pub fn workers(&self) -> Vec<Worker> {
+        let nodes = lock(&self.common.nodes).clone();
+        let worker = |node: Node| {
+            let (linked, silent) = self.common.link.heard(&node.name);
+            let silent_ms = u32::try_from(silent.as_millis()).unwrap_or(u32::MAX);
+            Worker { name: node.name, alive: node.alive, linked, silent_ms }
+        };
+        nodes.into_iter().map(worker).collect()
     }
 }
 
@@ -203,5 +224,6 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
         for node in nodes.iter().filter(|node| !node.alive) {
             tell_worker(&units, &node.name, &Input::NodeDead);
         }
+        *lock(&common.nodes) = nodes;
     }
 }
