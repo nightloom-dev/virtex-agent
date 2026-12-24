@@ -17,17 +17,19 @@ bad() {
     say "- **Нет:** $1"
 }
 
-# replied — пришёл ли ответ :$COUNT. Обрыв соединения — сбой вокруг: RST мог послать и ingress, а не машина.
-replied() {
-    ! client_saw closed || die "соединение клиента закрылось; кто прислал RST, видно только на ingress"
-    client_saw "reply :$COUNT"
-}
+# Обрыв соединения — сбой вокруг, а не «нет»: RST мог послать и ingress, а не машина.
+connected() { ! client_saw closed || die "соединение клиента закрылось; кто прислал RST, видно только на ingress"; }
+replied() { connected; client_saw "reply :$COUNT"; }
+counted() { connected; [[ $(guest "$MACHINE" 'redis-cli get lazarus') == "$COUNT" ]]; }
 silent() { # КОГДА
     sleep "$EXP3_HOLD_S"
     ! replied || { bad "ответ вышел $1"; return 1; }
 }
 arrived() {
-    pump "$EXP3_REPLY_S" replied || { bad "выпущенный ответ не дошёл до клиента за $EXP3_REPLY_S с"; return 1; }
+    pump "$EXP3_REPLY_S" replied && return
+    guest "$MACHINE" true || die "машина не отвечает: $(<"$VX_ERROR")"
+    bad "выпущенный ответ не дошёл до клиента за $EXP3_REPLY_S с"
+    return 1
 }
 
 # ask — ещё один INCR от клиента. Redis его выполнил, значит, ответ :$COUNT либо в очереди, либо уже вышел.
@@ -37,7 +39,6 @@ ask() {
     within "$AGENT_WAIT_S" "INCR в Redis" counted
     try_for 10 seal_held || true
 }
-counted() { [[ $(guest "$MACHINE" 'redis-cli get lazarus') == "$COUNT" ]]; }
 
 up() {
     local port
@@ -97,8 +98,14 @@ start() {
 }
 
 reply() {
-    local begin released first
-    try_for 10 guard "$MACHINE" Promote 2 "$GUARD_EPOCH" || { bad "Promote отклонён: $(<"$VX_ERROR")"; return; }
+    local begin released first rc=0
+    # try_for кода vx не отдаёт, а «нет» — только отказ самого агента. Повтор Promote он принимает.
+    try_for 10 guard "$MACHINE" Promote 2 "$GUARD_EPOCH" || guard "$MACHINE" Promote 2 "$GUARD_EPOCH" || rc=$?
+    case $rc in
+        0) ;;
+        4) bad "Promote отклонён: $(<"$VX_ERROR")"; return ;;
+        *) die "Promote: $(<"$VX_ERROR")" ;;
+    esac
     begin=$(now_ms) released=${ANSWER[1]:-0} GUARD_TERM=2
     arrived || return 0
     first=$(($(now_ms) - begin))
@@ -175,7 +182,7 @@ say "Параметры: прогонов $EXP3_RUNS; выдержка $EXP3_HOL
 $EXP3_REPLY_S с; память $AGENT_MEMORY; образ $REDIS_IMAGE."
 say "Как мерили: клиент — одно TCP-соединение с машины оператора через публичный порт; что вышло наружу, видно по его \
 ответам, пакеты на воркере не считали. Времена — вместе с дорогой до кластера."
-pool_has $((EXP3_RUNS * 2)) "$TARGET"
+for n in "$PLACE" "$TARGET"; do pool_has $((EXP3_RUNS * 2)) "$n"; done
 NET=$(net_create)
 PARKING=$(parking_up "$NET")
 for ((n = 1; n <= EXP3_RUNS; n++)); do round "$n"; done

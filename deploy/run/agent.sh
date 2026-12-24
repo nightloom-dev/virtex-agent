@@ -69,13 +69,16 @@ fields() {
 }
 
 # guard МАШИНА МЕТОД [TERM ЭПОХА [RUN]] — вызов агента, поля сообщений — в контракте guard-guest-host-ctrl.proto. Ответ —
-# в массиве ANSWER по номерам полей. Код: 4 — агент отказал, 7 — до него не дозвались; причина — в $VX_ERROR.
+# в массиве ANSWER по номерам полей. Код: 4 — агент отказал, 7 — до него не дозвались, 124 — молчит дольше GUEST_LIMIT;
+# причина — в $VX_ERROR. На остановленной или замершей машине vx тоже выходит с 4, но называет её фазу: это не агент.
 guard() {
     local rc=0 field value answer message='\x78\x00' # пустой запрос vx не отправляет вовсе; поля 15 в контракте нет
     (($# < 4)) || message="\\x08$(varint "$3")\\x10$(varint "$4")"
     (($# < 5)) || message+="\\x1a$(varint ${#5})$5"
     printf '%b' "$message" | timeout --foreground "$GUEST_LIMIT" vx machine call "$1" lazarus-guest \
         "/lazarus.v1.Guard/$2" >"$OWNED/answer" 2>"$VX_ERROR" || rc=$?
+    ((rc != 124)) || echo "агент не ответил за $GUEST_LIMIT с" >"$VX_ERROR"
+    ((rc != 4)) || ! grep -q '^  phase: ' "$VX_ERROR" || rc=7
     ANSWER=()
     ((rc == 0)) || return "$rc"
     answer=$(fields <"$OWNED/answer") || return

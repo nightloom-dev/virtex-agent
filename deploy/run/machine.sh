@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # CAPTURE_*, CALL_MS, READY_MS читают те, кто подключает
-# Общая обвязка машин стенда для экспериментов, demo и e2e. Подключает lib.sh; функции — в docs/modules/deploy.md.
+# Общая обвязка машин стенда для экспериментов, demo и e2e. Подключает lib.sh; функции — в deploy/run/README.md.
 # Всё созданное помечено меткой прогона и убирается при любом выходе, чужое не трогается.
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
