@@ -1,0 +1,350 @@
+//! Бинарь агента на настоящем ядре машины разработки (не гостевом ядре virtax): два сетевых namespace и veth. В одном —
+//! агент и TCP-сервер под ним, из другого приходит клиент, там же подделка `Door` и перехват всех пакетов с veth.
+//! Нужны права root и программы `ip`, `iptables-legacy`. Отбрасывание IPv6 здесь не проверено:
+//! ядро машины разработки загружено с `ipv6.disable=1`. Ожидания настоящие: пакеты и таймеры TCP — в ядре.
+
+use std::fs::File;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use contracts::lazarus::door_server::{Door, DoorServer};
+use contracts::lazarus::guard_client::GuardClient;
+use contracts::lazarus::{DirtyAnswer, DirtyRequest, PromoteRequest, ReleaseRequest, SealRequest, StatusRequest};
+use contracts::virtax_init::guest_client::GuestClient;
+use contracts::virtax_init::{ConfigureRequest, Hook, HookRequest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream};
+use tokio::time::{sleep, timeout};
+use tonic::transport::{Channel, Endpoint, Server};
+use tonic::{Code, Request, Response, Status};
+
+const SERVER: [u8; 4] = [10, 9, 0, 1];
+const DOOR: &str = "10.9.0.2:7601";
+
+fn run(command: &str) -> String {
+    let mut words = command.split(' ');
+    let program = words.next().unwrap();
+    let out = Command::new(program)
+        .args(words)
+        .env("XTABLES_LOCKFILE", lockfile())
+        .output()
+        .unwrap_or_else(|e| panic!("тесту нужна программа {program}: {e}"));
+    assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn lockfile() -> PathBuf {
+    std::env::temp_dir().join(format!("lazarus-agent-{}.lock", std::process::id()))
+}
+
+fn netns() -> File {
+    File::open("/proc/thread-self/ns/net").unwrap()
+}
+
+fn new_netns() -> File {
+    // SAFETY: unshare без указателей, меняет namespace только этого потока и запущенных из него программ.
+    let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+    let why = std::io::Error::last_os_error();
+    assert_eq!(rc, 0, "нет прав на сетевой namespace ({why}): запусти тест от root");
+    netns()
+}
+
+fn enter(ns: &File) {
+    // SAFETY: дескриптор открыт, меняется namespace только этого потока.
+    assert_eq!(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+}
+
+struct Net {
+    server: File,
+    client: File,
+    sniffer: OwnedFd,
+}
+
+impl Net {
+    fn new() -> Self {
+        let client = new_netns();
+        let server = new_netns();
+        run("ip link set lo up");
+        run("ip link add srv type veth peer name cli");
+        run(&format!("ip link set cli netns /proc/{}/fd/{}", std::process::id(), client.as_raw_fd()));
+        run("ip addr add 10.9.0.1/24 dev srv");
+        run("ip link set srv up");
+        enter(&client);
+        run("ip link set lo up");
+        run("ip addr add 10.9.0.2/24 dev cli");
+        run("ip link set cli up");
+        // SAFETY: socket без указателей; дескриптор сразу получает единственного владельца.
+        let sniffer = unsafe {
+            let kind = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+            let fd = libc::socket(libc::AF_PACKET, kind, i32::from((libc::ETH_P_IP as u16).to_be()));
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        enter(&server);
+        Self { server, client, sniffer }
+    }
+
+    fn in_client<T>(&self, make: impl FnOnce() -> T) -> T {
+        enter(&self.client);
+        let made = make();
+        enter(&self.server);
+        made
+    }
+
+    /// Пакеты IP от сервера, дошедшие до клиента, кроме идущих в `Door`.
+    fn leaked(&self) -> usize {
+        let mut count = 0;
+        let mut packet = [0u8; 2048];
+        loop {
+            // SAFETY: sockaddr_ll заполняет ядро, длины соответствуют буферам.
+            let (got, from) = unsafe {
+                let mut from: libc::sockaddr_ll = std::mem::zeroed();
+                let mut len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+                let got = libc::recvfrom(
+                    self.sniffer.as_raw_fd(),
+                    packet.as_mut_ptr().cast(),
+                    packet.len(),
+                    0,
+                    (&raw mut from).cast(),
+                    &raw mut len,
+                );
+                (got, from)
+            };
+            if got < 0 {
+                assert_eq!(std::io::Error::last_os_error().kind(), ErrorKind::WouldBlock);
+                return count;
+            }
+            assert_eq!(from.sll_protocol, (libc::ETH_P_IP as u16).to_be());
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            let to_door = packet[9] == 6 && packet[ihl + 2..ihl + 4] == 7601u16.to_be_bytes();
+            if packet[12..16] == SERVER && !to_door {
+                count += 1;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeDoor(Arc<AtomicUsize>);
+
+#[tonic::async_trait]
+impl Door for FakeDoor {
+    async fn dirty(&self, request: Request<DirtyRequest>) -> Result<Response<DirtyAnswer>, Status> {
+        let ask = request.into_inner();
+        assert!(ask.held > 0 && !ask.boot_id.is_empty());
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(DirtyAnswer {}))
+    }
+}
+
+/// Запущенный бинарь и клиенты к его сокету.
+struct Agent {
+    child: Child,
+    guard: GuardClient<Channel>,
+    guest: GuestClient<Channel>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        // Уже умерший агент — не ошибка уборки.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start(socket: &Path, path: &str) -> Agent {
+    let _ = std::fs::remove_file(socket);
+    let child = Command::new(env!("CARGO_BIN_EXE_lazarus-guest"))
+        .arg(socket)
+        .env("PATH", path)
+        .env("XTABLES_LOCKFILE", lockfile())
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    while UnixStream::connect(socket).await.is_err() {
+        assert!(began.elapsed() < Duration::from_secs(10), "агент не открыл сокет");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let at = socket.to_path_buf();
+    let channel = Endpoint::from_static("http://localhost")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let at = at.clone();
+            async move { UnixStream::connect(at).await.map(hyper_util::rt::TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    Agent { child, guard: GuardClient::new(channel.clone()), guest: GuestClient::new(channel) }
+}
+
+impl Agent {
+    async fn configure(&mut self) {
+        let ask = ConfigureRequest { config: format!("{{\"door\":\"{DOOR}\"}}"), ..Default::default() };
+        assert!(self.guest.configure(ask).await.unwrap().into_inner().configured);
+    }
+
+    /// Ждёт, пока `work` закончится, выпуская эпоху за эпохой.
+    async fn release_until<T>(&mut self, epoch: &mut u64, work: impl Future<Output = T>) -> T {
+        let pump = async {
+            loop {
+                sleep(Duration::from_millis(10)).await;
+                *epoch += 1;
+                let run = self.guard.seal(SealRequest { term: 1, epoch: *epoch }).await.unwrap().into_inner().run;
+                let ask = ReleaseRequest { term: 1, epoch: *epoch, run };
+                self.guard.release(ask).await.unwrap();
+            }
+        };
+        tokio::select! {
+            done = work => done,
+            () = pump => unreachable!(),
+            () = sleep(Duration::from_secs(20)) => panic!("не дождались за 20 с выпуска эпох"),
+        }
+    }
+
+    async fn held(&mut self) -> u32 {
+        self.guard.status(StatusRequest {}).await.unwrap().into_inner().held_packets
+    }
+}
+
+fn rto_max(stream: &TcpStream) -> u32 {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: указатель и длина локального c_int. 44 — TCP_RTO_MAX_MS, в libc его нет.
+    let rc =
+        unsafe { libc::getsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, 44, (&raw mut value).cast(), &raw mut len) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    value as u32
+}
+
+/// Правила IPv4 в том наборе таблиц, который пишет агент: из `PATH` он берёт legacy раньше nft.
+fn rules() -> String {
+    run("iptables-legacy -t mangle -S POSTROUTING")
+}
+
+#[tokio::test]
+async fn output_waits_for_release_and_survives_kill_of_the_agent() {
+    let net = Net::new();
+    let socket = std::env::temp_dir().join(format!("lazarus-agent-{}.sock", std::process::id()));
+    let path = std::env::var("PATH").unwrap();
+    let door = FakeDoor::default();
+    let listener = net.in_client(|| std::net::TcpListener::bind(DOOR).unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(TcpListener::from_std(listener).unwrap());
+    tokio::spawn(Server::builder().add_service(DoorServer::new(door.clone())).serve_with_incoming(incoming));
+
+    let mut agent = start(&socket, &path).await;
+    agent.configure().await;
+    for (name, value) in [("tcp_rto_max_ms", "1000"), ("tcp_retries2", "255")] {
+        assert_eq!(std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).unwrap().trim(), value);
+    }
+    let installed = rules();
+    assert_eq!(installed.matches("-j NFQUEUE").count(), 1, "{installed}");
+    assert!(!installed.contains("10.64.255.201"), "{installed}");
+
+    // SYN-ACK лежит в очереди, клиент не получил ни байта; хосту сказано и повторено.
+    let app = TcpListener::bind("10.9.0.1:80").await.unwrap();
+    let socket_of_client = net.in_client(|| TcpSocket::new_v4().unwrap());
+    let to: SocketAddr = "10.9.0.1:80".parse().unwrap();
+    let mut connecting = tokio::spawn(socket_of_client.connect(to));
+    assert!(timeout(Duration::from_millis(700), &mut connecting).await.is_err());
+    assert_eq!(net.leaked(), 0);
+    assert!(agent.held().await > 0);
+    assert!(door.0.load(Ordering::SeqCst) >= 3, "Dirty раз в 200 мс, пока не запечатано");
+    let hook = HookRequest { moment: Hook::AfterStartFromPoint.into() };
+    assert!(agent.guest.hook(hook).await.unwrap().into_inner().done);
+
+    // Запечатано, но не выпущено — всё ещё ничего.
+    let sealed = agent.guard.seal(SealRequest { term: 1, epoch: 1 }).await.unwrap().into_inner();
+    assert!(sealed.held > 0);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(net.leaked(), 0);
+    let mut epoch = 1;
+    let release = ReleaseRequest { term: 1, epoch, run: sealed.run.clone() };
+    assert!(agent.guard.release(release).await.unwrap().into_inner().released > 0);
+    let connect = async { connecting.await.unwrap().unwrap() };
+    let mut client = agent.release_until(&mut epoch, connect).await;
+    assert!(net.leaked() > 0);
+    let (mut served, _) = app.accept().await.unwrap();
+    assert_eq!(rto_max(&served), 1000);
+
+    // Нагрузка в обе стороны: сервер шлёт счётчик, клиент шлёт своё, ядро сервера отвечает ACK.
+    let load = tokio::spawn(async move {
+        let mut sink = [0; 4096];
+        for n in 0..2000u32 {
+            served.write_all(&n.to_be_bytes()).await.unwrap();
+            let _ = served.try_read(&mut sink);
+            sleep(Duration::from_millis(1)).await;
+        }
+        served
+    });
+    let mut got = vec![0; 400];
+    agent.release_until(&mut epoch, client.read_exact(&mut got)).await.unwrap();
+    client.write_all(b"ping").await.unwrap();
+
+    // Эпоха запечатана старым запуском; агент умирает под нагрузкой — наружу не выходит ничего.
+    epoch += 1;
+    let old = agent.guard.seal(SealRequest { term: 1, epoch }).await.unwrap().into_inner();
+    sleep(Duration::from_millis(100)).await;
+    net.leaked();
+    agent.child.kill().unwrap();
+    agent.child.wait().unwrap();
+    client.write_all(b"ping").await.unwrap();
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(net.leaked(), 0);
+
+    // Перезапуск: правило не задвоено, старый run не выпускает и опоздавший Seal той же эпохи.
+    let mut agent = start(&socket, &path).await;
+    agent.configure().await;
+    assert_eq!(rules(), installed);
+    let late = agent.guard.seal(SealRequest { term: 1, epoch }).await.unwrap().into_inner();
+    assert_eq!(late.boot_id, old.boot_id);
+    assert_ne!(late.run, old.run);
+    for run in [old.run, String::new()] {
+        let refused = agent.guard.release(ReleaseRequest { term: 1, epoch, run }).await.unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+    }
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(net.leaked(), 0);
+    let promote = PromoteRequest { term: 1, epoch };
+    agent.guard.promote(promote).await.unwrap();
+
+    // То же соединение: весь счётчик доходит по порядку, обратно тоже работает.
+    let mut rest = vec![0; 2000 * 4 - got.len()];
+    agent.release_until(&mut epoch, client.read_exact(&mut rest)).await.unwrap();
+    got.extend(rest);
+    assert!(got.chunks(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).eq(0..2000));
+    let mut served = load.await.unwrap();
+    client.write_all(b"last").await.unwrap();
+    let mut heard = Vec::new();
+    let hear = async {
+        let mut chunk = [0; 64];
+        while !heard.ends_with(b"last") {
+            let n = served.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            heard.extend_from_slice(&chunk[..n]);
+        }
+    };
+    agent.release_until(&mut epoch, hear).await;
+    drop(agent);
+
+    // Правило поставить нечем: агент называет причину, отказывает и выходит.
+    std::fs::remove_file(&socket).unwrap();
+    let mut broken = start(&socket, "/nonexistent").await;
+    let status = broken.guard.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(status.fault.contains("iptables"), "{}", status.fault);
+    let refused = broken.guard.seal(SealRequest { term: 1, epoch: 1 }).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Unavailable);
+    let began = Instant::now();
+    while broken.child.try_wait().unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(10), "агент без правила не вышел");
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(rules(), installed);
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(lockfile());
+}
