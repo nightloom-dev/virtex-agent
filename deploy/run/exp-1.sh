@@ -4,18 +4,19 @@
 # shellcheck source=deploy/run/machine.sh
 . "$(dirname "$0")/machine.sh"
 
-# План; любое отличие попадает в файл, и вывод «да» с меньшими числами невозможен.
+# План; любое отличие попадает в файл, и с меньшими числами, более редкими или длинными эпохами вывод «да» невозможен.
 : "${EXP1_MEMORY:=256M 1G}"     # A-29
 : "${EXP1_CHAIN_LIMIT:=80}"     # снимков подряд без удаления
 : "${EXP1_GENERATIONS:=15}"
 : "${EXP1_EPOCHS:=40}"          # эпох в поколении вместе с базовой
 : "${EXP1_FULL_EVERY:=12}"
 : "${EXP1_EPOCH_MS:=250}"       # период эпох в поколениях
-: "${EXP1_MERGE_WAIT:=1}"       # с от удаления точек до новой базовой: конец слияния снаружи не виден
+: "${EXP1_MERGE_WAIT:=1 0.5 0.25 0}" # выдержки в окне, с: конец слияния снаружи не виден; поколения идут на каждой
 : "${EXP1_READY_TIMEOUT:=60}"   # с ожидания готовности: на 64-м слое точка не готова никогда
 : "${EXP1_CONCURRENT:=4}"
-: "${EXP1_OBSERVE:=30}"         # с наблюдения за кластером после удаления всех точек и за Pin
-# Где virtax-install кладёт конфиг control — догадка.
+: "${EXP1_OBSERVE:=30}"         # с наблюдения за кластером после удаления всех точек
+: "${EXP1_SETTLE:=5}"          # с на слияние между сериями, после удаления всех точек
+: "${EXP1_PIN_TIMEOUT:=300}"   # с ожидания закрепления
 : "${EXP1_LAYERS_CMD:=sudo -n virtax-control --config /etc/virtax/control.toml layers}"
 
 say() { printf '%s\n' "$*" >>"$RESULT"; }
@@ -27,10 +28,6 @@ row() {
 head_row() { say ""; row "$@"; row "${@//*/---}"; }
 block() { say '```'; say "$1"; say '```'; }
 
-worker_node() {
-    if [[ $LAZARUS_LAYOUT == single ]]; then echo control; else echo "${1/-/}"; fi
-}
-
 # Занято в пуле и число слоёв диска: USED, HANDED, LAYERS.
 snap() {
     local out
@@ -38,7 +35,7 @@ snap() {
     if out=$(vx cluster pool --json); then
         read -r USED HANDED < <(jq -r '"\([.volumes[].used] | add) \([.volumes[].handed] | add)"' <<<"$out")
     fi
-    # Вывод layers — таблица с шапкой LAYER (строки из бинарника, на живом узле не видели).
+    # Вывод layers — таблица DISK / OPEN / HELD, затем раздел с шапкой LAYER (видели в эмуляции).
     if out=$(ssh_node control "$EXP1_LAYERS_CMD $DISK" 2>&1); then
         LAYERS=$(awk '/^LAYER[[:space:]]/ { t = 1; n = 0; next } /^$|^DISK/ { if (t) done = 1; t = 0 } t { n++ }
             END { print (t || done) ? n : "?" }' <<<"$out")
@@ -66,14 +63,23 @@ measure() {
 }
 CAPTURE_COLUMNS=("вызов, мс" "до готовности, мс" итог "пауза, мс" "пул used" "пул handed" "слоёв диска")
 
-worker_journal() { # С_СЕКУНДЫ
+worker_journal() { # С_СЕКУНДЫ; строки журнала воркера цветные
     ssh_node "$(worker_node "$ON")" "sudo -n journalctl -u virtax-worker -o cat --since @$1" |
-        grep -iE 'layer|forget|merg' | tail -n 40 || true
+        sed 's/\x1b\[[0-9;]*m//g' | grep -iE 'layer|forget|merg|segment' || true
 }
 
 drop_points() {
     local id
     for id in "$@"; do point_drop "$id"; done
+}
+
+# Все точки прогона, в том числе не дождавшиеся готовности, и пауза на слияние слоёв.
+settle() {
+    local ids
+    ids=$(labelled point)
+    # shellcheck disable=SC2086
+    drop_points $ids
+    sleep "$EXP1_SETTLE"
 }
 
 load_count() {
@@ -132,7 +138,7 @@ chain() {
         [[ -z $CAPTURE_ID ]] || block "$(vx point get "$CAPTURE_ID" --json)"
     fi
     say "Журнал воркера за серию (слои):"
-    block "$(worker_journal "$since")"
+    block "$(worker_journal "$since" | tail -n 40)"
 
     say ""
     say "### После удаления всех точек"
@@ -143,9 +149,8 @@ chain() {
     capture "$MACHINE" "$EXP1_READY_TIMEOUT"
     say "Следующий Capture: $CAPTURE_STATE, до готовности $READY_MS мс. $CAPTURE_ERROR"
     say "Журнал воркера после удаления:"
-    block "$(worker_journal "$since")"
-    [[ -z $CAPTURE_ID ]] || point_drop "$CAPTURE_ID"
-    sleep "$EXP1_MERGE_WAIT"
+    block "$(worker_journal "$since" | tail -n 40)"
+    settle
 }
 
 concurrent() {
@@ -169,83 +174,108 @@ concurrent() {
         # Ждём по очереди: у поздних это время «не больше».
         row $((i + 1)) "${calls[i]}" "$CAPTURE_STATE $CAPTURE_ERROR" $(($(now_ms) - starts[i]))
     done
-    for i in "${ids[@]}"; do [[ -z $i ]] || point_drop "$i"; done
-    sleep "$EXP1_MERGE_WAIT"
+    settle
 }
 
-# Поколения по ADR-0005. Окно — от удаления точек до готовности новой базовой (A-30).
+# Поколения по ADR-0005 с выдержкой WAIT в окне. Как в продукте (SPEC §3.2), прошлая небазовая точка удаляется сразу,
+# как готова следующая, и в окне остаётся одна. Окно — от её удаления до готовности новой базовой (A-30).
 generations() {
-    local g e base old kind start window_start since full=0 done_gens=0 failure='' windows='' total
-    local -a points
-    LAST_BASE=''
+    local wait=$1 g e base prev old kind start window_start removed_ms slept_ms epoch_start measured spent since
+    local full=0 done_gens=0 failure='' windows='' total sum=0
     say ""
-    say "### Поколения: $EXP1_GENERATIONS по $EXP1_EPOCHS эпох, полная компактификация каждое $EXP1_FULL_EVERY-е"
+    say "### Поколения: $EXP1_GENERATIONS по $EXP1_EPOCHS эпох, полная компактификация каждое $EXP1_FULL_EVERY-е, \
+выдержка $wait с"
     head_row поколение эпоха "${CAPTURE_COLUMNS[@]}"
-    MEASURE_MS=0
+    pause_ms >/dev/null # накопленное до поколений в таблицу не идёт
     capture "$MACHINE" "$EXP1_READY_TIMEOUT"
     base=$CAPTURE_ID
     measure 0 база
     if [[ $CAPTURE_STATE != ready ]]; then
         say "**Нет первой базовой точки**: $CAPTURE_ERROR"
-        VERDICT+=("- $MEMORY: нет — первая базовая точка не готова")
+        VERDICT+=("- $MEMORY, выдержка $wait с: нет — первая базовая точка не готова")
+        settle
         return
     fi
     MEASURE_MS=0
     start=$(now_ms)
     for ((g = 1; g <= EXP1_GENERATIONS; g++)); do
-        points=()
+        prev=''
         for ((e = 2; e <= EXP1_EPOCHS; e++)); do
+            epoch_start=$(now_ms) measured=$MEASURE_MS
             capture "$MACHINE" "$EXP1_READY_TIMEOUT"
             measure "$g" "$e"
             [[ $CAPTURE_STATE == ready ]] || { failure="поколение $g, эпоха $e, вне окна: $CAPTURE_ERROR"; break 2; }
-            points+=("$CAPTURE_ID")
-            ((READY_MS >= EXP1_EPOCH_MS)) || sleep "$(awk -v ms=$((EXP1_EPOCH_MS - READY_MS)) 'BEGIN { print ms / 1000 }')"
+            [[ -z $prev ]] || point_drop "$prev"
+            prev=$CAPTURE_ID
+            spent=$(($(now_ms) - epoch_start - (MEASURE_MS - measured)))
+            ((spent >= EXP1_EPOCH_MS)) || sleep "$(awk -v ms=$((EXP1_EPOCH_MS - spent)) 'BEGIN { print ms / 1000 }')"
         done
         kind=с-базовой old=$base
         ((g % EXP1_FULL_EVERY)) || kind=полная
         since=$(date +%s)
         window_start=$(now_ms)
-        drop_points "${points[@]}"
+        [[ -z $prev ]] || point_drop "$prev"
         [[ $kind != полная ]] || point_drop "$base"
-        sleep "$EXP1_MERGE_WAIT"
+        removed_ms=$(($(now_ms) - window_start))
+        sleep "$wait"
+        slept_ms=$(($(now_ms) - window_start - removed_ms))
         capture "$MACHINE" "$EXP1_READY_TIMEOUT"
         total=$(($(now_ms) - window_start))
+        sum=$((sum + total))
         base=$CAPTURE_ID
+        if [[ $CAPTURE_STATE != ready ]]; then
+            windows+="| $g | $kind | $removed_ms | $slept_ms | не закрылось | $total | - |"$'\n'
+            measure "$g" "окно, $kind"
+            failure="поколение $g, ВНУТРИ окна ($kind): $CAPTURE_ERROR"
+            break
+        fi
         measure "$g" "окно, $kind"
-        [[ $CAPTURE_STATE == ready ]] || { failure="поколение $g, ВНУТРИ окна ($kind): $CAPTURE_ERROR"; break; }
-        windows+="$g $kind $total $(worker_journal "$since" | grep -c Forget || true)"$'\n'
+        spent=$(now_ms) # чтение журнала — замер, а не работа под защитой
+        windows+="| $g | $kind | $removed_ms | $slept_ms | $READY_MS | $total | \
+$(worker_journal "$since" | grep -c Forget || true) |"$'\n'
+        MEASURE_MS=$((MEASURE_MS + $(now_ms) - spent))
         if [[ $kind == полная ]]; then full=$((full + 1)); else point_drop "$old"; fi
         done_gens=$g
     done
     total=$(($(now_ms) - start - MEASURE_MS))
 
-    head_row поколение окно "длина, мс" "строк Forget в журнале"
-    awk 'NF { print "| " $1 " | " $2 " | " $3 " | " $4 " |" }' <<<"$windows" >>"$RESULT"
+    head_row поколение окно "удаление, мс" "выдержка, мс" "готовность, мс" "всего, мс" "строк Forget в журнале"
+    printf '%s' "$windows" >>"$RESULT"
     say ""
     [[ -z $failure ]] || say "**Отказ**: $failure"
     say "Поколений завершено: $done_gens из $EXP1_GENERATIONS, полных компактификаций: $full."
-    local sum share
-    sum=$(awk '{ s += $3 } END { print s + 0 }' <<<"$windows")
-    share=$(awk -v w="$sum" -v t="$total" 'BEGIN { if (t > 0) printf "%.1f", 100 * (1 - w / t); else print 0 }')
+    local share
+    # Обрезаем, а не округляем: 89,96 не должно читаться как 90,0.
+    share=$(awk -v w="$sum" -v t="$total" 'BEGIN { printf "%.1f", (t > 0 ? int(1000 * (t - w) / t) / 10 : 0) }')
     say "Время под нагрузкой без замеров: $total мс, окна: $sum мс. **Доля защищённого времени: $share%** (A-30)."
 
     local -a why=()
     [[ -z $failure ]] || why+=("$failure")
-    ((EXP1_GENERATIONS >= 15 && EXP1_EPOCHS >= 40 && EXP1_FULL_EVERY <= 12)) || why+=("параметры меньше плана")
+    local off=''
+    ((EXP1_GENERATIONS >= 15)) || off+=' EXP1_GENERATIONS'
+    ((EXP1_EPOCHS == 40)) || off+=' EXP1_EPOCHS' # ADR-0005: не больше 40, а с меньшими опыт слабее
+    ((EXP1_FULL_EVERY <= 12)) || off+=' EXP1_FULL_EVERY'
+    ((EXP1_EPOCH_MS <= 250)) || off+=' EXP1_EPOCH_MS'
+    [[ -z $off ]] || why+=("параметры не по плану:$off")
     ((full > 0)) || why+=("полной компактификации не было")
-    awk -v s="$share" 'BEGIN { exit !(s >= 90) }' || why+=("доля $share% меньше 90%")
+    ((total > 0 && 10 * sum <= total)) || why+=("доля $share% меньше 90%")
     if ((${#why[@]} == 0)); then
-        VERDICT+=("- $MEMORY: да — $done_gens поколений без отказа, доля $share%")
+        VERDICT+=("- $MEMORY, выдержка $wait с: да — $done_gens поколений без отказа, доля $share%")
+        PASSED+=("$wait")
     else
         local reasons
         reasons=$(printf '%s; ' "${why[@]}")
-        VERDICT+=("- $MEMORY: нет — ${reasons%; }")
+        VERDICT+=("- $MEMORY, выдержка $wait с: нет — ${reasons%; }")
     fi
-    [[ -n $failure ]] || LAST_BASE=$base
+    if [[ -n $failure ]]; then
+        settle
+    else
+        LAST_BASE=$base
+    fi
 }
 
 pin() {
-    local other out start t cached last='' changed=0
+    local other out start t state on=''
     say ""
     say "### Pin базовой точки (A-23)"
     other=$(vx node list --json | jq -r --arg on "$ON" '[.members[] | select(.kind == "worker" and .name != $on)][0].name // ""')
@@ -257,27 +287,33 @@ pin() {
     out=$(vx point pin "$LAST_BASE" --on "$other" --json)
     say "Ответ vx point pin за $(($(now_ms) - start)) мс:"
     block "$out"
-    head_row "с от Pin" "diskCached на $other"
+    # pinned.on — воркеры, у которых точка уже вся на своём диске.
     while :; do
-        t=$((($(now_ms) - start) / 1000))
-        cached=$(vx node list --json | jq -r --arg on "$other" '.members[] | select(.name == $on) | .diskCached')
-        row "$t" "$cached"
-        [[ $cached == "$last" ]] || changed=$t last=$cached
-        ((t < EXP1_OBSERVE)) || break
+        state=$(vx point get "$LAST_BASE" --json)
+        t=$(($(now_ms) - start))
+        on=$(jq -r --arg on "$other" 'any(.pinned.on[]?; . == $on)' <<<"$state")
+        [[ $on != true ]] || break
+        ((t < EXP1_PIN_TIMEOUT * 1000)) || break
         sleep 1
     done
-    say ""
-    say "diskCached последний раз менялся на $changed-й секунде (что это конец закрепления — догадка)."
+    if [[ $on == true ]]; then
+        say "**Закреплено на $other за $t мс**."
+    else
+        say "**Не закончено за $EXP1_PIN_TIMEOUT с**, waiting: $(jq -r '.pinned.waiting // "-"' <<<"$state")"
+    fi
+    say "pinned: $(jq -c '.pinned // "-"' <<<"$state")"
 }
 
 # Фоновый процесс не слышит Ctrl-C: снимаем сами, и только свой.
 events_stop() { [[ -z $EVENTS_PID ]] || kill "$EVENTS_PID" 2>/dev/null || true; }
 
 series() {
-    local machine start
+    local machine start wait
     MEMORY=$1
     say ""
     say "## Память $MEMORY"
+    # Снятые точки место в пуле могут и не вернуть, поэтому считаем все эпохи серии.
+    pool_has $((EXP1_CHAIN_LIMIT + EXP1_CONCURRENT + 1 + ${#WAITS[@]} * (1 + EXP1_GENERATIONS * EXP1_EPOCHS)))
     start=$(now_ms)
     machine=$(redis_up "$MEMORY" "$NET" "$PLACE")
     MACHINE=$(jq -r .id <<<"$machine")
@@ -287,9 +323,20 @@ series() {
     EVENTS_PID=$!
     wait_load
     say "Машина $MACHINE на $ON, диск $DISK; от создания диска до идущей записи $(($(now_ms) - start)) мс."
+    say "Пауза гостя до первого снимка (фон: старт Redis и нагрузки): $(pause_ms) мс."
     chain
     concurrent
-    generations
+    LAST_BASE='' PASSED=()
+    for wait in "${WAITS[@]}"; do
+        [[ -z $LAST_BASE ]] || settle
+        LAST_BASE=''
+        generations "$wait"
+    done
+    if ((${#PASSED[@]})); then
+        VERDICT+=("- $MEMORY: да (выдержки, с: ${PASSED[*]})")
+    else
+        VERDICT+=("- $MEMORY: нет")
+    fi
     pin
     say ""
     say "Нагрузка в конце: всего команд Redis $(load_count || echo '?')."
@@ -298,7 +345,10 @@ series() {
     EVENTS_PID=''
     say "События кластера о машине:"
     block "$(<"$OWNED/events")"
+    # Место серии освобождаем до следующей: точки, машину и её диск.
+    settle
     machine_drop "$MACHINE"
+    vx disk remove "$DISK" --json >/dev/null
 }
 
 need_cmd awk
@@ -308,10 +358,11 @@ PLACE=''
 [[ ${LAZARUS_LAYOUT:-} != cluster ]] || PLACE=worker-1
 result_start exp-1
 machine_init
-LAYERS_ERROR='' VERDICT=() MEASURE_MS=0 LAST_BASE='' EVENTS_PID=''
+read -ra WAITS <<<"$EXP1_MERGE_WAIT"
+LAYERS_ERROR='' VERDICT=() PASSED=() MEASURE_MS=0 LAST_BASE='' EVENTS_PID=''
 result_cleanup events_stop
 say "Параметры: память $EXP1_MEMORY; подряд $EXP1_CHAIN_LIMIT; поколений $EXP1_GENERATIONS по $EXP1_EPOCHS, полная каждое \
-$EXP1_FULL_EVERY-е; период эпохи $EXP1_EPOCH_MS мс; ожидание слияния $EXP1_MERGE_WAIT с; срок готовности \
+$EXP1_FULL_EVERY-е; период эпохи $EXP1_EPOCH_MS мс; выдержки в окне $EXP1_MERGE_WAIT с; срок готовности \
 $EXP1_READY_TIMEOUT с; образ $REDIS_IMAGE."
 say "Как мерили: «до готовности» — от вызова Capture до конца vx point wait с машины оператора; «пауза» — самый большой \
 разрыв тиканья внутри гостя дольше 30 мс (что гостевые часы идут во время паузы — догадка); пул — байты из vx cluster pool."

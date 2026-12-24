@@ -10,7 +10,7 @@ REDIS_IMAGE=${LAZARUS_REDIS_IMAGE:-docker.io/library/redis:7.4}
 machine_init() {
     need VIRTAX_API VIRTAX_API_KEY
     need_cmd vx jq timeout
-    OWNED=$(mktemp -d)
+    OWNED=$(mktemp -d) # рабочая папка прогона: диск-шаблон и последняя ошибка vx
     RUN_LABEL=lazarus-run=$(date -u +%Y%m%d%H%M%S)-$$
     MADE=(--label "$RUN_LABEL" --json)
     result_cleanup machine_cleanup
@@ -18,25 +18,36 @@ machine_init() {
 
 now_ms() { date +%s%3N; }
 
-own() { printf '%s\n' "$2" >>"$OWNED/$1"; }
-owned() { cat "$OWNED/$1" 2>/dev/null || true; }
-# make ВИД КОМАНДА… — vx, создающий объект: запоминает id и печатает ответ.
+# make КОМАНДА… — vx, создающий объект; печатает ответ и падает, если в нём нет id.
 make() {
-    local kind=$1 out id
-    shift
+    local out
     out=$(vx "$@")
-    id=$(jq -er .id <<<"$out")
-    own "$kind" "$id"
+    jq -e .id <<<"$out" >/dev/null
     printf '%s\n' "$out"
 }
 
-net_create() { make network network create --name lazarus "${MADE[@]}" | jq -r .id; }
+# worker_node ИМЯ_ВОРКЕРА — узел из списка стенда (для ssh_node), на котором он работает.
+worker_node() {
+    if [[ $LAZARUS_LAYOUT == single ]]; then echo control; else echo "${1/-/}"; fi
+}
+
+# pool_has ЭПОХ — в пуле свободно не меньше ЭПОХ × 64 МиБ (машина с одним диском, A-37), иначе die с обоими числами.
+# handed — выданное воркеру впрок, а не занятое: ему доступны остаток выданного и ещё не выданное, минус reserve.
+# Воркер машины заранее неизвестен, поэтому берётся наименьшее по воркерам.
+pool_has() {
+    local free want=$(($1 * 64))
+    free=$(vx cluster pool --json | jq -er '.reserve as $r | [.volumes[] | (.size - .handed) as $rest |
+        [.by[] | .handed - .used + $rest] | min // $rest] | add - $r | . / 1048576 | floor')
+    ((free >= want)) || die "в пуле свободно $free МиБ, а на $1 эпох нужно $want МиБ"
+}
+
+net_create() { make network create --name lazarus "${MADE[@]}" | jq -r .id; }
 
 # Диск из образа Redis, один на прогон; машины берут его копии.
 disk_template() {
     local id
     if [[ ! -s $OWNED/template ]]; then
-        id=$(make disk disk from-image "$REDIS_IMAGE" "${MADE[@]}" | jq -r .id)
+        id=$(make disk from-image "$REDIS_IMAGE" "${MADE[@]}" | jq -r .id)
         timeout --foreground 600 vx disk wait "$id" --json >/dev/null || die "диск из $REDIS_IMAGE не готов за 600 с"
         echo "$id" >"$OWNED/template"
     fi
@@ -45,7 +56,7 @@ disk_template() {
 
 disk_copy() {
     local id
-    id=$(make disk disk copy "$1" "${MADE[@]}" | jq -r .id)
+    id=$(make disk copy "$1" "${MADE[@]}" | jq -r .id)
     timeout --foreground 600 vx disk wait "$id" --json >/dev/null || die "копия диска $1 не готова за 600 с"
     echo "$id"
 }
@@ -71,7 +82,7 @@ until redis-cli ping >/dev/null 2>&1; do sleep 0.1; done
 (p=\$(date +%s%N); while sleep 0.01; do n=\$(date +%s%N); g=\$((n - p)); p=\$n
 [ \$g -le 30000000 ] || redis-cli rpush lazarus:gaps \$g >/dev/null; done) &
 exec redis-benchmark -q -t set -r $((half * 128)) -d 4096 -n 2000000000 -c 4 >/dev/null"
-    make machine machine create "$disk" --name lazarus-redis --cpus 1 --memory "$memory" \
+    make machine create "$disk" --name lazarus-redis --cpus 1 --memory "$memory" \
         --net "eth0=$net${ip:+:$ip}" ${on:+--on "$on"} --command sh --wait "${MADE[@]}" -- -c "$script"
 }
 
@@ -88,7 +99,7 @@ redis_from_point() {
         args+=(--net "$name=$net:${ip:-$address}")
     done < <(jq -r '.shape.devices[] | select(.kind == "net") | "\(.name) \(.network) \(.address)"' <<<"$shape")
     [[ -n $boot ]] || die "у точки $point нет диска boot"
-    make machine machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait "${MADE[@]}"
+    make machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait "${MADE[@]}"
 }
 
 # guest МАШИНА КОМАНДА — sh -c внутри машины.
@@ -110,7 +121,6 @@ capture_start() {
     CAPTURE_ID='' CAPTURE_ERROR='' READY_MS=- CAPTURE_STATE=pending
     if out=$(vx machine capture "$1" "${MADE[@]}" 2>"$OWNED/err"); then
         CAPTURE_ID=$(jq -er .id <<<"$out")
-        own point "$CAPTURE_ID"
     else
         CAPTURE_STATE=refused CAPTURE_ERROR=$(<"$OWNED/err")
     fi
@@ -131,25 +141,47 @@ capture_wait() {
 point_drop() { vx point remove "$1" --json >/dev/null; }
 
 # port_open МАШИНА ПОРТ — публичный порт из диапазона ports на eth0; печатает ответ vx.
-port_open() { make port port allocate ports tcp --name lazarus --to "$1:eth0:$2" "${MADE[@]}"; }
+port_open() { make port allocate ports tcp --name lazarus --to "$1:eth0:$2" "${MADE[@]}"; }
 
+# Метка lazarus.protect=off говорит контроллеру, что остановка нарочная (ADR-0021). --label заменяет все метки сразу,
+# поэтому метка прогона названа рядом.
 machine_drop() {
-    vx machine stop "$1" --force --json >/dev/null &&
+    vx machine update "$1" --label "$RUN_LABEL" --label lazarus.protect=off --json >/dev/null &&
+        vx machine stop "$1" --force --json >/dev/null &&
         timeout --foreground 120 vx machine wait "$1" stopped --json >/dev/null &&
         vx machine remove "$1" --json >/dev/null
 }
 
-# Машины и точки ищем по метке (ответ на создание мог не дойти), остальное — по запомненным id.
+# labelled ВИД — id объектов этого вида с меткой прогона. В ответе списка берётся его единственный массив: ключи списков
+# дисков, сетей и портов не сняты.
+labelled() {
+    local out
+    out=$(vx "$1" list --label "$RUN_LABEL" --json) &&
+        jq -r '[.[] | arrays] | if length == 1 then .[0][].id else error("в ответе не один список") end' <<<"$out"
+}
+
+# Всё своё ищем по метке: ответ на создание мог не дойти, а failover — завести новую машину и диски. Поэтому кругами,
+# пока что-то находится. Не удалилось или уже пропало — не ошибка круга: решает то, что осталось в списках.
 machine_cleanup() {
-    local id list failed=0
-    for id in $(owned port); do vx port release "$id" --json >/dev/null || failed=1; done
-    list=$(vx machine list --label "$RUN_LABEL" --json) || failed=1
-    for id in $(jq -r '.machines[]?.id' <<<"$list"); do machine_drop "$id" || failed=1; done
-    list=$(vx point list --label "$RUN_LABEL" --json) || failed=1
-    for id in $(jq -r '.points[]?.id' <<<"$list"); do point_drop "$id" || failed=1; done
-    for id in $(owned disk); do vx disk remove "$id" --json >/dev/null || failed=1; done
-    for id in $(owned network); do vx network remove "$id" --json >/dev/null || failed=1; done
+    local round kind id ids left
+    for ((round = 1; round <= 6; round++)); do
+        left=''
+        for kind in port machine point disk network; do
+            ids=$(labelled "$kind") || { left+=" $kind: список не получен;"; continue; }
+            for id in $ids; do
+                left+=" $id"
+                ((round < 6)) || continue # последний круг только проверяет
+                case $kind in
+                    port) vx port release "$id" --json >/dev/null || true ;;
+                    machine) machine_drop "$id" || true ;;
+                    *) vx "$kind" remove "$id" --json >/dev/null || true ;;
+                esac
+            done
+        done
+        [[ -n $left ]] || break
+        ((round == 6)) || sleep 2
+    done
     rm -rf "$OWNED"
-    ((failed == 0)) || die "не всё убрано, метка прогона $RUN_LABEL"
+    [[ -z $left ]] || die "не всё убрано, метка прогона $RUN_LABEL; осталось:$left"
     echo "убрано всё с меткой $RUN_LABEL"
 }
