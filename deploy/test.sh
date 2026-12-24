@@ -246,3 +246,4 @@ out=$(up_stubbed)
 [[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"
 
 "$ROOT/deploy/test-exp-1.sh"
+"$ROOT/deploy/test-exp-3.sh"
