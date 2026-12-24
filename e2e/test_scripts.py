@@ -82,6 +82,7 @@ class Stand:
         cold=False,
         lossy=False,
         slow=False,
+        mute=False,
     ):
         self.ahead, self.spoil, self.leak, self.broken = ahead, spoil, leak, broken
         self.windows, self.pool, self.on, self.refused, self.shut = windows, pool, on or {}, refused, shut
@@ -94,8 +95,9 @@ class Stand:
         self.wire, self.wire_stop, self.clients, self.reader = None, threading.Event(), [], None
         self.wrong, self.script = [], None
         self.third = third or {}  # каким выйдет третий failover: ключи Run.failover
-        self.cold, self.lossy, self.slow = cold, lossy, slow
+        self.cold, self.lossy, self.slow, self.mute = cold, lossy, slow, mute
         self.unit, self.machine, self.worker, self.down = "mch_1", "mch_1", "worker-1", set()
+        self.linked = 0  # когда вернувшийся воркер подключится к контроллеру: позже, чем оживёт
         self.faults, self.seen = [], 0  # какие были отказы; на какой эпохе скрипт последний раз смотрел на машину
 
     def sleep(self, us):
@@ -176,21 +178,22 @@ class Stand:
     def disconnect(self):
         """Оборвались все соединения: нагрузка печатает сводку и кончает сама."""
         self.broken = True
-        for client in self.clients:
+        for client in list(self.clients):
             client.connection.shutdown(socket.SHUT_RD)
 
     def fault(self, call, what, target):
         """Отказ и всё, что сделал бы после него контроллер."""
         if what == "meta":
-            return None
+            return
         if what == "back":
             self.down.remove(target)
-            return None
+            self.linked = self.run.now + 3 * SECOND
+            return
         node = target if what == "reboot" else self.worker.replace("-", "")
         spare = "worker1" if self.worker == "worker-2" else "worker2"
         if target != (node if what == "reboot" else self.machine) or node != self.worker.replace("-", ""):
             self.wrong.append(f"уронили не то: {what} {target}")
-        if self.down:
+        if self.down or self.run.now < self.linked:
             self.wrong.append("отказ, когда поднимать негде")
         if self.run.last < self.seen + 2:
             self.wrong.append("точка может быть старше последней строки identity")
@@ -253,7 +256,12 @@ class Stand:
             standby = next(name for name in workers if name != self.worker)
             mine |= {"machine": self.machine, "worker": self.worker, "standby": standby}
             answer["workers"] = [
-                {"name": name, "alive": node not in self.down, "linked": node not in self.down, "silent_ms": 1}
+                {
+                    "name": name,
+                    "alive": node not in self.down,
+                    "linked": node not in self.down and (name == self.worker or self.run.now >= self.linked),
+                    "silent_ms": 1,
+                }
                 for name, node in workers.items()
             ]
             mine["counters"]["windows"] = self.closed()
@@ -282,6 +290,8 @@ class Stand:
         elif verb in ("remove", "release"):
             del self.live[rest[0]]
         elif (what, verb) == ("node", "list"):
+            if self.mute:
+                return 7
             health = "dead" if self.slow else "alive"
             call.out(json.dumps({"members": [{"name": name, "health": health} for name in ("worker-1", "worker-2")]}))
         elif verb == "list":
@@ -301,6 +311,9 @@ class Stand:
         elif (what, verb) == ("machine", "call"):
             return int(self.run.now < self.back)
         elif (what, verb) == ("machine", "exec"):
+            if rest[0] != self.machine:
+                call.say("2", f"error: no machine {rest[0]}")
+                return 3
             return self.guest(call, rest[-1])
         elif verb != "wait":
             return self.unknown(call, "vx", line)
@@ -439,6 +452,10 @@ class Scripts(unittest.TestCase):
             """Контроллер перезапустили руками: журнал кончается другим запуском."""
             stand.run.put(run="r2", alarm={"text": "x", "raised": True}).log[-1]["at"] = 1
 
+        def late(stand):
+            if len(stand.faults) == 4:
+                stand.disconnect()
+
         for why, want, stand in [
             ("failover: 5 из 5", 0, Stand()),
             ("отчёт по папке прогона", 1, Stand(lossy=True)),
@@ -446,6 +463,7 @@ class Scripts(unittest.TestCase):
             ("boot_id сменился: b1 → b2", 1, Stand(cold=True)),
             ("контроллер перезапускался", 1, Stand(on={"events": human})),
             ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect})),
+            ("закрылись все её соединения", 1, Stand(on={"reboot worker1": late})),
         ]:
             with self.subTest(why):
                 code, out = self.play("ac-4.sh", stand, LAZARUS_DEMO_IMAGE="registry.invalid/lazarus-demo:t")
@@ -460,6 +478,7 @@ class Scripts(unittest.TestCase):
         self.assertEqual(kinds, ["vmm", "reboot-fast"], "отчёт считает их соединения отдельно от критерия")
         for why, want, stand in [
             ("увеличь его на время прогона", 1, Stand(slow=True)),
+            ("неизвестно, счёл ли кластер воркер мёртвым", 1, Stand(mute=True)),
             ("отчёт по папке прогона", 1, Stand(lossy=True)),
             ("boot_id сменился", 1, Stand(cold=True)),
         ]:
