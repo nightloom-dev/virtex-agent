@@ -245,4 +245,5 @@ clean "${values[@]}" LAZARUS_LAYOUT=cluster LAZARUS_INGRESS_AT=192.0.2.10 "$copy
 out=$(up_stubbed)
 [[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"
 
+"$ROOT/deploy/test-faults.sh"
 "$ROOT/deploy/test-exp-1.sh"
