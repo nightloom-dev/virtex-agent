@@ -555,6 +555,56 @@ class Chain(unittest.TestCase):
         self.assertEqual(seen(run), [(3, True), (0, True)], "PROMOTED окна не закрывает, его закрывает WindowClosed")
 
 
+def lives(count=5, at=None, **spoiled):
+    """Строки identity: до первого отказа и после каждого, воркеры чередуются. Строка at испорчена."""
+    rows = [
+        {
+            "machine": f"mch_{n}",
+            "worker": f"worker-{n % 2 + 1}",
+            "address": "192.0.2.7",
+            "boot_id": "b1",
+            "uptime": 40.5 + 90 * n,
+            "pid": "7",
+            "started": "1325",
+        }
+        for n in range(count + 1)
+    ]
+    if at is not None:
+        rows[at] |= spoiled
+    return rows
+
+
+class Same(unittest.TestCase):
+    def judge(self, rows, count=5, moved=True):
+        r = v.Report()
+        v.same(rows, count, moved, r)
+        return r.bad
+
+    def test_whole_and_broken(self):
+        self.assertEqual(self.judge(lives()), [])
+        for name, broken in {
+            "машина загрузилась заново": {"boot_id": "b2"},
+            "Redis перезапустился": {"started": "9000"},
+            "другой процесс": {"pid": "8"},
+            "другой адрес": {"address": "192.0.2.8"},
+            "uptime отступил": {"uptime": 40.5},
+            "машину не заменили": {"machine": "mch_2"},
+            "воркер прежний": {"worker": "worker-1"},
+        }.items():
+            with self.subTest(name):
+                self.assertTrue(self.judge(lives(at=3, **broken)))
+
+    def test_same_worker_is_fine_when_only_the_machine_died(self):
+        rows = [{**row, "worker": "worker-0"} for row in lives(count=1)]
+        self.assertEqual(self.judge(rows, count=1, moved=False), [])
+
+    def test_no_data_is_no_verdict(self):
+        nobody = [{**row, "pid": ""} for row in lives()]
+        for name, rows in {"пусто": [], "мало": lives(4), "лишняя": lives(6), "Redis не найден": nobody}.items():
+            with self.subTest(name), self.assertRaises(v.Broken):
+                self.judge(rows)
+
+
 class Files(unittest.TestCase):
     """Те же вердикты через командную строку: файлы, ключи, код выхода."""
 
@@ -580,6 +630,18 @@ class Files(unittest.TestCase):
         again = "\n".join([journal, *Run().put(run="r2", alarm={"text": "x", "raised": True}).lines()])
         self.assertEqual(self.call("chain", "log", "--count", "5", log=again)[0], 1, "контроллер перезапускался")
         self.assertEqual(self.call("chain", "log", "--count", "5", "--runs", "2", log=again)[0], 0)
+        for rows, extra, want in [
+            (lives(), ["--moved"], 0),
+            (lives(at=2, worker="worker-2"), ["--moved"], 1),
+            (lives(at=2, worker="worker-2"), [], 0),
+            (lives(at=5, boot_id="b2"), [], 1),
+            ([], [], 1),
+        ]:
+            with self.subTest(rows=len(rows), extra=extra):
+                same = "\n".join(json.dumps(row) for row in rows)
+                argv = ["chain", "log", "--count", "5", "--same", "same", *extra]
+                code, out = self.call(*argv, log=journal, same=same)
+                self.assertEqual(code, want, out)
 
     def test_ac5(self):
         journal, answer = "\n".join(generations().lines()), status()

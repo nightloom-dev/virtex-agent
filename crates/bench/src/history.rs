@@ -1,5 +1,6 @@
 //! Формат истории: одна строка JSON на операцию. Времена — часы bench, микросекунды.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Операция и то, что записано или прочитано. Записанные значения в пределах ключа не повторяются.
@@ -48,6 +49,11 @@ pub struct Record {
 
 /// Разбор файла истории. Битая строка, в том числе оборванная последняя, — ошибка, а не пропуск.
 pub fn parse(text: &str) -> Result<Vec<Record>, String> {
+    jsonl(text)
+}
+
+/// То же для любого построчного JSON прогона.
+pub fn jsonl<T: DeserializeOwned>(text: &str) -> Result<Vec<T>, String> {
     text.lines()
         .enumerate()
         .map(|(n, line)| serde_json::from_str(line).map_err(|e| format!("строка {}: {e}", n + 1)))

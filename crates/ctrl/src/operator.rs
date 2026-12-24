@@ -41,7 +41,8 @@ impl operator_server::Operator for Operator {
         let ProtectRequest { machine, standby } = request.into_inner();
         let answered = self.fleet.protect(&machine, &standby).recv().await;
         answered.unwrap_or_else(|| Err(Status::failed_precondition("защита закончилась, причина — в журнале")))?;
-        Ok(Response::new(ProtectAnswer { unit: self.fleet.journal().unit(&machine) }))
+        let unit = self.fleet.journal().units(&machine).into_iter().next();
+        Ok(Response::new(ProtectAnswer { unit }))
     }
 
     async fn status(&self, request: Request<UnitsRequest>) -> Result<Response<UnitsAnswer>, Status> {

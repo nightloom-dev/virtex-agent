@@ -41,6 +41,8 @@ pub struct Violation {
     pub lost: bool,
     /// Объясняется отказом внутри окна компактификации.
     pub in_window: bool,
+    /// Потеря в главной строке только из-за ошибки часов: среди возможных виновников есть неясный и нет точно внеоконного.
+    pub unclear: bool,
 }
 
 /// Где отказ относительно окон. `Inside` и `Outside` — только если это верно при любой ошибке часов.
@@ -139,10 +141,9 @@ impl Failures<'_> {
         }
     }
 
-    /// Потерю между `alive` и `gone` извиняют, только если все возможные виновники — в окнах.
-    fn excused(&self, alive: i64, gone: i64) -> bool {
-        let mut suspects = self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone).peekable();
-        suspects.peek().is_some() && suspects.all(|f| self.class(*f) == Class::Inside)
+    /// Классы отказов, которые могли вызвать потерю между `alive` и `gone`.
+    fn suspects(&self, alive: i64, gone: i64) -> Vec<Class> {
+        self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone).map(|f| self.class(*f)).collect()
     }
 }
 
@@ -203,7 +204,15 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
 }
 
 fn violation(kind: Kind, key: &str, value: &str) -> Violation {
-    Violation { kind, key: key.into(), value: value.into(), acked: false, lost: false, in_window: false }
+    Violation {
+        kind,
+        key: key.into(),
+        value: value.into(),
+        acked: false,
+        lost: false,
+        in_window: false,
+        unclear: false,
+    }
 }
 
 fn check_sum(key: &str, ops: &[&Record], failures: Failures, report: &mut Report) -> Result<(), String> {
@@ -357,9 +366,14 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         // Раз больше не возвращалось, по каждому из этих чтений запись была ещё цела.
         let from = own.iter().chain(&alive).map(|r| r.call).fold(w.call, i64::max);
         let from = if list { from } else { newer_before(first_lack, from, &writes, &kept, w) };
-        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && failures.excused(from, gone);
+        let suspects = failures.suspects(from, gone);
+        // Потерю извиняют, только если все возможные виновники — в окнах.
+        let inside = !suspects.is_empty() && suspects.iter().all(|c| *c == Class::Inside);
+        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && inside;
         let found = named(kind, v);
-        report.violations.push(Violation { lost: found.acked && !returned, in_window, ..found });
+        let lost = found.acked && !returned;
+        let unclear = lost && !in_window && suspects.contains(&Class::Unclear) && !suspects.contains(&Class::Outside);
+        report.violations.push(Violation { lost, in_window, unclear, ..found });
     }
 
     if list && let Some(value) = disorder(&writes, &kept, &missing) {
