@@ -133,32 +133,22 @@ impl Load {
         while !*stop.borrow() {
             number += 1;
             let write = !number.is_multiple_of(TOTAL_EVERY);
-            let (key, op, outcome, broken, waited, call) = if write {
+            let (key, op, outcome, broken, at) = if write {
                 transfers += 1;
                 let value = format!("c{}-{transfers}", me.client);
                 let from = fastrand::u32(1..=accounts);
                 let to = (from - 1 + fastrand::u32(1..accounts)) % accounts + 1;
                 let command = transfer(&session.pg, &value, from, to, fastrand::u32(1..=10));
-                let Waited { reply, call_us, took_us } = run::wait_reply(&self.history, &mut me, &stop, command).await;
+                let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, command).await;
                 let (outcome, broken) = self.outcome(reply.map(|r| r.map_err(anyhow::Error::from)));
-                (JOURNAL, Op::Append(value), outcome, broken, took_us, call_us)
+                (JOURNAL, Op::Append(value), outcome, broken, at)
             } else {
-                let Waited { reply, call_us, took_us } =
-                    run::wait_reply(&self.history, &mut me, &stop, total(&session.pg)).await;
+                let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, total(&session.pg)).await;
                 let sum = reply.as_ref().and_then(|r| r.as_ref().ok().copied()).unwrap_or_default();
                 let (outcome, broken) = self.outcome(reply.map(|r| r.map(drop)));
-                (ACCOUNTS, Op::Total(sum), outcome, broken, took_us, call_us)
+                (ACCOUNTS, Op::Total(sum), outcome, broken, at)
             };
-            self.history.write(me.client, 1, op, key, call, outcome)?;
-            if outcome == Outcome::Ok {
-                me.acked += u64::from(write);
-                me.latencies.push(waited);
-            }
-            if let Some(why) = broken {
-                self.history.close(&mut me, why)?;
-                break;
-            }
-            if outcome == Outcome::Unknown {
+            if self.history.done(&mut me, op, key, at, outcome, broken)? {
                 break;
             }
             if self.args.live.pause_ms > 0 {
@@ -225,7 +215,7 @@ pub async fn run(args: Args) -> Result<()> {
     let load = Arc::new(Load { args, config, history, refused: Mutex::default() });
     timeout(CONNECT, load.fund()).await.context("таблицы не заведены в срок")?.context("таблицы не заведены")?;
 
-    let mut summary = run::launch(
+    let summary = run::launch(
         &load.history,
         &load.args.live,
         signals,
@@ -236,8 +226,6 @@ pub async fn run(args: Args) -> Result<()> {
         },
     )
     .await?;
-    summary.unread = load.read_back().await.context("итоговая сверка")?;
-    summary.refused = std::mem::take(&mut *load.refused.lock().expect("отказы сервера"));
-    println!("{}", serde_json::to_string(&summary)?);
-    Ok(())
+    let unread = load.read_back().await.context("итоговая сверка")?;
+    run::print(summary, unread, &load.refused)
 }
