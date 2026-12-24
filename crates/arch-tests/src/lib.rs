@@ -20,10 +20,12 @@ mod tests {
 
     /// Крейт воркспейса -> его прямые зависимости этих видов.
     fn graph(edges: &str) -> Graph {
-        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
+        // Путь — при запуске, а не env!: с общим target тест, собранный в другой копии репозитория, проверял бы её граф.
+        let here = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR: запускать через cargo test");
+        let manifest = format!("{here}/../../Cargo.toml");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
-            .args(["tree", "--workspace", "--manifest-path", manifest, "--depth", "1", "--prefix", "depth"])
+            .args(["tree", "--workspace", "--manifest-path", &manifest, "--depth", "1", "--prefix", "depth"])
             .args(["--edges", edges, "--target", "all", "--format", "{p}"])
             .output()
             .expect("cargo tree");
