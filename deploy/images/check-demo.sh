@@ -5,24 +5,22 @@
 . "$(dirname "$0")/../run/lib.sh"
 
 need LAZARUS_DEMO_IMAGE
-need_cmd docker ssh ssh-keygen tar
+need_cmd docker jq ssh ssh-keygen tar
 
 work=$(mktemp -d)
 box=lazarus-check-demo-$$
 trap 'docker rm -f "$box" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
-mkdir "$work/image" "$work/names"
+mkdir "$work/image"
 docker save "$LAZARUS_DEMO_IMAGE" | tar -x -C "$work/image"
-layers=0
-for blob in "$work"/image/blobs/sha256/*; do
-    # Среди блобов есть и JSON: слои — те, что читаются как tar.
-    tar -tf "$blob" >"$work/names/list" 2>/dev/null || continue
-    layers=$((layers + 1))
-    if grep -E 'ssh_host_|authorized_keys|ssl-cert-snakeoil\.key|PG_VERSION' "$work/names/list" >&2; then
+jq -r '.[].Layers[]' "$work/image/manifest.json" >"$work/layers"
+[[ -s $work/layers ]] || die "не нашёл слоёв образа"
+while read -r layer; do
+    tar -tf "$work/image/$layer" >"$work/names" || die "слой образа не прочитан: $layer"
+    if grep -E 'ssh_host_|authorized_keys|ssl-cert-snakeoil\.key|PG_VERSION' "$work/names" >&2; then
         die "в слое образа остались ключи или база"
     fi
-done
-((layers > 0)) || die "не нашёл слоёв образа"
+done <"$work/layers"
 # shellcheck disable=SC2016
 if docker run --rm "$LAZARUS_DEMO_IMAGE" grep -E '^[^:]*:\$' /etc/shadow; then die "в образе есть хеш пароля"; fi
 

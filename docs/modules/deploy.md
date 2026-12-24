@@ -6,8 +6,8 @@
 
 ## Назначение
 
-Всё, что превращает чистые серверы в работающий стенд: установка virtax, образы `lazarus-guest` и `lazarus-host`,
-`cluster.toml`, Terraform, запуск demo, bench, chaos и экспериментов.
+Всё, что превращает чистые серверы в работающий стенд: установка virtax, образы `lazarus-guest`, `lazarus-host` и
+`lazarus-demo`, `cluster.toml`, Terraform, запуск demo, bench, chaos и экспериментов.
 
 ## Публичный API
 
@@ -103,5 +103,5 @@
   пароля), Postgres с PGDATA в `/run` (5432, пользователь `postgres`), sshd только по ключу (22), vim. Окружение:
   `LAZARUS_DEMO_PASSWORD`, `LAZARUS_SSH_KEY`. `just check-images` проверяет его в docker, до и после перезапуска.
 - `just publish` — `docker push` всех трёх образов; сборка сама ничего не отправляет.
-- На virtax эти образы не запускались. Догадки: команда образа и переменные окружения машины доходят до `start.sh`,
-  а в tmpfs `/run` хватает места под базу.
+- На стенде эти образы не запускались. `lazarus-demo` один раз запущен *в эмуляции*, машина с 1 ГиБ: команда образа и
+  переменные окружения машины доходят до `start.sh`, места в tmpfs `/run` базе хватает.

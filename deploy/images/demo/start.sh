@@ -27,7 +27,8 @@ done
 setpriv --reuid=redis --regid=redis --init-groups \
     redis-server --save "" --appendonly no --protected-mode no --dir /tmp &
 
-# PGDATA на tmpfs (SPEC §4.4): память защищена точкой, а дисковая цепочка не растёт.
+# PGDATA на tmpfs (SPEC §4.4): база живёт в памяти машины, и хранит её точка. Слой диску каждый Capture добавляет всё
+# равно (A-37), но данных базы в нём нет.
 pg=/usr/lib/postgresql/16/bin
 data=/run/postgresql/data
 if [[ ! -s $data/PG_VERSION ]]; then
