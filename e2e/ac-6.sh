@@ -7,6 +7,7 @@
 . "$ROOT/deploy/run/faults.sh"
 
 # Перезагрузка быстрее dead_after: кластер считает воркер живым и сам запускает машину с диска, с новым boot_id.
+# shellcheck disable=SC2317 # её зовёт failover
 reboot_fast() { fault_reboot "$1" | jq -c '.kind = "reboot-fast"'; }
 # health_follow ВОРКЕР — в $RUN/health раз в секунду: живым ли его считает кластер. Кончает вместе со скриптом.
 health_follow() {
