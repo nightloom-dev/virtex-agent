@@ -238,8 +238,104 @@ fn dead_node_and_reboot_lead_to_fencing() {
     // Новый boot_id в Status после Capture: точка не становится E_last.
     let mut m = waiting_capture();
     m.handle(ms(0), ready(2, "p2"));
-    assert_eq!(m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into() }), []);
+    assert_eq!(m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into() }), [fence(TERM + 1, 1, "base")]);
     assert_eq!((m.state(), m.e_last(), m.deadline()), (State::Fencing, Some((1, &point("base"))), None));
+}
+
+fn fence(term: u64, epoch: u64, name: &str) -> Action {
+    Action::Fence { term, epoch, point: point(name) }
+}
+fn restore(term: u64, epoch: u64, name: &str) -> Action {
+    Action::Restore { term, epoch, point: point(name) }
+}
+fn restored() -> Event {
+    Event::Restored { boot_id: boot() }
+}
+
+/// PROTECTED с `E_last` эпохи 2 и базовой `base`.
+fn with_last() -> Machine {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    confirm(&mut m, 2, "p2");
+    m.handle(ms(0), Event::Released { epoch: 2 });
+    m
+}
+
+#[test]
+fn failover_takes_a_new_term_and_hears_nothing_about_the_old_machine() {
+    let mut m = with_last();
+    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence(TERM + 1, 2, "p2")]);
+    assert_eq!(m.term(), TERM + 1);
+    let old = [
+        dirty(),
+        Event::Dirty { boot_id: "boot-2".into() },
+        sealed(3, 1),
+        ready(3, "late"),
+        Event::NodeDead,
+        Event::HeartbeatLost,
+        Event::HeartbeatBack,
+        restored(),
+    ];
+    for (state, action) in [(State::Fencing, fence(TERM + 1, 2, "p2")), (State::Restoring, restore(TERM + 1, 2, "p2"))]
+    {
+        for event in old.iter().filter(|event| state == State::Fencing || **event != restored()) {
+            assert_eq!(m.handle(ms(0), event.clone()), [], "{event:?}");
+        }
+        assert_eq!((m.state(), m.term(), m.e_last()), (state, TERM + 1, Some((2, &point("p2")))));
+        assert_eq!(m.deadline(), None);
+        // Отказ действия — повтор после паузы.
+        assert_eq!(m.handle(ms(100), Event::Failed(action.clone())), []);
+        assert_eq!(m.handle(ms(200), Event::Tick), [action]);
+        if state == State::Fencing {
+            assert_eq!(m.handle(ms(200), Event::Fenced), [restore(TERM + 1, 2, "p2")]);
+        }
+    }
+    let next = Action::Seal { term: TERM + 1, epoch: 3 };
+    assert_eq!(m.handle(ms(200), restored()), [next]);
+    assert_eq!((m.state(), m.e_last()), (State::Arming, Some((2, &point("p2")))));
+}
+
+#[test]
+fn until_the_new_base_point_a_loss_raises_from_the_same_e_last() {
+    let mut m = with_last();
+    m.handle(ms(0), Event::NodeDead);
+    m.handle(ms(0), Event::Fenced);
+    m.handle(ms(0), restored());
+    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence(TERM + 2, 2, "p2")]);
+    m.handle(ms(0), Event::Fenced);
+    m.handle(ms(0), restored());
+
+    // Новая базовая подтверждена и выпущена — прежняя E_last удаляется обычным путём (A-21).
+    let term = TERM + 2;
+    assert_eq!(m.handle(ms(0), sealed(3, 0)), [Action::Capture { term, epoch: 3 }]);
+    m.handle(ms(0), ready(3, "new"));
+    assert_eq!(m.handle(ms(0), status(3)), [Action::Release { term, epoch: 3, run: run() }]);
+    assert_eq!(m.handle(ms(0), Event::Released { epoch: 3 }), [Action::RemovePoint(point("p2"))]);
+    assert_eq!((m.state(), m.e_last()), (State::Protected, Some((3, &point("new")))));
+}
+
+#[test]
+fn raised_machine_that_rebooted_or_stopped_is_failed_over_from_the_same_e_last() {
+    for lost in [Event::Restored { boot_id: "boot-2".into() }, Event::RestoredLost] {
+        let mut m = with_last();
+        m.handle(ms(0), Event::NodeDead);
+        // Пока новой машины нет, терять нечего.
+        assert_eq!(m.handle(ms(0), Event::RestoredLost), []);
+        m.handle(ms(0), Event::Fenced);
+        assert_eq!(m.handle(ms(0), lost), [fence(TERM + 2, 2, "p2")]);
+        assert_eq!((m.state(), m.e_last()), (State::Fencing, Some((2, &point("p2")))));
+        m.handle(ms(0), Event::Fenced);
+        assert_eq!(m.handle(ms(0), restored()), [Action::Seal { term: TERM + 2, epoch: 3 }], "boot_id тот же");
+    }
+}
+
+#[test]
+fn answers_of_the_old_term_are_stale_except_a_failed_removal() {
+    let mut m = with_last();
+    m.handle(ms(0), Event::NodeDead);
+    assert!(m.stale(TERM, &sealed(3, 1)) && m.stale(TERM, &restored()));
+    assert!(!m.stale(TERM + 1, &restored()));
+    assert!(!m.stale(TERM, &Event::Failed(Action::RemovePoint(point("x")))));
 }
 
 #[test]

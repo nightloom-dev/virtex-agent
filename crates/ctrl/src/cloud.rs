@@ -12,6 +12,7 @@ use virtax_control_api::inside::{CallRequest, CallStart, Chunk, call_request};
 
 use crate::events;
 pub use crate::events::CloudEvent;
+use crate::failover::Failover;
 use crate::link::Inside;
 
 pub(crate) const TERM: &str = "lazarus.term";
@@ -103,6 +104,8 @@ pub trait Cloud: Inside {
     async fn nodes(&self) -> Result<Vec<Node>, Failure>;
     /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
     fn events(&self) -> mpsc::Receiver<CloudEvent>;
+    /// Действия failover над тем же кластером.
+    fn failover(&self) -> &dyn Failover;
 }
 
 /// [`Cloud`] на Control API.
@@ -218,6 +221,10 @@ impl Cloud for Virtax {
         let (tell, told) = mpsc::channel(QUEUED);
         tokio::spawn(events::follow(self.client.clone(), tell));
         told
+    }
+
+    fn failover(&self) -> &dyn Failover {
+        self
     }
 }
 
