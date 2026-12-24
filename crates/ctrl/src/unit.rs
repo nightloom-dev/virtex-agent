@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tonic::{Code, Status};
 use virtax::{Kind, Phase, Point, PointState};
 
-use crate::cloud::{Cloud, Failure, Mark, TERM};
+use crate::cloud::{self, Cloud, Failure, Mark};
 use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Event, Machine, PointId, State};
 
@@ -51,6 +51,8 @@ struct Armed {
     name: String,
     /// Сколько пакетов очередь агента потеряла до защиты.
     dropped: u32,
+    /// Последняя готовая точка снята при другой загрузке.
+    rebooted: bool,
 }
 
 /// Чем кончилась задача.
@@ -131,7 +133,8 @@ struct Runner {
 pub(crate) async fn run(
     common: Arc<Common>,
     id: String,
-    (standby, reply): (String, Reply),
+    // Без `reply` — машину подобрали по метке, оператор о ней не просил.
+    (standby, reply): (String, Option<Reply>),
     place: Place,
     inbox: mpsc::UnboundedReceiver<Input>,
 ) {
@@ -142,7 +145,7 @@ pub(crate) async fn run(
         id,
         standby: standby.clone(),
         inbox,
-        waiting: VecDeque::from([(standby, reply)]),
+        waiting: reply.map(|reply| (standby, reply)).into_iter().collect(),
         checking: false,
         dropped: 0,
         place,
@@ -167,7 +170,9 @@ pub(crate) async fn run(
             },
             Some(done) = runner.jobs.join_next() => match done {
                 Ok(done) => runner.done(done),
-                Err(error) => std::panic::resume_unwind(error.into_panic()),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                // Задачу отменяет только остановка рантайма.
+                Err(_) => return,
             },
             () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 runner.apply(Event::Tick, "");
@@ -210,12 +215,21 @@ impl Runner {
 
     fn done(&mut self, done: Done) {
         match done {
+            // Выпустить что-то после перезагрузки без контроллера может решить только оператор.
+            Done::Prepared(Ok(armed)) if armed.rebooted && self.waiting.is_empty() => {
+                let why = "машина перезагрузилась без контроллера: вывод закрыт, нужен Protect оператора";
+                self.refuse(&Status::failed_precondition(why));
+            }
             Done::Prepared(Ok(armed)) => {
                 self.term = armed.term;
                 self.machine.resume(armed.term, armed.epoch);
                 self.boot_id = Some(armed.boot_id.clone());
                 self.dropped = armed.dropped;
                 self.common.journal.add(&self.id, &armed.name, armed.term);
+                // Тревога о прошлой неудачной подготовке больше не о чем.
+                if let Some(old) = self.common.journal.unit(&self.id).filter(|unit| !unit.alarm.is_empty()) {
+                    self.tell(What::Alarm(proto::Alarm { text: old.alarm, raised: false }));
+                }
                 self.common.journal.update(&self.id, |unit, _| unit.standby.clone_from(&self.standby));
                 self.settle(armed.worker);
                 self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
@@ -287,6 +301,11 @@ impl Runner {
     fn refuse(&mut self, refusal: &Status) {
         self.inbox.close();
         self.apply(Event::Rejected, refusal.message());
+        // Машину, уже показанную в `Status`, причина отказа должна быть видна там же.
+        if self.common.journal.unit(&self.id).is_some() {
+            let text = format!("защита не начата: {}", refusal.message());
+            self.tell(What::Alarm(proto::Alarm { text, raised: true }));
+        }
         while let Ok(input) = self.inbox.try_recv() {
             if let Input::Protect { standby, reply } = input {
                 self.waiting.push_back((standby, reply));
@@ -307,12 +326,16 @@ impl Runner {
                 continue;
             }
             self.checking = true;
-            let common = self.common.clone();
+            let (common, id) = (self.common.clone(), self.id.clone());
             self.jobs.spawn(async move {
                 let limit = common.settings.cloud_timeout;
-                let fit = within(limit, known_worker(&*common.cloud, &standby)).await.map_err(|why| match why {
+                let marked = async {
+                    known_worker(&*common.cloud, &standby).await?;
+                    common.cloud.set_standby(&id, &standby).await
+                };
+                let fit = within(limit, marked).await.map_err(|why| match why {
                     Failure::Refused(why) => Status::failed_precondition(why),
-                    Failure::Retry(why) => Status::unavailable(format!("узлы не прочитаны: {why}")),
+                    Failure::Retry(why) => Status::unavailable(format!("резервный воркер не записан: {why}")),
                 });
                 Done::Standby(standby, reply, fit)
             });
@@ -626,10 +649,14 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Arme
     if !status.fault.is_empty() {
         return refused(format!("агент не держит вывод: {}", status.fault));
     }
+    cloud.set_standby(id, standby).await?;
     let points = cloud.points(id).await?;
     let taken = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|mark| mark.epoch).max();
-    let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);
+    let ready = points.iter().filter(|point| point.state == PointState::Ready);
+    let last = ready.filter_map(|point| Mark::read(&point.labels)).max_by_key(|mark| (mark.term, mark.epoch));
+    let rebooted = last.is_some_and(|mark| mark.boot_id != status.boot_id);
+    let term = cloud::term(&machine.labels);
     let epoch = status.sealed.max(taken.unwrap_or_default());
     let (boot_id, dropped, name) = (status.boot_id, status.dropped, machine.name);
-    Ok(Some(Armed { worker, boot_id, term, epoch, name, dropped }))
+    Ok(Some(Armed { worker, boot_id, term, epoch, name, dropped, rebooted }))
 }

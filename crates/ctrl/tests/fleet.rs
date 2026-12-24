@@ -1,11 +1,14 @@
 //! Исполнитель и разводка на подделке: настоящий SDK и настоящий `Link`, гость в памяти, хост — поток `Link::open`, который
 //! передаёт команды агенту через `Inside/Call`.
 
+mod common;
+
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::signed;
 use contracts::lazarus::event::What;
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::operator_client::OperatorClient;
@@ -19,7 +22,7 @@ use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::link::{Inside, Link};
 use lazarus_ctrl::operator::Operator;
-use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
+use lazarus_fake_virtax::{Delays, Fake, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
@@ -28,7 +31,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Status};
-use virtax::{Client, Net, Point, PointState, Size, UsesService};
+use virtax::{Client, Point, PointState, Size, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -97,6 +100,14 @@ impl Cloud for Wrapped {
 
     async fn add_guest(&self, machine: &str) -> Result<(), Failure> {
         self.real.add_guest(machine).await
+    }
+
+    async fn protected(&self) -> Result<Vec<virtax::Machine>, Failure> {
+        self.real.protected().await
+    }
+
+    async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure> {
+        self.real.set_standby(machine, standby).await
     }
 
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {
@@ -184,13 +195,7 @@ async fn rig(settings: Settings) -> Rig {
 
 impl Rig {
     async fn machine(&self) -> String {
-        let boot = self.client.disks().from_image("library/redis:8").wait().await.expect("диск");
-        let net = Net::new("net0", NETWORK);
-        let create = self.client.machines().create_oci(&boot.id, Size::default()).net(net);
-        match tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина") {
-            virtax::Arrival::Arrived(machine) => machine.id.to_string(),
-            other => panic!("машина не дошла: {other:?}"),
-        }
+        common::machine(&self.client).await
     }
 
     /// Хост воркера `n`: heartbeat каждые 100 мс и передача команд агенту.
@@ -602,6 +607,76 @@ async fn reread_catches_up_with_events_that_passed_by() {
     rig.state(&machine, State::Fencing).await;
 }
 
+/// Помечает машину, как прошлый запуск, и заводит новый контроллер.
+async fn restart_over_a_marked_machine(rig: &mut Rig, machine: &str, settings: Settings) {
+    rig.cloud.set_standby(machine, WORKERS[1]).await.expect("метка");
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings);
+    rig.at = 0;
+}
+
+#[tokio::test]
+async fn marked_machine_is_shown_even_if_the_operator_came_before_the_list() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    rig.fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+    let settings = Settings { arm_within: Duration::from_secs(2), ..Settings::default() };
+    restart_over_a_marked_machine(&mut rig, &machine, settings).await;
+    // Без ожиданий между запуском и вызовом: список помеченных ещё не прочитан.
+    let mut call = rig.fleet.protect(&machine, WORKERS[1]);
+    let refused = call.recv().await.expect("ответ оператору").expect_err("агент молчит");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let units = rig.fleet.journal().units("");
+    let [unit] = &units[..] else { panic!("{units:?}") };
+    assert_eq!(unit.state(), State::Failed);
+    assert!(unit.alarm.contains("агент молчит"), "{unit:?}");
+}
+
+#[tokio::test]
+async fn failed_marked_machine_is_protected_again_with_a_fresh_alarm() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    *rig.fault.lock().unwrap() = "правило не встало".into();
+    restart_over_a_marked_machine(&mut rig, &machine, Settings::default()).await;
+    let _host = rig.host(0).await;
+    rig.state(&machine, State::Failed).await;
+    let failed = rig.fleet.journal().units("").remove(0);
+    assert!(failed.alarm.contains("правило не встало"), "{failed:?}");
+
+    rig.fault.lock().unwrap().clear();
+    rig.fleet.protect(&machine, WORKERS[0]).recv().await.expect("ответ").expect("Protect");
+    rig.state(&machine, State::Protected).await;
+    let again = rig.fleet.journal().units("").remove(0);
+    assert!(again.alarm.contains("только от смерти VMM"), "{again:?}");
+}
+
+#[tokio::test]
+async fn machine_rebooted_without_the_controller_stays_shut_until_the_operator_says() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.dirty(&host, &machine, "before").await;
+    rig.released(&machine).await;
+    // Последняя готовая точка — другой загрузки, чем та, в которой агент сейчас: машину перезагрузили.
+    let mark = Mark { term: 1, epoch: 1000, boot_id: "прежняя загрузка".into() };
+    let point = rig.cloud.capture(&machine, &mark).await.expect("снимок").id.to_string();
+    rig.client.point(point.as_str()).ready().await.expect("готова");
+    let released = rig.releases.lock().unwrap().len();
+
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, Settings::default());
+    rig.at = 0;
+    drop(host);
+    let _host = rig.host(0).await;
+    let why = rig.state(&machine, State::Failed).await;
+    assert!(why.contains("перезагрузилась без контроллера"), "{why}");
+    assert!(matches!(rig.next().await.what, Some(What::Alarm(alarm)) if alarm.raised));
+    rig.status(&machine).await;
+    rig.fake.packet(&machine, "after").expect("пакет");
+    rig.quiet().await;
+    assert_eq!(rig.fake.sent(&machine), ["before"]);
+    assert_eq!(rig.releases.lock().unwrap().len(), released);
+
+    rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    rig.state(&machine, State::Protected).await;
+}
+
 const SECRET: &str = "operator";
 
 type Asker = OperatorClient<Channel>;
@@ -615,12 +690,6 @@ async fn operator(rig: &Rig) -> (Asker, JoinSet<()>) {
     server.spawn(async move { Server::builder().add_service(operator).serve_with_incoming(incoming).await.unwrap() });
     let client = OperatorClient::connect(format!("http://{address}")).await.expect("соединение");
     (client, server)
-}
-
-fn signed<T>(message: T, token: &str) -> Request<T> {
-    let mut request = Request::new(message);
-    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request
 }
 
 fn protect(machine: &str, standby: &str) -> Request<ProtectRequest> {
