@@ -19,6 +19,7 @@ STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"
 LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд без компактификации прожить нельзя
 AGENT_BACK = 500_000  # мкс: init поднимает упавший сервис через секунду, раньше агент вернуться не мог
 DOOR = "10.64.255.201"  # адрес lazarus-host, пока агенту не сказали другой (ADR-0013)
+TUNNEL = 6082  # порт UDP, через который virtax 0.1.18 носит пакеты машин между узлами
 QUIET = 10  # во столько раз простой длиннее обычного промежутка между эпохами: короткий найдётся и под нагрузкой
 CLOCK = 5_000  # мкс: на столько может ошибиться --ahead, ведь часы расходятся и за время прогона
 
@@ -78,30 +79,41 @@ def wire_filter(machine, door):
     return f"ip and src host {machine} and not (({doors}) and tcp dst port 7601)"
 
 
+def tunnel_filter(worker):
+    """Что ловить на ingress: всё, что пришло туннелем virtax с этого воркера — Geneve, UDP 6082."""
+    return f"udp port {TUNNEL} and src host {worker}"
+
+
+def complete(printed, log):
+    """tcpdump напечатал всё, что увидел, иначе ноль пакетов ничего не доказывает. log — его stderr: пакет, который он
+    потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего несколько мест, без `-B 32768` он не
+    успевает за переполненной очередью: она выпускается разом. Пока фильтр не встал, ядро насчитывает и чужие пакеты:
+    через пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1 — он допишет в log промежуточный итог,
+    эти пакеты вычитаются."""
+    kinds = ("captured", "received by filter", "dropped by kernel")
+    taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
+    if not lost:
+        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
+    if lost[-1]:
+        raise Broken(f"tcpdump потерял пакетов: {lost[-1]}; запускать с -s 128 -B 32768")
+    foreign = seen[0] - taken[0] if len(seen) > 1 else 0
+    if not printed == taken[-1] == seen[-1] - foreign:
+        raise Broken(
+            f"tcpdump напечатал пакетов {printed}, взял {taken[-1]}, увидел {seen[-1]}, до фильтра {foreign}:"
+            " нужны --immediate-mode и SIGUSR1 после запуска"
+        )
+
+
 def packets(lines, log, ahead=0):
     """Времена пакетов, которые машина отдала воркеру, в микросекундах по часам журнала.
 
     Вход — `tcpdump --immediate-mode -s 128 -B 32768 -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере.
     virtax 0.1.18 показывает такой пакет дважды, на tap машины (`virtax-x…`) и на общем интерфейсе; считаем первый.
-    log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего
-    несколько мест, без `-B 32768` он не успевает за переполненной очередью: она выпускается разом. Пока фильтр не
-    встал, ядро насчитывает и чужие пакеты: через пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1
-    — он допишет в log промежуточный итог, эти пакеты вычитаются. ahead — на сколько часы воркера впереди часов
-    контроллера: на одном сервере часы одни, в кластере разницу меряет скрипт.
+    ahead — на сколько часы воркера впереди часов контроллера: на одном сервере часы одни, в кластере разницу меряет
+    скрипт.
     """
-    kinds = ("captured", "received by filter", "dropped by kernel")
-    taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
-    if not lost:
-        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
     lines = [line for line in lines if line.strip()]
-    if lost[-1]:
-        raise Broken(f"tcpdump потерял пакетов: {lost[-1]}; запускать с -s 128 -B 32768")
-    foreign = seen[0] - taken[0] if len(seen) > 1 else 0
-    if not len(lines) == taken[-1] == seen[-1] - foreign:
-        raise Broken(
-            f"tcpdump напечатал пакетов {len(lines)}, взял {taken[-1]}, увидел {seen[-1]}, до фильтра {foreign}:"
-            " нужны --immediate-mode и SIGUSR1 после запуска"
-        )
+    complete(len(lines), log)
     out = []
     for line in lines:
         packet = re.match(r"(\d+)\.(\d{6}) (\S+)\s+(In|Out|B|M|P)\s+IP ", line)
@@ -110,6 +122,41 @@ def packets(lines, log, ahead=0):
         if packet[3].startswith("virtax-x") and packet[4] != "Out":
             out.append(int(packet[1]) * 1_000_000 + int(packet[2]) - ahead)
     return sorted(out)
+
+
+def tunnelled(lines, log, machine):
+    """Времена пакетов машины, дошедших до ingress с одного воркера, в микросекундах по часам ingress.
+
+    Вход — `tcpdump --immediate-mode -s 256 -B 32768 -n -tt -x -i any "$(verdict.py tunnel <воркер>)"`: чья машина,
+    видно только внутри туннеля. Внутри Geneve (RFC 8926) — кадр Ethernet или сразу IP.
+    """
+    found = []
+    for line in lines:
+        if packet := re.match(r"(\d+)\.(\d{6}) \S+\s+(?:In|Out|B|M|P)\s+IP ", line):
+            found.append((int(packet[1]) * 1_000_000 + int(packet[2]), []))
+        elif data := re.match(r"\s+0x[0-9a-f]+:\s+([0-9a-f ]+)$", line):
+            if not found:
+                raise Broken("вывод tcpdump начинается не с пакета")
+            found[-1][1].append(data[1].replace(" ", ""))
+        elif line.strip():
+            raise Broken(f"строка tcpdump не разобрана: {line.strip()[:80]}")
+    complete(len(found), log)
+    return sorted(at for at, data in found if inner_source(bytes.fromhex("".join(data))) == machine)
+
+
+def inner_source(packet):
+    """Адрес отправителя внутри туннеля; None — внутри не IPv4."""
+    geneve = packet[(packet[0] & 15) * 4 + 8 :] if packet else b""
+    if len(geneve) < 8:
+        raise Broken("пакет туннеля обрезан или напечатан без байтов: нужны -x -s 256")
+    inner, kind = geneve[8 + (geneve[0] & 63) * 4 :], geneve[2:4]
+    if kind == b"\x65\x58":
+        inner, kind = inner[14:], inner[12:14]
+    if kind != b"\x08\x00":
+        return None
+    if len(inner) < 20:
+        raise Broken("пакет туннеля обрезан: нужен -s 256")
+    return ".".join(str(byte) for byte in inner[12:16])
 
 
 # --- расчёт -----------------------------------------------------------------------------------------------------------
@@ -454,6 +501,66 @@ def chain(log, count):
     return r
 
 
+def midway(log, r):
+    """Контроллер упал посреди failover: приговор вынес один запуск, вывод выпустил другой."""
+    runs = {}
+    for e in log:
+        if s := e.get("failover"):
+            runs.setdefault(s["step"], e["run"])  # после рестарта шаг вправе повториться
+    if {"VERDICT", "PROMOTED"} <= runs.keys():  # чего нет, уже назвал chain
+        r.need(runs["VERDICT"] != runs["PROMOTED"], "failover от начала до конца провёл один запуск: рестарт мимо")
+
+
+def ac9(log, seen, away):
+    """seen — пакеты машины, дошедшие до ingress со старого воркера; прогон длиннее, чем воркера не было. away — когда
+    его не было точно: первый миг после обрыва и последний до возвращения сети."""
+    r = Report()
+    begin, end = away
+    before, after = [at for at in seen if at <= begin], [at for at in seen if at > begin]
+    if not before:
+        raise Broken(
+            "и до обрыва пакетов машины на ingress не видно: смотрели не туда, ноль после него ничего не значит"
+        )
+    done = [f.at["PROMOTED"] for f in failovers(log) if "PROMOTED" in f.at]
+    if not done or not begin <= done[-1] <= end:
+        raise Broken("failover кончился не за то время, что воркера не было: возвращался он не к новой машине")
+    r.say("воркера не было, с", round((end - begin) / 1e6, 1))
+    r.say("пакетов машины со старого воркера до обрыва", len(before))
+    r.say("после обрыва", len(after))
+    if after:
+        r.need(False, f"старая машина отвечала: пакетов {len(after)}, первый через {(after[0] - begin) / 1e6:.3f} с")
+    return r
+
+
+def no_pool(log, wire, shut):
+    """Пул закрыт на обоих воркерах весь отрезок shut: точек нет, наружу ничего, потом эпохи идут дальше сами."""
+    r = Report()
+    covered(log, shut, "время без пула")
+    done = held(log, wire, r)
+    begin, end = shut
+    ready = [e.epoch for e in done if begin <= e.ready_at <= end]
+    last = max((e for e in done if e.ready_at < begin), key=lambda e: e.ready_at)
+    out = [at for at in wire if max(begin, last.done_at) < at <= end]  # начатый выпуск вправе кончиться
+    later = [e.ready_at for e in done if e.ready_at > end]
+    if not later:
+        raise Broken("после возвращения пула не готова ни одна точка")
+    r.say("пул закрыт, с", round((end - begin) / 1e6, 1))
+    r.say("без новых точек, с", round((min(later) - last.ready_at) / 1e6, 1))
+    r.need(not ready, f"без пула стали готовы точки эпох {ready[:5]}: его не закрывали")
+    r.need(not out, f"без пула наружу вышло пакетов: {len(out)}")
+    return r
+
+
+def unmoved(log, r):
+    """Отказ, от которого защита не прерывается: ни failover, ни другого состояния после первого PROTECTED."""
+    begin = next((at for at, to in states(log) if to == "PROTECTED"), None)
+    if begin is None:
+        raise Broken("машина ни разу не была под защитой")
+    left = sorted({to for at, to in states(log) if at > begin and to not in ("PROTECTED", "COMPACTING", "SUSPECT")})
+    r.need(not left, f"защита прерывалась: {', '.join(left)}")
+    r.need(not failovers(log), "был failover, а машина цела")
+
+
 # --- запуск -----------------------------------------------------------------------------------------------------------
 
 
@@ -468,13 +575,15 @@ def main(argv):
     f = sub.add_parser("filter", help="фильтр tcpdump для ac1 и ac2")
     f.add_argument("machine", help="адрес машины")
     f.add_argument("door", help="адрес host-сервиса lazarus-host")
-    for name in ("ac1", "ac2", "ac5", "chain"):
+    sub.add_parser("tunnel", help="фильтр tcpdump для ac9").add_argument("worker", help="адрес воркера")
+    for name in ("ac1", "ac2", "ac5", "ac9", "pool", "stay", "chain"):
         s = sub.add_parser(name)
         s.add_argument("events")
         s.add_argument("--unit", help="id защищённой машины, если в журнале их несколько")
-    for name in ("ac1", "ac2"):
+    for name in ("ac1", "ac2", "ac9", "pool"):
         sub.choices[name].add_argument("packets")
         sub.choices[name].add_argument("log", help="stderr tcpdump")
+    for name in ("ac1", "ac2", "pool"):
         sub.choices[name].add_argument("--ahead", type=int, default=0, help="часы воркера впереди контроллера, мкс")
     sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец; часы журнала, мкс")
     a2 = sub.choices["ac2"]
@@ -483,14 +592,18 @@ def main(argv):
     a2.add_argument("--gone", type=span, required=True, help="агента не было: начало,конец; часы журнала, мкс")
     a2.add_argument("--same-connection", action="store_true", help="клиент дочитал ответы в том же соединении")
     sub.choices["ac5"].add_argument("status")
+    sub.choices["ac9"].add_argument("--machine", required=True, help="адрес машины")
+    sub.choices["ac9"].add_argument("--away", type=span, required=True, help="воркера нет в сети: начало,конец; мкс")
+    sub.choices["pool"].add_argument("--shut", type=span, required=True, help="пул закрыт: начало,конец; мкс")
     c = sub.choices["chain"]
     c.add_argument("--count", type=int, required=True, help="сколько отказов устроили")
     c.add_argument("--runs", type=int, default=1, help="сколько запусков контроллера допустимо")
     c.add_argument("--same", metavar="ФАЙЛ", help="строки identity: до первого отказа и после каждого")
     c.add_argument("--moved", action="store_true", help="каждый отказ обязан сменить воркер")
+    c.add_argument("--midway", action="store_true", help="контроллер перезапускали между VERDICT и PROMOTED")
     a = p.parse_args(argv)
-    if a.what == "filter":
-        print(wire_filter(a.machine, a.door))
+    if a.what in ("filter", "tunnel"):
+        print(wire_filter(a.machine, a.door) if a.what == "filter" else tunnel_filter(a.worker))
         return 0
 
     def text(path):
@@ -509,8 +622,19 @@ def main(argv):
             r = ac2(log, wire, unit(a.before), unit(a.after), a.gone, a.same_connection)
         elif a.what == "ac5":
             r = ac5(log, unit(a.status))
+        elif a.what == "ac9":
+            r = ac9(log, tunnelled(text(a.packets).splitlines(), text(a.log), a.machine), a.away)
+        elif a.what == "pool":
+            r = no_pool(log, packets(text(a.packets).splitlines(), text(a.log), a.ahead), a.shut)
+            unmoved(log, r)
+        elif a.what == "stay":
+            r = Report()
+            r.say("эпох подтверждено", len(epochs(log)))
+            unmoved(log, r)
         else:
             r = chain(log, a.count)
+            if a.midway:
+                midway(log, r)
             if a.same:
                 same([json.loads(line) for line in text(a.same).splitlines()], a.count, a.moved, r)
     except Broken as why:

@@ -201,26 +201,38 @@ read -r boot </proc/sys/kernel/random/boot_id && echo "$boot $up $p $(cut -d" " 
 
 # --- пакеты на воркере ------------------------------------------------------------------------------------------------
 
-# wire_start — tcpdump на воркере машины, до protect и до клиентов. Вывод идёт через ssh, а не в файл узла: под AppArmor
-# tcpdump пишет не везде. AHEAD — на сколько мкс часы воркера впереди часов контроллера.
+# wire_start — tcpdump на воркере машины, до protect и до клиентов. AHEAD — на сколько мкс часы воркера впереди часов
+# контроллера.
 wire_start() {
-    local filter flags='--immediate-mode -s 128 -B 32768 -n -tt -i any' # без -s 128 теряет пакеты сам tcpdump
-    ssh_node "$NODE" 'command -v tcpdump >/dev/null' || die "$NODE: нет tcpdump"
-    filter=$(python3 "$ROOT/e2e/verdict.py" filter "$ADDRESS" "$DOOR")
     clock_ahead
-    WIRE=/tmp/${RUN_LABEL#*=}.pid
-    ssh_node "$NODE" "sudo -n sh -c 'echo \$\$ >$WIRE; exec tcpdump $flags \"$filter\"'" \
+    sniff "$NODE" "$(python3 "$ROOT/e2e/verdict.py" filter "$ADDRESS" "$DOOR")"
+}
+# ingress_start УЗЕЛ — tcpdump на control (ingress там же): всё, что приходит туннелем virtax с этого воркера. Часы —
+# те же, что у контроллера.
+ingress_start() {
+    local at=LAZARUS_${1^^}_AT
+    need "$at"
+    # Чья машина, видно только внутри туннеля: печатаем и сами байты, а берём больше — впереди чужие заголовки.
+    sniff control "$(python3 "$ROOT/e2e/verdict.py" tunnel "${!at}")" -x -s 256
+}
+# sniff УЗЕЛ ФИЛЬТР [ФЛАГИ…] — $RUN/packets до wire_stop. Вывод идёт через ssh, а не в файл узла: под AppArmor tcpdump
+# пишет не везде.
+sniff() {
+    local flags="--immediate-mode -s 128 -B 32768 -n -tt ${*:3} -i any" # без -s 128 теряет пакеты сам tcpdump
+    ssh_node "$1" 'command -v tcpdump >/dev/null' || die "$1: нет tcpdump"
+    WIRE=/tmp/${RUN_LABEL#*=}.pid WIRE_NODE=$1
+    ssh_node "$1" "sudo -n sh -c 'echo \$\$ >$WIRE; exec tcpdump $flags \"$2\"'" \
         >"$RUN/packets" 2>"$RUN/tcpdump.log" &
     WIRE_SSH=$!
-    within "$E2E_WAIT_S" "tcpdump на $NODE" grep -q 'listening on' "$RUN/tcpdump.log"
+    within "$E2E_WAIT_S" "tcpdump на $1" grep -q 'listening on' "$RUN/tcpdump.log"
     sleep 1
     wire_signal USR1 # промежуточный итог отделяет пакеты, посчитанные до установки фильтра
 }
-wire_signal() { ssh_node "$NODE" "sudo -n kill -$1 \$(cat $WIRE)"; }
+wire_signal() { ssh_node "$WIRE_NODE" "sudo -n kill -$1 \$(cat $WIRE)"; }
 wire_stop() {
     wire_signal INT
     wait "$WIRE_SSH" || die "tcpdump: $(<"$RUN/tcpdump.log")"
-    ssh_node "$NODE" "sudo -n rm -f $WIRE"
+    ssh_node "$WIRE_NODE" "sudo -n rm -f $WIRE"
     WIRE=''
 }
 
@@ -264,5 +276,6 @@ e2e_cleanup() {
     [[ -z ${RUN:-} || -s $RUN/events.jsonl ]] || journal || true
     ((${#LOAD[@]} == 0)) || kill "${!LOAD[@]}" 2>/dev/null || true
     [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true
-    [[ -z ${WIRE:-} ]] || ssh_node "$NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
+    [[ -z ${FOLLOW:-} ]] || kill "$FOLLOW" 2>/dev/null || true
+    [[ -z ${WIRE:-} ]] || ssh_node "$WIRE_NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
 }
