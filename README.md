@@ -15,8 +15,9 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 
 | What | Checked on | What that does not show |
 | --- | --- | --- |
-| The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace | behaviour inside a virtax guest, latency |
-| A held packet survives a point; a machine moves to another worker with its TCP connection; an isolated worker drops the old machine when it returns | real virtax 0.1.18, three emulated nodes without KVM, driven by test scripts instead of our controller | any timing, our controller |
+| The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace; an emulated virtax cluster | latency |
+| Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
+| A machine moves to another worker with its address and its TCP connection after the worker loses power, its network is cut or the VMM is killed; an isolated worker drops the old machine when it returns | the same emulated cluster, with our agent, but scripts took the steps, not the controller | automatic failover, recovery time |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -103,7 +104,10 @@ Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`.
 
 A connection survives only if the client is patient and keeps knocking:
 
-- TCP keepalive of 1 second. Without it, a client waiting for a reply that was already released may wait forever.
+- TCP keepalive of 1 second. Without it, a client waiting for a reply that was already released may wait forever. It is not
+  free: the guest answers every probe, the answer is output, and output costs an epoch. One idle connection with a
+  1-second keepalive means about one epoch per second. A longer interval saves epochs and pool space but lets such a
+  client wait longer after a failover.
 - `TCP_RTO_MAX_MS = 1000` (Linux 6.15+) together with `TCP_USER_TIMEOUT` of two minutes or more. The first keeps retries
   frequent, so the pause does not grow longer than the failover itself. On its own it makes the connection die sooner.
 - For SSH: `ServerAliveInterval 1` and `ServerAliveCountMax 120`. With the default count `ssh` gives up after about four
@@ -141,7 +145,8 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **Output through virtax itself** — `vx machine exec`, `vx machine logs`, `vx gateway` — bypasses the network interface and is
   not held. To protect SSH, run `sshd` in the machine behind a public port.
 - **`oci` machines only.** `efi` machines have no guest services.
-- **Only the VMM dies, or the worker reboots quickly:** the data is restored, but connections break.
+- **A worker that reboots quickly** starts its machines cold from their disks before anyone calls it dead. The data is
+  restored from the last point, but connections may break.
 - **One controller and one ingress node.** Losing either is not survived in this version.
 - **Pool space.** In emulation every epoch took at least 64 MiB of the pool per disk and did not give it back while the
   disk existed. Until this is measured on real hardware, plan the pool generously.
