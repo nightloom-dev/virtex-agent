@@ -95,6 +95,16 @@ async fn repeated_capture_gives_the_same_point_with_its_marks() {
 }
 
 #[tokio::test]
+async fn point_does_not_carry_the_mark_of_protection() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    cloud.set_standby(&machine, "worker-2").await.expect("метка");
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок");
+    assert!(!point.labels.contains_key("lazarus.standby"), "{:?}", point.labels);
+    assert_eq!(point.labels["app"], "redis");
+}
+
+#[tokio::test]
 async fn failed_point_is_not_taken_for_a_capture() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
