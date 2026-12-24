@@ -58,5 +58,9 @@
   под старым тегом воркер новый образ не берёт. iptables-legacy собирается из исходников с закреплённой суммой.
 - `just check-images` — iptables из образа агента ставит и удаляет правило NFQUEUE в сетевом namespace (*на ядре
   Linux*); без IPv6 в ядре `ip6tables` не проверяется, и скрипт это говорит.
-- `just publish` — `docker push` обоих образов; сборка сама ничего не отправляет.
-- На virtax эти образы не запускались.
+- `lazarus-demo` (`deploy/images/demo/`, `LAZARUS_DEMO_IMAGE`) — защищаемая машина: Redis без записи на диск (6379, без
+  пароля), Postgres с PGDATA в `/run` (5432, пользователь `postgres`), sshd только по ключу (22), vim. Окружение:
+  `LAZARUS_DEMO_PASSWORD`, `LAZARUS_SSH_KEY`. `just check-images` проверяет его в docker, до и после перезапуска.
+- `just publish` — `docker push` всех трёх образов; сборка сама ничего не отправляет.
+- На virtax эти образы не запускались. Догадки: команда образа и переменные окружения машины доходят до `start.sh`,
+  а в tmpfs `/run` хватает места под базу.

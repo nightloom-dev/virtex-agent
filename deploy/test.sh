@@ -5,7 +5,7 @@
 . "$(dirname "$0")/run/lib.sh"
 
 need_cmd shellcheck openssl python3 curl
-shellcheck -x -P "$ROOT" "$ROOT"/deploy/*.sh "$ROOT"/deploy/run/*.sh "$ROOT"/deploy/images/*.sh
+shellcheck -x -P "$ROOT" "$ROOT"/deploy/*.sh "$ROOT"/deploy/run/*.sh "$ROOT"/deploy/images/*.sh "$ROOT"/deploy/images/demo/*.sh
 
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
@@ -27,7 +27,9 @@ fails_naming LAZARUS_CONTROL_SSH LAZARUS_LAYOUT=single "$copy/deploy/run/first-d
 fails_naming LAZARUS_GUEST_IMAGE "$copy/deploy/images/build.sh"
 fails_naming LAZARUS_GUEST_IMAGE "$copy/deploy/images/check.sh"
 fails_naming LAZARUS_HOST_IMAGE LAZARUS_GUEST_IMAGE=r.example/g:1 "$copy/deploy/images/publish.sh"
-fails_naming "не latest" LAZARUS_GUEST_IMAGE=r.example:5000/g LAZARUS_HOST_IMAGE=r.example/h:1 "$copy/deploy/images/build.sh"
+fails_naming LAZARUS_DEMO_IMAGE "$copy/deploy/images/check-demo.sh"
+fails_naming "не latest" LAZARUS_GUEST_IMAGE=r.example:5000/g LAZARUS_HOST_IMAGE=r.example/h:1 \
+    LAZARUS_DEMO_IMAGE=r.example/d:1 "$copy/deploy/images/build.sh"
 [[ ! -e $copy/cluster.toml && ! -e $copy/.virtax-state && ! -e $copy/.lazarus-state ]] || die "скрипт без переменных что-то создал"
 # shellcheck disable=SC2016
 fails_naming "нет в списке" LAZARUS_LAYOUT=single bash -c '. "$0"; ssh_node worker2 true' "$copy/deploy/run/lib.sh"
