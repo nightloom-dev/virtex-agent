@@ -64,7 +64,7 @@ impl Drop for Redis {
 
 fn load(name: &str, redis: &Redis, flags: &[&str]) -> Bench {
     let to = format!("127.0.0.1:{}", redis.port);
-    Bench::start(name, &["redis", "--to", &to], flags)
+    Bench::start(name, &["redis", "--to", &to], flags, &[])
 }
 
 #[test]

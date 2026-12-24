@@ -44,7 +44,7 @@ impl Drop for Bench {
 
 impl Bench {
     /// `load` — нагрузка и куда она ходит; `--history` добавляется здесь.
-    pub fn start(name: &str, load: &[&str], flags: &[&str]) -> Self {
+    pub fn start(name: &str, load: &[&str], flags: &[&str], env: &[(&str, &str)]) -> Self {
         let history = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&history);
         let child = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
@@ -52,6 +52,7 @@ impl Bench {
             .arg("--history")
             .arg(&history)
             .args(flags)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

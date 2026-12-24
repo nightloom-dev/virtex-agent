@@ -97,7 +97,7 @@ impl Sshd {
 
     fn load(&self, name: &str, flags: &[&str]) -> Bench {
         let key = self.key.to_str().unwrap();
-        Bench::start(name, &["ssh", "--to", &self.to, "--user", &self.user, "--key", key], flags)
+        Bench::start(name, &["ssh", "--to", &self.to, "--user", &self.user, "--key", key], flags, &[])
     }
 }
 
