@@ -71,23 +71,25 @@ def wire_filter(machine, door):
 def packets(lines, log):
     """Времена пакетов, которые машина отдала воркеру, в микросекундах.
 
-    Вход — `tcpdump --immediate-mode -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере. virtax 0.1.18
-    показывает такой пакет дважды: на tap машины (`virtax-x…`) и дальше на общем интерфейсе; считаем только первый.
-    log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой.
+    Вход — `tcpdump --immediate-mode -s 128 -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере. virtax
+    0.1.18 показывает такой пакет дважды, на tap машины (`virtax-x…`) и на общем интерфейсе; считаем только первый.
+    log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего
+    несколько мест, и в эмуляции он терял больше половины. Пока фильтр не встал, ядро насчитывает и чужие пакеты: через
+    пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1 — он допишет в log промежуточный итог, эти
+    пакеты вычитаются. Часы tcpdump и журнала должны быть одни: на другом узле, чем контроллер, времена пересчитать.
     """
-    total = {}
-    for what in ("captured", "received by filter", "dropped by kernel"):
-        found = re.search(rf"(\d+) packets? {what}", log)
-        if not found:
-            raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
-        total[what] = int(found[1])
+    kinds = ("captured", "received by filter", "dropped by kernel")
+    taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
+    if not lost:
+        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
     lines = [line for line in lines if line.strip()]
-    if total["dropped by kernel"]:
-        raise Broken(f"tcpdump потерял пакетов: {total['dropped by kernel']}")
-    if not len(lines) == total["captured"] == total["received by filter"]:
+    if lost[-1]:
+        raise Broken(f"tcpdump потерял пакетов: {lost[-1]}; запускать с -s 128")
+    foreign = seen[0] - taken[0] if len(seen) > 1 else 0
+    if not len(lines) == taken[-1] == seen[-1] - foreign:
         raise Broken(
-            f"tcpdump напечатал пакетов {len(lines)}, взял {total['captured']}, увидел {total['received by filter']}:"
-            " без --immediate-mode последние теряются"
+            f"tcpdump напечатал пакетов {len(lines)}, взял {taken[-1]}, увидел {seen[-1]}, до фильтра {foreign}:"
+            " нужны --immediate-mode и SIGUSR1 после запуска"
         )
     out = []
     for line in lines:
@@ -298,7 +300,10 @@ def held(log, wire, report):
 
 
 def ac1(log, wire, idle):
-    """idle — простой: начало, когда нагрузка остановлена и последняя эпоха выпущена, и конец, до новой нагрузки."""
+    """idle — простой: начало, когда соединения закрыты и последняя эпоха выпущена, и конец, до новой нагрузки.
+
+    Открытое соединение с keepalive — не простой: на каждую пробу ядро гостя отвечает ACK, и он законно снимает эпоху.
+    """
     r = Report()
     covered(log, idle, "простой")
     done = held(log, wire, r)

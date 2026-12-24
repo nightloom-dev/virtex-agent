@@ -153,7 +153,11 @@ class Reading(unittest.TestCase):
         other = [f"1800000000.000123 virtax-net0 In  {tail}", f"1800000000.000124 virtax-x0a1b2c Out {tail}"]
         got = v.packets([line, *other, broadcast, ""], tcpdump(4))
         self.assertEqual(got, [1_800_000_000_000_123, 1_800_000_000_000_200])
+        early = "tcpdump: " + tcpdump(0, received=5).replace("\n", ", ")
+        self.assertEqual(len(v.packets([line], early + tcpdump(1, received=6))), 1, "чужие пакеты до фильтра вычтены")
         for name, lines, log in [
+            ("после промежуточного итога напечатал не всё", [line], early + tcpdump(1, received=7)),
+            ("потерял после промежуточного итога", [line], early + tcpdump(1, received=6, dropped=1)),
             ("потерял пакеты", [line], tcpdump(1, dropped=3)),
             ("напечатал не всё, что увидел", [line], tcpdump(1, received=38)),
             ("файл обрезан", [line], tcpdump(2)),
