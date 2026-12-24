@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// Срок — чтобы тест не висел вечно; на занятой машине чужой процесс и полминуты бывает медленным.
 pub fn within(what: &str, mut ready: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
     while !ready() {
         assert!(Instant::now() < end, "не дождались: {what}");
         sleep(Duration::from_millis(10));

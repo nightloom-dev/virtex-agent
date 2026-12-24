@@ -9,6 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Bench, check, closed, free_port, signal, within};
+use lazarus_bench::check::FailuresFile;
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::Value;
 
@@ -127,7 +128,7 @@ fn clean_run_is_green() {
     assert_eq!(groups(&summary), ["plain", "plain", "no-keepalive"]);
     assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(0)), "{summary}");
     assert_eq!(summary["same"], true, "{summary}");
-    let records = records(&history);
+    let mut records = records(&history);
     let words: Vec<&String> = records
         .iter()
         .filter_map(|r| match &r.op {
@@ -146,7 +147,10 @@ fn clean_run_is_green() {
     }
     let (out, report) = check(&history);
     assert!(out.status.success(), "{report}");
-    assert_eq!(report["unverified"], 0);
+    // Сессию без keepalive конец прогона застаёт и посреди шага, последнего чтения тогда нет: обещаний ей не даём.
+    records.retain(|r| r.client != 3);
+    let promised = lazarus_bench::check::check(&records, FailuresFile::default().failures()).unwrap();
+    assert_eq!(promised.unverified, 0, "{promised:?}");
 }
 
 #[test]
@@ -221,6 +225,42 @@ fn rolled_back_memory_of_a_live_session_is_found() {
     }
 }
 
+#[test]
+fn a_silent_session_is_unread_and_not_closed() {
+    let sshd = Sshd::start("silent", None);
+    // Одну нагрузку молчание застаёт в паузе, другую — посреди шага.
+    let loads = ["600000", "100"].map(|pause| {
+        let bench = sshd.load(&format!("ssh-silent-{pause}"), &["--verify-s", "1", "--pause-ms", pause]);
+        started(&bench, 4);
+        bench
+    });
+    sshd.signal("-STOP");
+    sleep(Duration::from_millis(500));
+    for bench in &loads {
+        signal("-TERM", bench.child.id());
+    }
+    for bench in loads {
+        let (summary, _) = bench.summary();
+        // Оболочка и vim; сессии без keepalive ничего не обещали.
+        assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(2)), "{summary}");
+    }
+}
+
+/// Сохранённый файл vim прочитать нельзя.
+const UNREADABLE: &str = r#"case $SSH_ORIGINAL_COMMAND in
+cat*) rm -f "${SSH_ORIGINAL_COMMAND##* }"; exit 1 ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+#[test]
+fn a_vim_file_nobody_could_read_is_unread() {
+    let sshd = Sshd::start("unreadable", Some(UNREADABLE));
+    let flags = ["--seconds", "1", "--verify-s", "1", "--pause-ms", "100"];
+    let (summary, _) = sshd.load("ssh-unreadable", &flags).summary();
+    assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(1)), "{summary}");
+}
+
 /// Оболочка выходит на последнем чтении (вторая команда без записи), `vim` — с ошибкой после `:wq`: оба обрыва видны
 /// только после конца прогона.
 const DIES_AT_THE_END: &str = r#"case $SSH_ORIGINAL_COMMAND in
@@ -228,7 +268,7 @@ const DIES_AT_THE_END: &str = r#"case $SSH_ORIGINAL_COMMAND in
     case $line in 'o=$v; read'*) n=$((n+1)); [ $n = 2 ] && exit 3 ;; esac
     eval "$line"
   done ;;
-*vim*) sh -c "$SSH_ORIGINAL_COMMAND"; exit 7 ;;
+*vim*) sh -c "$SSH_ORIGINAL_COMMAND"; rm -f "${SSH_ORIGINAL_COMMAND##* }"; exit 7 ;;
 *) eval "$SSH_ORIGINAL_COMMAND" ;;
 esac
 "#;
@@ -303,4 +343,5 @@ fn refused_key_is_an_error_without_addresses() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let said = String::from_utf8(out.stderr).unwrap() + &std::fs::read_to_string(history).unwrap();
     assert!(said.contains("Permission denied") && !said.contains("127.0.0.1"), "{said}");
+    assert!(!said.contains("на экране"), "экрана не было: {said}");
 }

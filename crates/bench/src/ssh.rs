@@ -257,10 +257,10 @@ impl Load {
             if entered.is_ok() {
                 entered = link.exchange("i", shows("INSERT")).await;
             }
-            // С терминалом ошибка той стороны приходит не в stderr, а на экран.
+            // С терминалом ошибка той стороны приходит не в stderr, а на экран; до терминала могло и не дойти.
             if let Err(why) = entered {
-                let screen = visible(&link.seen);
-                return Err(format!("{why}; на экране: {}", nameless(last_said(&screen), &link.host)));
+                let screen = nameless(last_said(&visible(&link.seen)), &link.host);
+                return Err(if screen.is_empty() { why } else { format!("{why}; на экране: {screen}") });
             }
         } else {
             follow(&mut life, link.exchange(&command(0, None), |s| answer(s, 0)).await??);
