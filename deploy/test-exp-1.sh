@@ -49,6 +49,11 @@ case $last in
     *SSH_CONNECTION*) echo "${STUB_FROM-198.51.100.7}" ;;
     # Шапка — строка из программы virtax-control, строки слоёв ненастоящие: скрипт их только считает.
     *'virtax-control '*) printf 'LAYER\tIS\tWHOLE\tSEGMENTS\nодин\nдва\n' ;;
+    *'date +%s'*) # часы воркера уходят от остальных на STUB_SKEW секунд, а дорога туда и обратно стоит 30 мс
+        [ -z "${STUB_NO_DATE:-}" ] || { echo "Connection timed out" >&2; exit 255; }
+        now=$(cat "$STUB/clock")
+        awk -v now="$now" -v skew="${STUB_SKEW:-0}" 'BEGIN { printf "%.3f\n", now / 1000 + skew }'
+        echo $((now + 30)) >"$STUB/clock" ;;
     *journalctl* | */run/virtax/vmm/*)
         [ -z "${STUB_NO_JOURNAL:-}" ] || { echo "sudo: a password is required" >&2; exit 1; }
         case $last in
@@ -58,7 +63,8 @@ case $last in
                 if [ -n "${STUB_MUTE:-}" ]; then : ; else cat "$STUB_DATA/vmm-captures.out"; fi >"$STUB/vmm/1.log"
                 sed "s/mch_f493ae81f9409079c214/$machine/" "$STUB/vmm/1.log" >"$STUB/vmm/2.log"
                 sh -c "$(printf '%s' "$last" | sed "s#^sudo -n ##; s#/run/virtax/vmm/#$STUB/vmm/#")" ;;
-            *) echo 'Forget([Memory(…)])' ;;
+            *) awk -v since="${last##*--since @}" -v skew="${STUB_SKEW:-0}" \
+                '$1 / 1000 + skew >= since { print $2 }' "$STUB/journal" ;;
         esac ;;
 esac
 STUB_SSH
@@ -88,6 +94,13 @@ new() {
     [[ $1 != mch ]] || echo "$id ${args[2]}" >>"$STUB/disk-of"
     jq --arg id "$id" --arg on "${on:-worker-1}" '.id = $id | if .on then .on = $on else . end' "$data/$2.out"
 }
+# event ЧТО ТОЧКА МС — событие о точке: строка настоящего кластера, id и время свои. Сразу в файл, куда пишет vx cluster
+# events, иначе скрипт спросил бы раньше, чем оно дошло.
+event() {
+    jq -c --arg what "$1" --arg point "$2" --argjson ms "$3" 'select(.what == $what) | .point = $point |
+        .time = ($ms / 1000 | todateiso8601[:-1]) + "." + ($ms % 1000 + 1000 | tostring[1:]) + "Z"' \
+        "$data/events-failover.out" >>"$(<"$STUB/events-to")"
+}
 # list ВИД КЛЮЧ — в ответе только живые объекты этого вида с названными метками.
 list() {
     local id label ids=()
@@ -109,9 +122,11 @@ answer() {
             lag=$(cat "$STUB/lag" 2>/dev/null || echo 0)
             ((lag == 0)) || { echo $((lag - 1)) >"$STUB/lag"; STUB_POOL=0; }
             jq --argjson size "${STUB_POOL:-343597383680}" --argjson reserve "${STUB_RESERVE:-68719476736}" \
-                --argjson by "${STUB_BY:-null}" '.volumes[0].size = $size | .reserve = $reserve |
+                --argjson by "${STUB_BY:-null}" --argjson points "$(live pnt | wc -l)" '.volumes[0].size = $size |
+                .reserve = $reserve | .volumes[0].used = $points * 67108864 |
                 if $by then .volumes[0].by = $by else . end' "$data/cluster-pool.out" ;;
         "cluster events")
+            readlink "/proc/$$/fd/1" >"$STUB/events-to"
             cat "$data/events-failover.out"
             echo $$ >"$STUB/events-pid"
             exec /bin/sleep 600 ;;
@@ -145,7 +160,14 @@ answer() {
         "machine capture")
             n=$(count capture)
             out=$(new pnt machine-capture)
-            [[ $n != "${STUB_STUCK_AT:-}" ]] || jq -r .id <<<"$out" >"$STUB/stuck"
+            id=$(jq -r .id <<<"$out")
+            [[ " ${STUB_STUCK_AT:-} " != *" $n "* ]] || echo "$id" >>"$STUB/stuck"
+            # STUB_READY — за сколько мс точки готовы по событиям кластера: «на чётных снимках, на нечётных».
+            if [[ -n ${STUB_READY:-} ]]; then
+                read -ra ready <<<"$STUB_READY"
+                event point-captured "$id" "$(<"$STUB/clock")"
+                echo $(($(<"$STUB/clock") + ready[n % 2])) >"$STUB/ready-$id"
+            fi
             echo "$out" ;;
         "machine exec")
             case ${*: -1} in
@@ -156,8 +178,9 @@ answer() {
                 *) sh -c "${args[-1]//\/tmp\/gaps/$STUB/gaps}" ;; # выполняется как есть, только файл свой
             esac ;;
         "point wait")
-            [[ $3 != "$(cat "$STUB/stuck" 2>/dev/null)" ]] || exec /bin/sleep 20
-            tick 200
+            ! grep -qxF "$3" "$STUB/stuck" 2>/dev/null || exec /bin/sleep 20
+            [[ -z ${STUB_READY:-} ]] || event point-ready "$3" "$(<"$STUB/ready-$3")"
+            tick "${STUB_WAIT:-200}"
             cat "$data/point-wait.out" ;;
         "point get")
             pinned=. # на чужом воркере точка вся с третьего вопроса
@@ -165,6 +188,7 @@ answer() {
                 pinned='.pinned |= (.on = ["worker-0"] | del(.waiting))'
             jq "$pinned" "$data/point-pin.out" ;;
         "point remove")
+            echo "$(<"$STUB/clock") Forget([Memory(…)])" >>"$STUB/journal"
             tick 100
             [[ $(count point-remove) != "${STUB_BREAK_AT:-}" ]] || refuse 4 "broken here"
             gone "$3" ;;
@@ -189,8 +213,8 @@ echo "$*" >>"$STUB/log"
 ! first "${STUB_BUSY:-}" busy || refuse 7 "no control node is leading right now"
 [[ $what != "machine capture" ]] || live pnt | wc -l >>"$STUB/points-before"
 if first "${STUB_LOST:-}" lost; then answer "$@" >/dev/null; refuse 7 "the connection was lost"; fi
-# Ctrl-C, пока vx отвечает на создание: объект уже есть, ответ не дошёл.
-if first "${STUB_INT:-}" int; then answer "$@" >/dev/null; kill -INT 0; fi
+# Ctrl-C или другой сигнал, пока vx отвечает на создание: объект уже есть, ответ не дошёл.
+if first "${STUB_INT:-}" int; then answer "$@" >/dev/null; kill -"${STUB_SIGNAL:-INT}" 0; fi
 answer "$@"
 STUB_VX
 chmod +x "$copy/stub/"*
@@ -203,6 +227,7 @@ run() {
     rm -rf "$copy/results" "$copy/state"
     mkdir -p "$copy/state/live"
     echo 1000000 >"$copy/state/clock"
+    : >"$copy/state/journal"
     code=0
     # Своя группа процессов: заглушка изображает Ctrl-C сигналом всей группе.
     setsid -w env --default-signal=INT -i PATH="$copy/stub:$PATH" HOME="$copy" STUB="$copy/state" \
@@ -227,17 +252,25 @@ small=(EXP1_MEMORY=256M EXP1_CHAIN_LIMIT=8 EXP1_GENERATIONS=2 EXP1_EPOCHS=3 EXP1
 
 # Известные данные. Точка готова 200 мс, удаление 100 мс, выдержка 1 с, эпоха по плану 250 мс. Окно с базовой: 100 +
 # 1000 + 200 = 1300, полное: 200 + 1000 + 200 = 1400. Эпох вне окон 4, это 1000 мс из 3700: защищено 27,0 %. Место
-# удалённого диска возвращается в пул не сразу.
-run deploy/run/exp-1.sh "${small[@]}" STUB_RETURN_LAG=3
+# удалённого диска возвращается в пул не сразу. Часы воркера спешат на час: строки его журнала всё равно считаны верно.
+run deploy/run/exp-1.sh "${small[@]}" STUB_RETURN_LAG=3 STUB_SKEW=3600
 ((code == 0)) || fail "подставной прогон не прошёл"
 has "Отказа нет: 8 снимков"
 has "| 1 | с-базовой | 100 | 1000 | 200 | 1300 | 1 |"
-has "| 2 | полная | 200 | 1000 | 200 | 1400 | 1 |"
-has "Под защитой 1000 мс (4 эпох по 250 мс), в окнах 2700 мс. **Доля защищённого времени: не меньше 27.0%**"
+has "| 2 | полная | 200 | 1000 | 200 | 1400 | 2 |"
+has "Под защитой 1000 мс (4 эпох), в окнах 2700 мс. **Доля защищённого времени: не меньше 27.0%**"
 has "полных компактификаций: 1."
-has "| 0 | 200 | ready | 0 | 68719476736 | 2 |"
-has "- 256M, выдержка 1 с: нет — параметры не по плану: EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY; доля 27.0% меньше"
-has "- 256M: нет"
+has "| 8 | 0 | 200 | ready | 536870912 | 68719476736 | 2 |"
+for t in 0 2; do # точек уже нет, и пул пуст
+    has "| $t | 0 | 68719476736 | 2 | 692076544 | 40960 | 1624862720 | 67377299456 | running | - |"
+done
+has "Следующий Capture: ready, до готовности 200 мс."
+has "| 1 | pending 0 мс | ready | 200 |"
+has "| 2 | pending 0 мс | ready | 400 |"
+# Отказа не было, поэтому это не «нет», как бы мала ни вышла доля.
+has "- 256M, выдержка 1 с: не доказано — параметры не по плану: EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY; доля не \
+меньше 27.0%, а нужно 90%"
+has "- 256M: не доказано"
 has "**Закреплено на worker-0 за 2000 мс**"
 # Сводка: снимок в событиях один, поэтому из остановок машины взята одна, самая долгая. В журнале VMM снимков этой машины
 # пять, и столько же чужих.
@@ -264,19 +297,27 @@ calls=$(<"$copy/state/log")
 [[ $calls == *"machine remove mch_"*"disk remove dsk_"*"machine create dsk_"*"machine remove mch_"*"network list"* ]] ||
     fail "машины серий убраны не так: $calls"
 
+# Точка готова дольше плана: по событиям кластера 100 мс на чётных снимках и 400 на нечётных, а машина оператора видит
+# 500. Эпохи — снимки 14, 15, 17 и 18, это 250 + 400 + 400 + 250 = 1300 мс; окна 1600 и 1700. Часы воркера отстают.
+run deploy/run/exp-1.sh "${small[@]}" "STUB_READY=100 400" STUB_WAIT=500 STUB_SKEW=-3600
+((code == 0)) || fail "прогон с медленными точками не прошёл"
+has "Под защитой 1300 мс (4 эпох), в окнах 3300 мс. **Доля защищённого времени: не меньше 28.2%**"
+has "| 1 | с-базовой | 100 | 1000 | 500 | 1600 | 1 |"
+has "| 2 | полная | 200 | 1000 | 500 | 1700 | 2 |"
+all_removed
+
 # Незакрытое окно входит в долю. Отказ внутри окна: 9 снимков цепочки, 2 разом, Pin, база, 2 эпохи — окно 16-е.
-# До него 500 мс эпох, окно 100 + 1000 + срок 1 с (по подставным часам 0) = 1100 мс из 1600. Журнал не читается: это не
-# «слияний нет». Второй объём памяти идёт своим чередом.
-run deploy/run/exp-1.sh "${small[@]}" "EXP1_MEMORY=256M 1G" STUB_STUCK_AT=16 EXP1_READY_TIMEOUT=1 STUB_NO_JOURNAL=1
+# До него 500 мс эпох, окно 100 + 1000 + срок 1 с (по подставным часам 0) = 1100 мс из 1600. Второй объём памяти идёт
+# своим чередом, и у него не готова уже первая базовая точка, 29-я.
+run deploy/run/exp-1.sh "${small[@]}" "EXP1_MEMORY=256M 1G" "STUB_STUCK_AT=16 29" EXP1_READY_TIMEOUT=1
 ((code == 0)) || fail "отказ внутри окна прервал прогон"
 has "**Отказ**: поколение 1, ВНУТРИ окна (с-базовой)"
 has "| 1 | с-базовой | 100 | 1000 | не закрылось | 1100 | - |"
 has "в окнах 1100 мс. **Доля защищённого времени: не меньше 31.2%**"
-has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна"
-has "| 2 | полная | 200 | 1000 | 200 | 1400 | ? |"
-told=$(grep -c "Журнал воркера не читается: sudo: a password is required" <<<"$report")
-((told == 1)) || fail "о журнале сказано раз: $told"
-has "Журнал VMM не читается: sudo: a password is required"
+has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна (с-базовой): не готова за 1 с; параметры не по плану: \
+EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY; полной компактификации не было; доля не меньше 31.2%, а нужно 90%"
+has "- 256M: нет"
+has "- 1G, выдержка 1 с: нет — первая базовая точка не готова"
 has "- 1G: нет"
 all_removed
 
@@ -290,14 +331,14 @@ plan=(EXP1_MEMORY=256M EXP1_CHAIN_LIMIT=1 EXP1_CONCURRENT=1 EXP1_OBSERVE=0 EXP1_
 run deploy/run/exp-1-small.sh "${plan[@]}" STUB_PIN_FAIL=1
 ((code == 0)) || fail "отказ Pin прервал прогон"
 has "**Отказ Pin** за 0 мс: error: a worker's own disk has no room to keep all of it"
-has "- 256M, выдержка 1 с: нет — доля 72.1% меньше 90%"
-has "- 256M, выдержка 0 с: да — 2 поколений без отказа, доля 90.9%"
+has "- 256M, выдержка 1 с: не доказано — доля не меньше 72.1%, а нужно 90%"
+has "- 256M, выдержка 0 с: да — 2 поколений без отказа, доля не меньше 90.9%"
 has "- 256M: да (выдержки, с: 0)"
 all_removed
 # Редкие эпохи, поколение длиннее 40 и одни полные компактификации «да» не дают: названы среди отличий от плана.
 run deploy/run/exp-1.sh "${small[@]}" EXP1_EPOCH_MS=2000 EXP1_EPOCHS=41 EXP1_FULL_EVERY=1 EXP1_PIN_TIMEOUT=2 \
     STUB_PIN_NEVER=1
-has "- 256M, выдержка 1 с: нет — параметры не по плану: EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY EXP1_EPOCH_MS"
+has "выдержка 1 с: не доказано — параметры не по плану: EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY EXP1_EPOCH_MS"
 has "**Не закончено за 2 с**, waiting: worker-2 is fetching it"
 all_removed
 
@@ -306,7 +347,7 @@ all_removed
 run deploy/run/exp-1-small.sh "${plan[@]}" STUB_BREAK_AT=60
 ((code == 4)) || fail "обрыв не заметен"
 has "## Вывод: 15 поколений с полной компактификацией без отказа и доля защищённого времени ≥ 90% (прогон прерван"
-has "- 256M, выдержка 1 с: нет — доля 72.1% меньше 90%"
+has "- 256M, выдержка 1 с: не доказано — доля не меньше 72.1%, а нужно 90%"
 has "| 1 | с-базовой | 100 | 0 | 200 | 300 | 1 |"
 has "итог: ПРОВАЛ, код 4 — exp-1-small.sh:"
 has " error: broken here"
@@ -324,15 +365,27 @@ for lost in STUB_LOST STUB_BUSY; do
     done
 done
 
-# Пятая точка подряд не становится готовой: файл называет номер, а прогон идёт дальше. Один сервер: второго воркера нет.
-run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 EXP1_READY_TIMEOUT=1 LAZARUS_LAYOUT=single STUB_NODES=single
+# Пятая точка подряд не становится готовой: файл называет номер, а прогон идёт дальше. Не готовы и следующая после
+# удаления, и первая из двух разом, и окно первой выдержки, 12-е; вторая выдержка обошлась без отказа, поэтому по памяти
+# ещё не «нет». Один сервер: второго воркера нет. Журнал не читается: это не «слияний нет».
+run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0" "STUB_STUCK_AT=5 6 7 12" EXP1_READY_TIMEOUT=1 \
+    LAZARUS_LAYOUT=single STUB_NODES=single STUB_NO_JOURNAL=1
 ((code == 0)) || fail "отказ на 5-м прервал прогон"
 has "**Отказ на 5-м Capture** (not-ready): не готова за 1 с"
 has "| 4 | 0 | 200 | ready |"
 has "| 5 | 0 | - | not-ready |"
 [[ $report != *"| 6 | 0 | 200 |"* ]] || fail "серия не остановилась на отказе"
-has "Следующий Capture: ready"
+has "Следующий Capture: not-ready, до готовности - мс. не готова за 1 с"
+has "| 1 | pending 0 мс | not-ready: не готова за 1 с | 0 |"
+has "| 2 | pending 0 мс | ready | 200 |"
 has "Не измерено: нужен второй воркер."
+has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна"
+has "- 256M, выдержка 0 с: не доказано — "
+has "- 256M: не доказано"
+has "| 2 | полная | 200 | 0 | 200 | 400 | ? |"
+told=$(grep -c "Журнал воркера не читается: sudo: a password is required" <<<"$report")
+((told == 1)) || fail "о журнале сказано раз: $told"
+has "Журнал VMM не читается: sudo: a password is required"
 all_removed
 
 # Мало места в пуле: до машины дело не доходит, названы оба числа.
@@ -368,9 +421,18 @@ for stop in "network create" "disk from-image" "disk copy"; do
     all_removed
 done
 
-# Машина перестала отвечать к сводке: вместо паузы причина, а прогон идёт дальше.
-run deploy/run/exp-1.sh "${small[@]}" STUB_MUTE=1 GUEST_LIMIT=1
+# После kill -9 уборки нет: метка прогона уже в файле, и созданное находится по ней.
+run deploy/run/exp-1.sh "${small[@]}" "STUB_INT=network create" STUB_SIGNAL=KILL 2>/dev/null
+((code == 137)) || fail "kill -9"
+label=$(sed -n 's/^Метка прогона: //p' <<<"$report")
+grep -qxF -- "${label:-нет метки}" "$copy"/state/live/net_* || fail "после kill -9 своё не найти"
+
+# Машина перестала отвечать к сводке: вместо паузы причина, а прогон идёт дальше. Воркер не сказал, который у него час:
+# слияния не посчитаны, а не «их ноль».
+run deploy/run/exp-1.sh "${small[@]}" STUB_MUTE=1 GUEST_LIMIT=1 STUB_NO_DATE=1
 ((code == 0)) || fail "молчащая машина прервала прогон"
+has "| 1 | с-базовой | 100 | 1000 | 200 | 1300 | ? |"
+has "Журнал воркера не читается: Connection timed out"
 has "Паузы машина не отдала: машина не ответила за 1 с"
 has "| пауза: машина стояла; всего остановок от 3 мс — ? | 0 | ? | ? | ? |"
 has "| из неё VMM снимал состояние | 0 | ? | ? | ? |"
