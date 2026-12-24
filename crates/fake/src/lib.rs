@@ -302,6 +302,8 @@ struct State {
     memory: BTreeMap<String, guest::Memory>,
     /// Память, снятая с точкой.
     snapshots: BTreeMap<String, guest::Memory>,
+    /// Память точки у машин, которые из неё ещё не запустились: процесса у них нет.
+    unstarted: BTreeMap<String, guest::Memory>,
     /// Что ушло наружу, по машинам.
     sent: BTreeMap<String, Vec<String>>,
     agent_socket: Option<PathBuf>,

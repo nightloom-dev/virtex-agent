@@ -223,6 +223,17 @@ impl Disks for Api {
         Ok(Response::new(disk))
     }
 
+    async fn list(&self, request: Request<disks::ListRequest>) -> Result<Response<disks::ListAnswer>, Status> {
+        let asked = request.into_inner();
+        let state = self.0.lock();
+        let disks = state.disks.values().filter(|d| {
+            asked.frozen.is_none_or(|frozen| d.frozen == frozen)
+                && (asked.unused != Some(true) || state.user(&d.id).is_none())
+                && matches(asked.matching.as_ref(), &d.name, &d.labels, &d.tags)
+        });
+        Ok(Response::new(disks::ListAnswer { disks: disks.cloned().collect() }))
+    }
+
     async fn ready(&self, request: Request<disks::ReadyRequest>) -> Result<Response<Disk>, Status> {
         let id = request.into_inner().disk;
         let settled = |state: &State| state.disk(&id).map(|d| (d.ready || d.failed.is_some()).then(|| d.clone()));

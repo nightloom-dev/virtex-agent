@@ -59,21 +59,22 @@ pub fn no_network(id: &str) -> Status {
 
 pub fn network_in_use(id: &str) -> Status {
     let detail = model::NetworkInUse { network: id.to_owned() };
-    conflict("a machine is on the network", "machine.NetworkInUse", &detail)
+    conflict("machines still have nets on the network", "machine.NetworkInUse", &detail)
 }
 
 pub fn no_port(id: &str) -> Status {
-    missing("no such port", "cluster.NoSuchPort", &virtax_cluster_proto::NoSuchPort { port: id.to_owned() })
+    missing("no such public port", "cluster.NoSuchPort", &virtax_cluster_proto::NoSuchPort { port: id.to_owned() })
 }
 
-pub fn port_taken(port: u32, address: &str) -> Status {
-    let detail = virtax_cluster_proto::PortTaken { port, address: Some(address.to_owned()) };
+/// `address` в отказе — только названный в запросе.
+pub fn port_taken(port: u32, address: Option<String>) -> Status {
+    let detail = virtax_cluster_proto::PortTaken { port, address };
     conflict("the port is taken", "cluster.PortTaken", &detail)
 }
 
-pub fn no_free_port(address: &str) -> Status {
-    let detail = virtax_cluster_proto::NoFreePort { address: Some(address.to_owned()) };
-    conflict("no port is free", "cluster.NoFreePort", &detail)
+pub fn no_free_port(address: Option<String>) -> Status {
+    let detail = virtax_cluster_proto::NoFreePort { address };
+    typed(Code::ResourceExhausted, "no port is free", "cluster.NoFreePort", &detail)
 }
 
 pub fn no_device(name: &str) -> Status {

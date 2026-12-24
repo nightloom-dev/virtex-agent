@@ -402,3 +402,19 @@ async fn a_rebooted_worker_boots_the_guest_anew_and_a_dead_one_answers_nothing()
     assert_ne!(after.boot_id, before.boot_id);
     assert_eq!(host.who_is(asked).await.expect("машина").into_inner().id, id.to_string());
 }
+
+#[tokio::test]
+async fn what_the_agent_releases_on_a_cut_off_worker_is_lost() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    let mut host = worker(&fake, "worker-1").await;
+    fake.packet(id.as_ref(), "в обрыве").expect("пакет");
+    let sealed = seal(&client, &id, 1).await;
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.isolate_worker("worker-1");
+    let release = ReleaseRequest { term: 1, epoch: 1, run: sealed.run }.encode_to_vec();
+    hosted_call(&mut host, &id, ReleaseRequest::METHOD, release).await.expect("агент отвечает host-сервису");
+    fake.return_worker("worker-1");
+    assert_eq!(status(&client, &id).await.released, 1);
+    assert!(fake.sent(id.as_ref()).is_empty());
+}

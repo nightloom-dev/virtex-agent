@@ -63,17 +63,18 @@ impl State {
 
     fn allocate(&mut self, request: ports::AllocateRequest) -> Result<PublicPort, Status> {
         self.check_target(request.to.as_ref())?;
-        let address = request.address.unwrap_or_else(|| ADDRESS.to_owned());
+        let asked = request.address;
+        let address = asked.clone().unwrap_or_else(|| ADDRESS.to_owned());
         let protocol = Protocol::try_from(request.protocol).unwrap_or(Protocol::Tcp);
         let free = |port: &u32| {
             !self.ports.values().any(|p| p.address == address && p.port == *port && p.protocol() == protocol)
         };
         let port = match request.port.and_then(|asked| asked.port_or_range) {
-            Some(PortOrRange::Port(one)) => Some(one).filter(free).ok_or_else(|| refusal::port_taken(one, &address))?,
+            Some(PortOrRange::Port(one)) => Some(one).filter(free).ok_or_else(|| refusal::port_taken(one, asked))?,
             Some(PortOrRange::Ports(span)) => {
-                (span.from..=span.to).find(free).ok_or_else(|| refusal::no_free_port(&address))?
+                (span.from..=span.to).find(free).ok_or_else(|| refusal::no_free_port(asked))?
             }
-            None => (FIRST_PORT..=u32::from(u16::MAX)).find(free).ok_or_else(|| refusal::no_free_port(&address))?,
+            None => (FIRST_PORT..=u32::from(u16::MAX)).find(free).ok_or_else(|| refusal::no_free_port(asked))?,
         };
         let mut given = PublicPort {
             id: self.new_id("prt"),
@@ -82,6 +83,7 @@ impl State {
             port,
             protocol: protocol.into(),
             to: request.to,
+            from: request.from.map(|from| from.blocks).unwrap_or_default(),
             made: now(),
             ..PublicPort::default()
         };
@@ -135,9 +137,13 @@ impl Ports for Api {
         let request = request.into_inner();
         let port = self.0.change(|state| {
             let port = state.port(&request.port)?;
+            let before = port.clone();
             describe(&mut port.name, &mut port.labels, &mut port.tags, request.described);
             let port = port.clone();
-            state.port_changed(&port.id);
+            // Ничего не изменилось — события нет.
+            if port != before {
+                state.port_changed(&port.id);
+            }
             Ok::<_, Status>(port)
         })?;
         Ok(Response::new(port))
@@ -148,9 +154,11 @@ impl Ports for Api {
         let port = self.0.change(|state| {
             state.check_target(request.to.as_ref())?;
             let port = state.port(&request.port)?;
-            port.to = request.to;
+            let before = std::mem::replace(&mut port.to, request.to);
             let port = port.clone();
-            state.port_changed(&port.id);
+            if port.to != before {
+                state.port_changed(&port.id);
+            }
             Ok::<_, Status>(port)
         })?;
         Ok(Response::new(port))

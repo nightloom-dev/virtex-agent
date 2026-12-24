@@ -119,6 +119,7 @@ impl State {
     /// Память машины пропала: вместе с ней и цепочка.
     pub(crate) fn forget_memory(&mut self, machine: &str) {
         self.memory.remove(machine);
+        self.unstarted.remove(machine);
         self.faults.chains.remove(machine);
     }
 
@@ -127,7 +128,8 @@ impl State {
     fn merged(&self, chain: &Chain) -> Option<u32> {
         let live = chain.points.iter().filter(|(point, _)| self.points.contains_key(*point));
         let held = live.map(|(_, &held)| held).max().unwrap_or(0);
-        let target = if held == 0 { 0 } else { held + 1 };
+        // Слитое — один слой, и без живых точек тоже: «слитый и свежий» (SPEC §4.4).
+        let target = held + 1;
         (chain.frozen + 1 > LONGEST && chain.frozen > target).then_some(target)
     }
 }

@@ -162,7 +162,7 @@ impl State {
         describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
         machine.id = self.new_id("mch");
         if let Some(memory) = machine.from.as_ref().and_then(|point| self.snapshots.get(point)) {
-            self.memory.insert(machine.id.clone(), memory.clone());
+            self.unstarted.insert(machine.id.clone(), memory.clone());
         }
         // Машина из точки стоит на её слоях.
         if let Some(chain) = machine.from.as_ref().and_then(|point| self.faults.kept.get(point)) {

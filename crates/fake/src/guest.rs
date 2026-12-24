@@ -180,6 +180,13 @@ impl State {
     /// Машина запустилась: из памяти точки или с нуля. `Some`, если есть агент; `true` — init зовёт у него хук:
     /// он из точки и уже слушал. Иначе — `Configure`.
     pub(crate) fn boot(&mut self, id: &str) -> Option<bool> {
+        // Запустившаяся из точки больше не из неё: дальше она живёт своей памятью.
+        if let Some(machine) = self.machines.get_mut(id) {
+            machine.from = None;
+        }
+        if let Some(memory) = self.unstarted.remove(id) {
+            self.memory.insert(id.to_owned(), memory);
+        }
         let restored = self.memory.contains_key(id);
         self.memory.entry(id.to_owned()).or_default();
         let fresh = self.run_agent(id);
