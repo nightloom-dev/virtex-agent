@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lazarus_fake_virtax::{Delays, Fake, NETWORK};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach};
 use virtax::{
     Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, EnvValue, Error, Machine, MachineId, Missing,
     Net, Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
@@ -107,6 +107,8 @@ async fn events(client: &Client, after: u64, of: Option<&MachineId>) -> Vec<(u64
             What::PointFailed(e) => format!("failed {}", e.point),
             What::DiskRemoved(e) => format!("disk gone {}", e.disk),
             What::PointRemoved(e) => format!("point gone {}", e.point),
+            What::Changed(e) => format!("changed {}", e.id),
+            What::NodeHealth(e) => format!("node {} {}", e.node, if e.to == 0 { "alive" } else { "dead" }),
             other => panic!("нежданное событие {other:?}"),
         };
         seen.push((event.at, what));
@@ -185,6 +187,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
         format!("disk ready {frozen}"),
         format!("ready {}", point.id),
         format!("disk {}", copy.id),
+        format!("changed {}", old.id),
         format!("phase {}", old.id),
         format!("removed {}", old.id),
         format!("created {}", new.id),
@@ -193,10 +196,10 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(told, expected);
     assert_eq!(all[4].0, all[5].0, "снимок и его диск — один коммит");
     assert_eq!(events(&client, all[7].0, None).await, all[8..]);
-    assert_eq!(events(&client, 0, Some(&new.id)).await, all[11..]);
+    assert_eq!(events(&client, 0, Some(&new.id)).await, all[12..]);
 
     client.point(&point.id).remove().await.expect("удаление точки");
-    let removed = events(&client, all[12].0, None).await;
+    let removed = events(&client, all[13].0, None).await;
     assert_eq!(
         removed.iter().map(|(_, what)| what.clone()).collect::<Vec<_>>(),
         [format!("disk gone {frozen}"), format!("point gone {}", point.id)]
@@ -452,7 +455,7 @@ async fn a_machine_stopped_before_it_started_never_runs() {
     assert_eq!(client.machine(&made.id).get().await.expect("машина").phase, Phase::Stopped);
     let told = events(&client, 0, Some(&made.id)).await;
     let told: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).collect();
-    assert_eq!(told, [format!("created {}", made.id)]);
+    assert_eq!(told, [format!("created {}", made.id), format!("changed {}", made.id)]);
 }
 
 #[tokio::test]
@@ -480,8 +483,8 @@ async fn capture_answers_before_the_point_is_taken() {
 
 #[test]
 fn no_delay_is_zero_by_default() {
-    let Delays { taken, ready, empty, image, stop, start, guest } = Delays::default();
-    for delay in [taken, ready, empty, image, stop, start, guest] {
+    let Delays { taken, ready, empty, image, stop, start, guest, dead, merge } = Delays::default();
+    for delay in [taken, ready, empty, image, stop, start, guest, dead, merge] {
         assert!(!delay.is_zero() && delay < Duration::from_secs(1), "{delay:?}");
     }
 }
@@ -555,4 +558,320 @@ async fn fakes_side_by_side_get_their_own_addresses() {
     let made = disk(&one).await;
     let unknown = other.disk(&made.id).get().await;
     assert!(matches!(unknown, Err(Error::Missing(Missing::NoSuchDisk { .. }))), "{unknown:?}");
+}
+
+async fn capture(client: &Client, of: &MachineId) -> PointId {
+    client.machine(of).capture().await.expect("снимок").id
+}
+
+/// Точка дозрела или нет через секунду после снимка.
+async fn captured(client: &Client, of: &MachineId) -> (PointId, PointState) {
+    let id = capture(client, of).await;
+    a_second_later().await;
+    let state = client.point(&id).get().await.expect("точка").state;
+    (id, state)
+}
+
+async fn health(client: &Client) -> Vec<virtax::Health> {
+    let members = client.nodes().await.expect("узлы").members.into_iter();
+    members
+        .map(|member| match member {
+            virtax::Member::Worker(worker) => worker.health,
+            other => panic!("не воркер: {other:?}"),
+        })
+        .collect()
+}
+
+async fn port(client: &Client, to: &MachineId) -> virtax::PublicPort {
+    let to = virtax::Target::new(to.clone(), "net0", 6379);
+    client.ports().allocate("public", virtax::PortProtocol::Tcp).to(to).await.expect("порт")
+}
+
+/// Машина из точки на другом воркере с тем же адресом.
+async fn restored(client: &Client, point: &PointId, address: &str) -> Machine {
+    let frozen = client.point(point).get().await.expect("точка").disk("boot").expect("диск точки").clone();
+    let copy = client.disk(&frozen).copy().await.expect("копия");
+    let net = Net::new("net0", NETWORK).address(address);
+    arrived(client.machines().create_from_point(point, &copy.id).net(net).on("worker-2").wait()).await
+}
+
+#[tokio::test]
+async fn a_dead_workers_machine_is_replaced_at_its_address() {
+    let (fake, client) = start().await;
+    let old = machine(&client).await;
+    let (kept, state) = captured(&client, &old.id).await;
+    assert_eq!(state, PointState::Ready);
+    let public = port(&client, &old.id).await;
+    let at = public.id.to_string();
+
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.kill_worker("worker-1");
+    assert!(!fake.alive(old.id.as_ref()));
+    // Пока воркер не объявлен мёртвым, узел управления ничего не знает.
+    let unrecorded = capture(&client, &old.id).await;
+    a_second_later().await;
+    assert_eq!(client.point(&unrecorded).get().await.expect("точка").state, PointState::Keeping);
+    let refused = client.machine(&old.id).remove().await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Running, .. }))), "{refused:?}");
+    assert_eq!(health(&client).await, [virtax::Health::Alive; 2]);
+    let before = events(&client, 0, None).await.last().expect("события были").0;
+
+    an_hour_later().await;
+    assert_eq!(health(&client).await, [virtax::Health::Dead, virtax::Health::Alive]);
+    client.machine(&old.id).stop().force().await.expect("остановка");
+    a_second_later().await;
+    let stopping = client.machine(&old.id).get().await.expect("машина");
+    assert_eq!((stopping.phase, stopping.on.as_ref()), (Phase::Running, old.on.as_ref()));
+    client.machine(&old.id).remove().await.expect("удаление");
+    assert_eq!(client.point(&kept).get().await.expect("точка").state, PointState::Ready);
+    assert!(matches!(settled(&client, &unrecorded).await.state, PointState::Failed { .. }));
+    let empty = client.port(at.as_str()).get().await.expect("порт остаётся");
+    assert_eq!((empty.address.as_str(), empty.port, empty.to), (public.address.as_str(), public.port, None));
+    let new = restored(&client, &kept, &address(&old)).await;
+    client.port(at.as_str()).point(Some(virtax::Target::new(new.id.clone(), "net0", 6379))).await.expect("цель");
+
+    let reach = [old.id.to_string(), new.id.to_string()].map(Reach::Machine);
+    assert_eq!(fake.reached(&at), [reach[0].clone(), Reach::Silent, Reach::Refused, reach[1].clone()]);
+    let told = events(&client, before, None).await;
+    let named: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).collect();
+    let order = [
+        "node worker-1 dead".to_owned(),
+        format!("changed {}", old.id),
+        format!("removed {}", old.id),
+        format!("changed {at}"),
+    ];
+    assert_eq!(named.get(..4), Some(&order.each_ref().map(String::as_str)[..]));
+    assert_eq!(told[2].0, told[3].0, "удаление машины и порт без цели — один коммит");
+    let rest = &named[4..];
+    let tail = [format!("created {}", new.id), format!("phase {}", new.id), format!("changed {at}")];
+    let from_created = rest.iter().position(|w| w.starts_with("created")).expect("создание");
+    assert_eq!(rest[from_created..], tail);
+}
+
+#[tokio::test]
+async fn a_cut_off_worker_keeps_the_removed_machine_until_it_returns() {
+    let (fake, client) = start().await;
+    let old = machine(&client).await;
+    let id = old.id.to_string();
+    fake.packet(&id, "до обрыва").expect("пакет");
+
+    fake.isolate_worker("worker-1");
+    a_second_later().await;
+    client.machine(&old.id).remove().await.expect("на мёртвом проходит и без Stop");
+    assert!(fake.alive(&id), "удалённая машина идёт дальше на отрезанном воркере");
+    assert_eq!(fake.sent(&id), ["до обрыва"]);
+    fake.return_worker("worker-1");
+    assert!(!fake.alive(&id));
+    assert_eq!(health(&client).await, [virtax::Health::Alive; 2]);
+    let told = events(&client, 0, None).await;
+    assert_eq!(told.last().map(|(_, what)| what.as_str()), Some("node worker-1 alive"));
+}
+
+#[tokio::test]
+async fn nothing_leaves_a_cut_off_worker_and_it_goes_on_afterwards() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let id = running.id.to_string();
+    let public = port(&client, &running.id).await.id.to_string();
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+
+    fake.isolate_worker("worker-1");
+    fake.packet(&id, "в обрыве").expect("процесс жив");
+    let (point, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping);
+    assert!(fake.sent(&id).is_empty());
+    assert_eq!(fake.reach(&public), Some(Reach::Silent));
+    fake.return_worker("worker-1");
+    assert_eq!(settled(&client, &point).await.state, PointState::Ready);
+    assert_eq!(fake.written(&id), ["в обрыве"]);
+    assert_eq!(fake.reach(&public), Some(Reach::Machine(id)));
+}
+
+#[tokio::test]
+async fn a_worker_that_reboots_before_dead_after_starts_its_machine_again() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let id = running.id.to_string();
+    fake.packet(&id, "в памяти").expect("пакет");
+    fake.set_delays(Delays { dead: HOUR, ready: HOUR, ..Delays::default() });
+    let point = capture(&client, &running.id).await;
+    let before = events(&client, 0, None).await.last().expect("события были").0;
+
+    fake.kill_worker("worker-1");
+    fake.return_worker("worker-1");
+    an_hour_later().await;
+
+    let again = client.machine(&running.id).get().await.expect("машина");
+    assert_eq!(
+        (again.phase, again.on.as_ref(), address(&again)),
+        (Phase::Running, running.on.as_ref(), address(&running))
+    );
+    assert!(fake.alive(&id) && fake.written(&id).is_empty(), "память пуста");
+    assert!(matches!(settled(&client, &point).await.state, PointState::Failed { .. }));
+    let told = events(&client, before, None).await;
+    assert_eq!(told.into_iter().map(|(_, what)| what).collect::<Vec<_>>(), [format!("failed {point}")]);
+}
+
+#[tokio::test]
+async fn a_machine_whose_vmm_died_stays_stopped() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let public = port(&client, &running.id).await.id.to_string();
+    let before = events(&client, 0, None).await.last().expect("события были").0;
+
+    fake.kill_vmm(running.id.as_ref()).expect("убит");
+    an_hour_later().await;
+
+    let dead = client.machine(&running.id).get().await.expect("машина");
+    assert_eq!((dead.phase, dead.wanted, dead.on), (Phase::Stopped, Phase::Stopped, None));
+    assert!(!fake.alive(running.id.as_ref()));
+    let told = events(&client, before, None).await;
+    assert_eq!(told.into_iter().map(|(_, what)| what).collect::<Vec<_>>(), [format!("phase {}", running.id)]);
+    let refused = client.machine(&running.id).capture().await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Stopped, .. }))), "{refused:?}");
+    assert_eq!(fake.reach(&public), Some(Reach::Silent));
+    assert!(fake.kill_vmm(running.id.as_ref()).is_err());
+}
+
+#[tokio::test]
+async fn a_stopped_pool_keeps_no_point_and_one_call_is_refused() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    fake.stop_pool();
+    let (point, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping);
+    fake.start_pool();
+    assert_eq!(settled(&client, &point).await.state, PointState::Ready);
+
+    fake.refuse_next();
+    let refused = client.machine(&running.id).capture().await;
+    assert!(matches!(refused, Err(Error::Transport(_))), "{refused:?}");
+    assert_eq!(client.points().list().await.expect("точки").len(), 1, "отклонённый вызов ничего не сделал");
+    capture(&client, &running.id).await;
+}
+
+#[tokio::test]
+async fn the_sixty_fourth_layer_is_accepted_and_never_kept() {
+    let (_fake, client) = start().await;
+    let running = machine(&client).await;
+    let mut points = Vec::new();
+    for _ in 1..64 {
+        let point = capture(&client, &running.id).await;
+        assert_eq!(settled(&client, &point).await.state, PointState::Ready);
+        points.push(point);
+    }
+    let (stuck, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping);
+    let last = points.pop().expect("точки были");
+    for point in &points {
+        client.point(point).remove().await.expect("удаление");
+    }
+    an_hour_later().await;
+    assert_eq!(client.point(&stuck).get().await.expect("точка").state, PointState::Keeping);
+    assert_eq!(captured(&client, &running.id).await.1, PointState::Keeping, "последняя готовая держит цепочку");
+
+    // Удалили все — слои слились.
+    client.point(&last).remove().await.expect("удаление");
+    a_second_later().await;
+    assert_eq!(captured(&client, &running.id).await.1, PointState::Ready);
+    assert_eq!(client.point(&stuck).get().await.expect("точка").state, PointState::Keeping);
+}
+
+#[tokio::test]
+async fn layers_above_a_live_point_merge_and_capture_waits() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let mut points = Vec::new();
+    for _ in 0..12 {
+        let point = capture(&client, &running.id).await;
+        settled(&client, &point).await;
+        points.push(point);
+    }
+    fake.set_delays(Delays { merge: HOUR, ..Delays::default() });
+    for point in &points[1..] {
+        client.point(point).remove().await.expect("удаление");
+    }
+    let (waiting, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping);
+    an_hour_later().await;
+    assert_eq!(settled(&client, &waiting).await.state, PointState::Ready);
+    // Базовую точку слияние не тронуло: машина из неё поднимается.
+    client.machine(&running.id).stop().force().await.expect("остановка");
+    a_second_later().await;
+    client.machine(&running.id).remove().await.expect("удаление");
+    restored(&client, &points[0], &address(&running)).await;
+}
+
+#[tokio::test]
+async fn a_port_is_allocated_listed_updated_and_pointed() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let bare = client.ports().allocate("public", virtax::PortProtocol::Tcp).await.expect("порт без цели");
+    let at = bare.id.to_string();
+    assert_eq!((bare.to.clone(), fake.reach(&at)), (None, Some(Reach::Refused)));
+    let taken = client.ports().allocate("public", virtax::PortProtocol::Tcp).port(virtax::Ports::One(bare.port)).await;
+    assert!(taken.is_err(), "{taken:?}");
+
+    let to = virtax::Target::new(running.id.clone(), "net0", 6379);
+    client.port(at.as_str()).point(Some(to.clone())).await.expect("цель");
+    client.port(at.as_str()).update().label("app", "redis").await.expect("метки");
+    let got = client.port(at.as_str()).get().await.expect("порт");
+    assert_eq!((got.to.as_ref(), got.labels.get("app").map(String::as_str)), (Some(&to), Some("redis")));
+    let listed = client.ports().list().machine(running.id.clone()).await.expect("порты машины");
+    assert_eq!(listed, [got]);
+
+    arrived(client.machine(&running.id).stop().wait()).await;
+    assert_eq!(fake.reach(&at), Some(Reach::Silent));
+    client.port(at.as_str()).point(None).await.expect("без цели");
+    assert_eq!(fake.reach(&at), Some(Reach::Refused));
+    let gone = client.port("prt-0").get().await;
+    assert!(matches!(gone, Err(Error::Missing(_))), "{gone:?}");
+    let wrong = virtax::Target::new(running.id.clone(), "net9", 1);
+    assert!(client.port(at.as_str()).point(Some(wrong)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_network_of_its_own_takes_a_machine_and_is_kept_while_it_does() {
+    let (_fake, client) = start().await;
+    let made = client.networks().create().name("lazarus-parking").label("lazarus", "parking").await.expect("сеть");
+    let found = client.networks().list().label("lazarus", "parking").await.expect("список");
+    assert_eq!(found, std::slice::from_ref(&made));
+    assert_eq!(client.network(made.id.clone()).get().await.expect("сеть"), made);
+    let boot = disk(&client).await;
+    let net = Net::new("net0", made.id.clone());
+    let parked = arrived(client.machines().create_oci(&boot.id, Size::default()).net(net).wait()).await;
+    let refused = client.network(made.id.clone()).remove().await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::NetworkInUse { .. }))), "{refused:?}");
+    client.machine(&parked.id).stop().await.expect("остановка");
+    a_second_later().await;
+    client.machine(&parked.id).remove().await.expect("удаление");
+    client.network(made.id.clone()).remove().await.expect("удаление сети");
+    let gone = client.network(made.id).get().await;
+    assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchNetwork { .. }))), "{gone:?}");
+}
+
+#[tokio::test]
+async fn every_capture_holds_pool_until_the_disk_is_removed() {
+    let (_fake, client) = start().await;
+    let used = async || client.pool().await.expect("пул").volumes[0].used;
+    let running = machine(&client).await;
+    let empty = used().await;
+    let first = capture(&client, &running.id).await;
+    let second = capture(&client, &running.id).await;
+    settled(&client, &second).await;
+    let held = used().await;
+    assert_ne!(held, empty);
+    // Два снимка одного диска — два сегмента.
+    assert_eq!(held, virtax::Bytes::mib(128));
+    for point in [first, second] {
+        client.point(&point).remove().await.expect("удаление");
+    }
+    assert_eq!(used().await, held, "слои остаются на диске машины");
+    client.machine(&running.id).stop().await.expect("остановка");
+    a_second_later().await;
+    let removed = client.machine(&running.id).remove().await.expect("удаление");
+    for disk in removed.left {
+        client.disk(&disk).remove().await.expect("диск");
+    }
+    assert_eq!(used().await, empty);
 }

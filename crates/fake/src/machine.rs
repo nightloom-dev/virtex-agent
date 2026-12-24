@@ -5,15 +5,16 @@ use tonic::Streaming;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 use virtax_cluster_proto::{Placed, Wanted};
-use virtax_control_api::cluster::{self as events, event::What};
+use virtax_control_api::cluster::{self as events, changed::Of, event::What};
 use virtax_control_api::inside::{self, ServicesRequest, inside_server::Inside};
 use virtax_control_api::machine::{self as api, machine_server::Machine};
 use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_ready, start::From};
 
 use crate::guest::configure;
-use crate::{Api, NETWORK, State, WORKERS, describe, hosted, matches, now, refusal};
+use crate::{Api, State, WORKERS, describe, hosted, matches, now, refusal};
 
-const STOPPED: &str = "its machine stopped before the point's state was kept";
+pub(crate) const STOPPED: &str = "its machine stopped before the point's state was kept";
+const REMOVED: &str = "its machine was removed before the point's state was kept";
 
 impl State {
     fn machine(&mut self, id: &str) -> Result<&mut Placed, Status> {
@@ -61,7 +62,7 @@ impl State {
                     }
                 }
                 Device::Net(net) => {
-                    if net.network != NETWORK {
+                    if !self.networks.contains_key(&net.network) {
                         return Err(refusal::no_network(&net.network));
                     }
                     let used = |address: &str| {
@@ -163,6 +164,10 @@ impl State {
         if let Some(memory) = machine.from.as_ref().and_then(|point| self.snapshots.get(point)) {
             self.memory.insert(machine.id.clone(), memory.clone());
         }
+        // Машина из точки стоит на её слоях.
+        if let Some(chain) = machine.from.as_ref().and_then(|point| self.faults.kept.get(point)) {
+            self.faults.chains.insert(machine.id.clone(), chain.clone());
+        }
         // Ответ `Create` — ещё `stopped`; запуск следует за ним.
         self.happen(What::MachineCreated(events::MachineCreated { machine: machine.id.clone() }));
         self.machines.insert(machine.id.clone(), machine.clone());
@@ -171,16 +176,24 @@ impl State {
 
     fn stop(&mut self, id: &str) -> Result<Wanted, Status> {
         let machine = self.machine(id)?;
+        let asked = machine.wanted != i32::from(Phase::Stopped);
         machine.wanted = Phase::Stopped.into();
         // Не запускавшаяся уже стоит: фазу она менять не будет, и воркер у неё забирают сразу.
         if machine.phase() == Phase::Stopped {
             machine.on = None;
         }
+        if asked {
+            self.happen(What::Changed(events::Changed { of: Of::Machine.into(), id: id.to_owned(), gone: false }));
+        }
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
 
     /// Машина доходит до того, чего от неё хотят, если её за это время не удалили. Ответ — как у `boot`.
-    fn arrive(&mut self, id: &str) -> Option<bool> {
+    pub(crate) fn arrive(&mut self, id: &str) -> Option<bool> {
+        // Без связи воркер ничего не делает.
+        if self.cut_off(id) {
+            return None;
+        }
         let machine = self.machines.get_mut(id).filter(|m| m.phase != m.wanted)?;
         let (from, to) = (machine.phase, machine.wanted);
         machine.phase = to;
@@ -190,7 +203,7 @@ impl State {
         }
         self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
         if to == i32::from(Phase::Stopped) {
-            self.memory.remove(id);
+            self.forget_memory(id);
             // Что не успело стать готовым до самой остановки, уже не станет.
             self.fail_points(id, STOPPED);
             return None;
@@ -199,8 +212,9 @@ impl State {
     }
 
     fn remove(&mut self, id: &str) -> Result<api::RemoveAnswer, Status> {
-        let phase = self.machine(id)?.phase();
-        if matches!(phase, Phase::Running | Phase::Paused) {
+        let found = self.machine(id)?;
+        let (phase, on) = (found.phase(), found.on.clone());
+        if matches!(phase, Phase::Running | Phase::Paused) && !self.dead(on.as_deref()) {
             return Err(refusal::wrong_phase(phase));
         }
         let machine = self.machines.remove(id).ok_or_else(|| refusal::no_machine(id))?;
@@ -209,8 +223,20 @@ impl State {
             Device::Net(_) => None,
         });
         let answer = api::RemoveAnswer { removed: id.to_owned(), left: left.collect() };
-        self.memory.remove(id);
-        self.happen(What::MachineRemoved(events::MachineRemoved { machine: id.to_owned() }));
+        match on.filter(|on| self.unreachable(Some(on))) {
+            Some(on) => {
+                self.faults.orphans.insert(id.to_owned(), on);
+            }
+            None => self.forget_memory(id),
+        }
+        // Порт остаётся за владельцем, без цели — тем же коммитом.
+        let mut happened = vec![What::MachineRemoved(events::MachineRemoved { machine: id.to_owned() })];
+        for port in self.ports.values_mut().filter(|p| p.to.as_ref().is_some_and(|to| to.machine == id)) {
+            port.to = None;
+            happened.push(What::Changed(events::Changed { of: Of::Port.into(), id: port.id.clone(), gone: false }));
+        }
+        self.happen_together(happened);
+        self.fail_points(id, REMOVED);
         Ok(answer)
     }
 
@@ -328,7 +354,9 @@ impl Machine for Api {
         // Ответ — это «принято»; сам снимок делается позже и снаружи виден только по `Ready`.
         let id = point.id.clone();
         let taken = id.clone();
-        self.0.later(delays.taken, move |state| state.snapshot(&taken));
+        self.0.later(delays.taken, move |state| {
+            state.snapshot(&taken);
+        });
         self.0.later(delays.taken.saturating_add(delays.ready), move |state| state.keep(&id));
         Ok(Response::new(point))
     }

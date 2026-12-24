@@ -9,6 +9,9 @@ use virtax_control_api::cluster::{self as api, Event, cluster_server::Cluster, e
 
 use crate::{Api, CONTROL, WORKERS, gone};
 
+/// Пул подделки. Запас — как у virtax: 5%, но не меньше 64 ГиБ и не больше половины.
+const POOL: u64 = 1 << 40;
+
 impl Api {
     /// Он же лидер: SDK соединяется с `at:7400`.
     fn control(&self) -> proto::Control {
@@ -16,7 +19,7 @@ impl Api {
     }
 }
 
-/// Относится ли событие к тому, о чём спросили. Событий об узлах здесь пока нет.
+/// Относится ли событие к тому, о чём спросили.
 fn about(event: &Event, asked: &api::EventsRequest) -> bool {
     let machine = match &event.what {
         Some(What::MachineCreated(e)) => Some(&e.machine),
@@ -26,27 +29,42 @@ fn about(event: &Event, asked: &api::EventsRequest) -> bool {
         Some(What::PointReady(e)) => Some(&e.of),
         Some(What::PointFailed(e)) => Some(&e.of),
         Some(What::PointRemoved(e)) => Some(&e.of),
+        Some(What::Changed(e)) if e.of() == api::changed::Of::Machine => Some(&e.id),
         _ => None,
     };
-    asked.node.is_none() && asked.machine.as_ref().is_none_or(|asked| machine == Some(asked))
+    let node = match &event.what {
+        Some(What::NodeHealth(e)) => Some(&e.node),
+        _ => None,
+    };
+    asked.node.as_ref().is_none_or(|asked| node == Some(asked))
+        && asked.machine.as_ref().is_none_or(|asked| machine == Some(asked))
 }
 
 #[tonic::async_trait]
 impl Cluster for Api {
     async fn nodes(&self, _: Request<api::NodesRequest>) -> Result<Response<api::NodesAnswer>, Status> {
-        let members = WORKERS.map(|name| {
+        let dead = WORKERS.map(|name| self.0.lock().dead(Some(name)));
+        let members = WORKERS.iter().zip(dead).map(|(&name, dead)| {
+            let health = if dead { proto::Health::Dead } else { proto::Health::Alive };
             let worker = proto::Worker { name: name.to_owned(), at: self.0.at.to_string() };
             proto::Member {
                 node: Some(proto::Learner { kind: Some(proto::learner::Kind::Worker(worker)) }),
                 membership: proto::Membership::Serving.into(),
                 placement: Some(proto::Placement::Included.into()),
-                health: proto::Health::Alive.into(),
+                health: health.into(),
                 ..proto::Member::default()
             }
         });
         let control = self.control();
         let leader = Some(control.name.clone());
-        Ok(Response::new(api::NodesAnswer { controls: vec![control], members: members.to_vec(), leader }))
+        Ok(Response::new(api::NodesAnswer { controls: vec![control], members: members.collect(), leader }))
+    }
+
+    async fn pool(&self, _: Request<api::PoolRequest>) -> Result<Response<api::PoolAnswer>, Status> {
+        let used = self.0.lock().pool_used();
+        let volume = api::PoolVolumeSeen { volume: "pool".to_owned(), size: POOL, used, ..Default::default() };
+        let reserve = (POOL / 20).clamp(64 << 30, POOL / 2);
+        Ok(Response::new(api::PoolAnswer { volumes: vec![volume], reserve }))
     }
 
     async fn leadership(

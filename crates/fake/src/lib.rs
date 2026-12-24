@@ -4,8 +4,10 @@ mod cluster;
 mod guest;
 mod hosted;
 mod machine;
+mod net;
 mod refusal;
 mod storage;
+mod worker;
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
@@ -21,17 +23,21 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::Status;
 use tonic::transport::Server;
-use virtax_cluster_proto::Placed;
+use tonic::{Request, Status};
+use virtax_cluster_proto::{Placed, PublicPort};
 use virtax_control_api::cluster::{Event, cluster_server::ClusterServer, event::What};
 use virtax_control_api::disk::disk_server::DiskServer;
 use virtax_control_api::inside::inside_server::InsideServer;
 use virtax_control_api::machine::machine_server::MachineServer;
+use virtax_control_api::network::network_server::NetworkServer;
 use virtax_control_api::point::point_server::PointServer;
-use virtax_machine::proto::{Described, Disk, Labels, Matching, Point, Tags};
+use virtax_control_api::port::port_server::PortServer;
+use virtax_machine::proto::{Described, Disk, Labels, Matching, Network, Point, Tags};
 
-/// Единственная сеть подделки: вызовов Network у неё нет.
+pub use net::Reach;
+
+/// Сеть, которая есть с самого начала; другие создают через `Network/Create`.
 pub const NETWORK: &str = "default";
 /// Имя единственного control-узла.
 const CONTROL: &str = "control-1";
@@ -56,12 +62,26 @@ pub struct Delays {
     pub start: Duration,
     /// От запуска guest-сервиса до того, как он слушает сокет.
     pub guest: Duration,
+    /// `dead_after`: от потери воркера до `dead`.
+    pub dead: Duration,
+    /// Сколько идёт слияние слоёв памяти после удаления точек.
+    pub merge: Duration,
 }
 
 impl Default for Delays {
     fn default() -> Self {
         let small = Duration::from_millis(20);
-        Self { taken: small, ready: small, empty: small, image: small, stop: small, start: small, guest: small }
+        Self {
+            taken: small,
+            ready: small,
+            empty: small,
+            image: small,
+            stop: small,
+            start: small,
+            guest: small,
+            dead: small,
+            merge: small,
+        }
     }
 }
 
@@ -82,13 +102,24 @@ impl Fake {
             changed: watch::Sender::new(()),
             stopped: watch::Sender::new(false),
         });
+        let default = Network { id: NETWORK.to_owned(), name: NETWORK.to_owned(), ..Network::default() };
+        world.lock().networks.insert(default.id.clone(), default);
         let api = Api(world.clone());
+        let refusing = world.clone();
+        let refuse = move |request: Request<()>| {
+            if std::mem::take(&mut refusing.lock().refuse) {
+                return Err(Status::internal("подделка отклонила вызов"));
+            }
+            Ok(request)
+        };
         let router = Server::builder()
             .add_service(ClusterServer::new(api.clone()))
-            .add_service(MachineServer::new(api.clone()))
-            .add_service(DiskServer::new(api.clone()))
-            .add_service(PointServer::new(api.clone()))
-            .add_service(InsideServer::new(api));
+            .add_service(MachineServer::with_interceptor(api.clone(), refuse.clone()))
+            .add_service(DiskServer::with_interceptor(api.clone(), refuse.clone()))
+            .add_service(PointServer::with_interceptor(api.clone(), refuse.clone()))
+            .add_service(PortServer::with_interceptor(api.clone(), refuse.clone()))
+            .add_service(NetworkServer::with_interceptor(api.clone(), refuse.clone()))
+            .add_service(InsideServer::with_interceptor(api, refuse));
         let stopping = world.clone();
         let keeper = world.clone();
         let server = tokio::spawn(async move {
@@ -214,7 +245,10 @@ impl World {
 
     /// Изменить состояние и разбудить ждущих.
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let answer = change(&mut self.lock());
+        let mut state = self.lock();
+        let answer = change(&mut state);
+        state.note_reach();
+        drop(state);
         self.changed.send_replace(());
         answer
     }
@@ -271,6 +305,15 @@ struct State {
     /// Что ушло наружу, по машинам.
     sent: BTreeMap<String, Vec<String>>,
     agent_socket: Option<PathBuf>,
+    faults: worker::Faults,
+    /// Следующий вызов получает отказ.
+    refuse: bool,
+    ports: BTreeMap<String, PublicPort>,
+    /// Что видели клиенты портов.
+    reached: BTreeMap<String, Vec<Reach>>,
+    networks: BTreeMap<String, Network>,
+    /// Слои каждого диска в пуле.
+    layers: BTreeMap<String, Vec<u64>>,
 }
 
 impl State {

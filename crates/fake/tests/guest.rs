@@ -380,3 +380,25 @@ async fn the_snapshot_is_taken_after_the_answer_and_the_agent_starts_after_the_s
     let refused = ask(&client, &efi.id, StatusRequest {}).await;
     assert!(matches!(refused, Err(Error::Conflict(virtax::Conflict::NoInit { .. }))), "{refused:?}");
 }
+
+#[tokio::test]
+async fn a_rebooted_worker_boots_the_guest_anew_and_a_dead_one_answers_nothing() {
+    let (fake, client) = start().await;
+    let (id, address) = guarded(&client).await;
+    let before = ask(&client, &id, StatusRequest {}).await.expect("агент");
+    let mut host = worker(&fake, "worker-1").await;
+
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.kill_worker("worker-1");
+    let asked = WhoIsRequest { address: address.clone() };
+    let refused = host.who_is(asked.clone()).await.expect_err("воркер без питания");
+    assert_eq!(refused.code(), Code::Unavailable);
+    let refused = ask(&client, &id, StatusRequest {}).await;
+    assert!(matches!(refused, Err(Error::Unavailable(_) | Error::Transport(_))), "{refused:?}");
+
+    fake.return_worker("worker-1");
+    listening(&client, &id).await;
+    let after = ask(&client, &id, StatusRequest {}).await.expect("агент");
+    assert_ne!(after.boot_id, before.boot_id);
+    assert_eq!(host.who_is(asked).await.expect("машина").into_inner().id, id.to_string());
+}
