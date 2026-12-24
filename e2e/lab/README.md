@@ -24,8 +24,25 @@ just first-day                     # дальше — docs/modules/deploy.md
 Образы берите из публичного реестра. Для реестра с частным адресом virtax требует `vx registry-credential`, а скрипты
 `e2e/` и `deploy/run/` флаг `--credentials` не передают.
 
-Память: `cluster` — 10 ГиБ (`LAB_MEM_CONTROL=2G`, `LAB_MEM_WORKER=4G` на каждого из двух), `single` — 4 ГиБ. Настройки —
-в начале `lab.sh`.
+Память: `cluster` — 10 ГиБ (`LAB_MEM_CONTROL=2G`, `LAB_MEM_WORKER=4G` на каждого из двух), `single` — 4 ГиБ. В эмуляции
+кластеру хватало и `LAB_MEM_WORKER=3G`. Настройки — в начале `lab.sh`.
+
+### Самый короткий путь: ноутбук с KVM и эксперимент 1
+
+Один узел, 4 ГиБ памяти, около 60 ГиБ свободного места, наши образы не нужны. С этого начинается ответ на Go/No-Go.
+Проверено не это: в эмуляции так ставили кластер. Одиночный узел и KVM — ещё нет.
+
+```bash
+sudo pacman -S --needed qemu-base libisoburn jq just   # Arch; в Ubuntu — qemu-system-x86 qemu-utils xorriso jq just
+export LAB_DIR=/data/lazarus-lab                       # где есть место
+e2e/lab/lab.sh up single
+eval "$(e2e/lab/lab.sh env)"
+just first-day && just secrets && just install base
+eval "$(e2e/lab/lab.sh env)"                           # появился ключ API
+deploy/run/exp-1.sh                                    # отчёт — в results/
+```
+
+Ещё нужен `vx` 0.1.18 в `PATH`. `just install` скачивает установщик virtax и сверяет его сумму.
 
 Диски тонкие и лежат в `LAB_DIR` (по умолчанию `.lazarus-state/lab`), но файл пула только растёт: место, которое virtax
 освободил, он займёт снова, а диску этой машины не вернёт. За 10 часов проб в эмуляции `control/disk.qcow2` дорос до
