@@ -21,7 +21,7 @@
 | `docs/architecture/adr/NNNN-*.md` | решения | лид |
 | `docs/architecture/deps.allow` | разрешённые зависимости → ADR | лид через ADR |
 | `docs/state/MILESTONES.md` | вехи, критерии и инструкции демо | лид |
-| `docs/modules/<модуль>.md` | назначение, публичный API | воркер модуля |
+| `docs/modules/<модуль>.md` | назначение, публичный API; устройство, если не помещается, — `<модуль>-<тема>.md` | воркер модуля |
 | `MODULES` | модуль → пути | лид через ADR |
 | STATE (в bd, `scripts/hydrate state`) | «где мы сейчас», ≤4000 симв. | лид |
 | `.beads/` и ветка `claude/longhaul-state` | база задач и её копия | только `bd` и `scripts/state` |
