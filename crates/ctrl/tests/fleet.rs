@@ -1151,6 +1151,10 @@ async fn new_machine_that_does_not_start_is_an_alarm_and_the_standby_stays() {
         let answer = rig.fleet.protect(&now.machine, standby).recv().await.expect("ответ");
         assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
     }
+    // Кластер её ещё запустит: сколько бы сроков ни вышло, ждём эту машину, а не поднимаем следующую.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let now = rig.unit();
+    assert_eq!((now.state(), now.term), (State::Restoring, 2));
 }
 
 /// Защита с одной выпущенной эпохой, портом и стоянкой: что случится с новой машиной, решает тест.
@@ -1200,6 +1204,13 @@ impl Doomed {
         assert!(self.rig.fake.written(&new).contains(&"before".to_owned()));
         let promotes = self.rig.promotes.lock().unwrap().clone();
         assert!(promotes.iter().all(|(machine, _)| *machine != lost.id.to_string()), "{promotes:?}");
+    }
+
+    /// Первый failover остался единственным: выпущенное в памяти новой машины, от старой ничего нет.
+    async fn left_alone(&mut self) {
+        self.rig.no_second_failover().await;
+        let new = self.rig.moved(&self.old.clone(), &self.port, 2, self.epoch, WORKERS[1]).await;
+        assert!(self.rig.fake.written(&new).contains(&"before".to_owned()));
     }
 }
 
@@ -1265,23 +1276,42 @@ async fn read_of_the_old_machine_that_ends_after_restored_is_ignored() {
     case.rig.fake.set_delays(Delays::default());
     case.rig.state(&case.unit, State::Protected).await;
     go.notify_one();
-    case.rig.no_second_failover().await;
+    case.left_alone().await;
 }
 
 #[tokio::test]
 async fn death_of_the_former_worker_told_after_restored_leaves_the_new_machine_alone() {
     let mut case = doomed(Settings::default()).await;
     case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
-    // Смерти прежнего воркера идут без перерыва: часть разбирается уже после переезда.
-    let (inject, unit) = (case.rig.cloud.inject.clone(), case.unit.clone());
+    // Смерти прежнего воркера идут без перерыва: очередь полна, и после переезда в ней остаются неразобранные.
+    let inject = case.rig.cloud.inject.clone();
     let mut dying = JoinSet::new();
     dying.spawn(async move {
         let inject = inject.lock().unwrap().clone().expect("подписка");
         let dead = CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false };
-        while inject.send(dead.clone()).await.is_ok() {
-            tokio::time::sleep(Duration::from_micros(200)).await;
-        }
+        while inject.send(dead.clone()).await.is_ok() {}
     });
-    case.rig.failed_over(&unit).await;
-    case.rig.no_second_failover().await;
+    case.rig.state(&case.unit, State::Arming).await;
+    dying.abort_all();
+    case.rig.state(&case.unit, State::Protected).await;
+    case.left_alone().await;
+}
+
+/// До новой базовой точки поднимать больше не из чего: E_last цела, и следующий отказ начинает с неё (A-21).
+#[tokio::test]
+async fn new_machine_lost_before_its_base_point_is_raised_from_the_same_e_last() {
+    let mut rig = rig(Settings::default()).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    let epoch = rig.unit().epoch;
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.step(2, Step::Ports).await;
+    // Копии дисков готовы, а новая базовая точка не будет.
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    rig.state(&unit, State::Arming).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.fake.set_delays(Delays::default());
+    rig.fake.kill_vmm(&rig.unit().machine).expect("VMM новой убит");
+    rig.failed_over(&unit).await;
+    assert_eq!(rig.unit().term, 3);
+    assert!(rig.steps(3).iter().all(|step| step.epoch == epoch), "{:?}", rig.steps(3));
 }
