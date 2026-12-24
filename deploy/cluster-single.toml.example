@@ -1,0 +1,56 @@
+# Один сервер: control, worker и ingress на одной машине. virtax 0.1.18 (ADR-0008).
+# Шаблон: ${ИМЯ} подставляет deploy/render.sh из окружения (.env.example). Готовый cluster.toml в git не попадает.
+# Адрес сервера не должен лежать в блоке машин 10.64.0.0/10. Если лежит — задай [cluster] addresses другим блоком.
+# Второй воркер к такой установке не добавить.
+
+[release]
+version = "0.1.18"
+
+[cluster]
+ssh = "${LAZARUS_CONTROL_SSH}"
+at = "${LAZARUS_CONTROL_AT}"
+dead_after = 12 # старт; наименьшее значение ищет эксперимент 2
+name_servers = ["${LAZARUS_DNS}"]
+
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["${LAZARUS_PUBLIC_ADDRESS}/32"]
+only = [{ from = 30000, to = 32767 }]
+
+[cluster.worker]
+outside = "${LAZARUS_OUTSIDE_IF}"
+
+[[control]]
+name = "ctl-0"
+
+[[worker]]
+name = "worker-0"
+
+# Пул — файл. Расход: каждая эпоха защиты занимает не меньше 64 МиБ на диск машины и не отдаёт их, пока диск жив
+# (A-37): при 4 эпохах в секунду около 15 ГиБ в минуту. Запас virtax — 5 %, но не меньше 64 ГиБ и не больше
+# половины пула: у пула меньше 128 ГиБ под него уходит половина. Размер выбирает человек.
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "${LAZARUS_POOL_SIZE}"
+
+[[ingress]]
+name = "ingress-0"
+addresses = ["${LAZARUS_PUBLIC_ADDRESS}"]
+
+# >>> services: подставляются только при `just install full` — нужны образы и секрет в хранилище
+[[cluster.host_services]]
+name = "lazarus-host"
+at = "10.64.255.201" # адрес из блока машин; меняешь [cluster] addresses — меняй и его
+image = "${LAZARUS_HOST_IMAGE}"
+command = ["/lazarus-host"]
+# Имена в config читает lazarus-host: адрес контроллера (на control-узле, виден с узлов) и CA, которому он верит.
+config = { ctrl = "https://${LAZARUS_CONTROL_AT}:7600", ca = "${LAZARUS_CA_PEM}" }
+variables = { LAZARUS_TOKEN = { store = "${LAZARUS_STORE_ID}", name = "host-token" } }
+
+[[cluster.guest_services]]
+name = "lazarus-guest"
+image = "${LAZARUS_GUEST_IMAGE}"
+command = ["/lazarus-guest"]
+hooks = ["after-start-from-point", "after-wake"]
+# <<< services

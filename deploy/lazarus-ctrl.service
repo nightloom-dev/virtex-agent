@@ -1,0 +1,19 @@
+[Unit]
+Description=lazarus-ctrl
+After=network-online.target virtax-control.service
+Wants=network-online.target
+# Перезапускать всегда: без этого после пяти быстрых падений systemd оставит юнит лежать.
+StartLimitIntervalSec=0
+
+[Service]
+User=lazarus
+EnvironmentFile=/etc/lazarus/ctrl.env
+ExecStart=/usr/local/bin/lazarus-ctrl
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

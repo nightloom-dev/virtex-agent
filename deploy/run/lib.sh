@@ -1,0 +1,211 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # STATE, SECRETS, VIRTAX_VERSION читают те, кто подключает
+# Общее для скриптов стенда: проверка окружения, ssh только к узлам из списка, файл результата.
+# Подключать: . "$(dirname "$0")/run/lib.sh" (из deploy/run/ — . "$(dirname "$0")/lib.sh").
+# После result_start свой trap на EXIT и сигналы не ставить: он отменит итог и вычистку адресов. Уборка — result_cleanup.
+set -euo pipefail
+shopt -s inherit_errexit
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# Оба каталога в .gitignore. .virtax-state принадлежит virtax-install: чужие файлы в нём он считает порчей состояния.
+STATE=$ROOT/.virtax-state
+SECRETS=$ROOT/.lazarus-state   # наши ключи, токены, скачанный установщик
+# shellcheck disable=SC2034
+VIRTAX_VERSION=0.1.18
+VIRTAX_BUILD=b987270b0e13a273 # поле cluster в manifest.json этого релиза
+RUN_ARGS=("$@")             # аргументы подключившего скрипта — для строки «команда»
+CLEANUPS=()
+OWN_NAMES=()                # как узлы зовут себя сами: в их журналах и в ошибках sudo
+
+die() { printf 'ошибка: %s\n' "$*" >&2; exit 1; }
+
+# need ИМЯ… — все переменные заданы; иначе называет все пропущенные. Звать до первого действия.
+need() {
+    local name missing=()
+    for name in "$@"; do
+        [[ -n ${!name:-} ]] || missing+=("$name")
+    done
+    ((${#missing[@]} == 0)) || die "не заданы переменные окружения: ${missing[*]} (см. .env.example)"
+}
+
+need_cmd() {
+    local cmd
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null || die "нет программы $cmd"
+    done
+}
+
+# Список узлов стенда по LAZARUS_LAYOUT. К другим скрипты не ходят (ADR-0007).
+nodes() {
+    need LAZARUS_LAYOUT
+    case $LAZARUS_LAYOUT in
+        single) echo control ;;
+        cluster) echo control worker1 worker2 ;;
+        *) die "LAZARUS_LAYOUT: single или cluster, а не '$LAZARUS_LAYOUT'" ;;
+    esac
+}
+
+workers() {
+    local list
+    list=$(nodes)
+    if [[ $list == control ]]; then echo control; else echo "${list#control }"; fi
+}
+
+# ssh_node УЗЕЛ КОМАНДА… — УЗЕЛ из nodes, адрес берётся из LAZARUS_<УЗЕЛ>_SSH.
+ssh_node() {
+    local node=$1 list var
+    shift
+    list=$(nodes)
+    [[ " $list " == *" $node "* ]] || die "узла '$node' нет в списке стенда: $list"
+    var=LAZARUS_${node^^}_SSH
+    need "$var"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -- "${!var}" "$@"
+}
+
+# Сборку называет сам кластер, но она может быть общей у двух релизов: номер читаем из записи установщика на
+# control-узле. Нужны vx, jq, VIRTAX_API и VIRTAX_API_KEY.
+cluster_version() {
+    local out release
+    need VIRTAX_API VIRTAX_API_KEY
+    need_cmd vx jq
+    out=$(vx cluster version --json)
+    jq -e --arg build "$VIRTAX_BUILD" '.build == $build and ((.differing // []) | length == 0)' <<<"$out" >/dev/null ||
+        die "в кластере не сборка virtax $VIRTAX_VERSION ($VIRTAX_BUILD): $out"
+    release=$(ssh_node control 'head -n 1 /var/lib/virtax/installed-server-version-control') ||
+        die "control: не прочитал номер релиза"
+    [[ $release == "$VIRTAX_VERSION" ]] || die "на control стоит virtax '$release', а не $VIRTAX_VERSION"
+    printf '%s, сборка %s' "$release" "$VIRTAX_BUILD"
+}
+
+# Железо узлов без имён и адресов. Без /dev/kvm на воркере чисел не пишем (ADR-0009).
+hardware() {
+    local node line list
+    list=$(workers)
+    for node in $list; do
+        # shellcheck disable=SC2016
+        line=$(ssh_node "$node" 'test -e /dev/kvm && echo "ядро $(uname -r), CPU $(nproc), $(grep MemTotal /proc/meminfo | tr -s " "), виртуализация $(systemd-detect-virt || true)"') ||
+            die "$node: нет /dev/kvm или узел не отвечает по ssh"
+        printf -- '- железо %s: %s\n' "$node" "$line"
+    done
+}
+
+# result_start ИМЯ — results/<время>-<имя>.md с шапкой; путь — в $RESULT. Итог (и провал, и прерывание)
+# дописывается при выходе, адреса и имена серверов из файла вычищаются (ADR-0010). Не собралась шапка — файла нет.
+result_start() {
+    local name=$1 version commit hw now changes list node own
+    version=$(cluster_version)
+    commit=$(git -C "$ROOT" rev-parse --short HEAD)
+    changes=$(git -C "$ROOT" status --porcelain -- . ':(exclude)results')
+    [[ -z $changes ]] || commit+=" (есть незакоммиченные правки)"
+    hw=$(hardware)
+    list=$(nodes)
+    for node in $list; do
+        own=$(ssh_node "$node" 'uname -n; timeout 5 hostname -f 2>/dev/null || true') || die "$node: узел не назвал своё имя"
+        mapfile -t -O "${#OWN_NAMES[@]}" OWN_NAMES <<<"$own"
+    done
+    now=$(date -u +%Y-%m-%dT%H%M%SZ)
+    mkdir -p "$ROOT/results"
+    RESULT=$ROOT/results/$now-$name.md
+    printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
+        "$name" "$now" "$commit" "$version" "$hw" "${0#"$ROOT"/}${RUN_ARGS[*]:+ ${RUN_ARGS[*]}}" >"$RESULT"
+    trap result_finish EXIT
+    # Без этих trap прерванный прогон попал бы в EXIT с кодом последней удачной команды. Первым делом обработчик
+    # заглушает остальные: второй сигнал, пришедший вместе с первым, оборвал бы result_finish на входе.
+    trap 'trap : INT TERM HUP PIPE; exit 130' INT
+    trap 'trap : INT TERM HUP PIPE; exit 143' TERM
+    trap 'trap : INT TERM HUP PIPE; exit 129' HUP
+    trap 'trap : INT TERM HUP PIPE; exit 141' PIPE # читатель вывода ушёл раньше: deploy/run/<опыт>.sh | head
+}
+
+# result_cleanup ФУНКЦИЯ — вызвать при выходе, до итога (убрать машины опыта и т. п.).
+result_cleanup() { CLEANUPS+=("$1"); }
+
+result_finish() {
+    local code=$? cleanup rc failed
+    trap : INT TERM HUP PIPE # второй сигнал прерывает уборку, но не запись итога и не вычистку адресов
+    for cleanup in "${CLEANUPS[@]}"; do
+        # В подоболочке: die внутри уборки не должен отменить итог. Без «||» после неё: иначе set -e внутри не действует.
+        # Вывод — в файл: в закрытый stdout (… | head) уборка умерла бы на первом же echo.
+        set +e
+        (set -e; "$cleanup") >>"$RESULT" 2>&1
+        rc=$?
+        set -e
+        ((rc == 0)) || {
+            failed="уборка $cleanup не удалась, код $rc"
+            printf '%s\n' "$failed" >>"$RESULT"
+            printf '%s, подробности в %s\n' "$failed" "$RESULT" >&2 || true # stderr мог уже закрыться
+            ((code)) || code=1
+        }
+    done
+    trap '' INT TERM HUP PIPE # дальше сигналов не слышат и дочерние процессы: оборванный sed оставил бы пустой файл
+    if ((code == 0)); then
+        printf '\nитог: успех\n' >>"$RESULT"
+    else
+        printf '\nитог: ПРОВАЛ, код %s\n' "$code" >>"$RESULT"
+    fi
+    scrub "$RESULT"
+    exit "$code"
+}
+
+# ssh_names ЦЕЛЬ — под какими именами ssh пишет о ней в своих ошибках: там не псевдоним из ~/.ssh/config, а логин и
+# настоящее имя, и не только самого узла, но и промежуточных. Их тоже записывают псевдонимами. -G к узлам не ходит.
+ssh_names() {
+    local i key value login jump
+    local -a ask=("$1")
+    for ((i = 0; i < ${#ask[@]} && i < 16; i++)); do # предел — на случай промежуточных по кругу
+        while read -r key value; do
+            case $key in
+                user) login=$value ;; # в ответе идёт раньше имён
+                hostname | hostkeyalias) echo "$login@$value" ;;
+                proxyjump)
+                    for jump in ${value//,/ }; do
+                        echo "$jump"
+                        ask+=("ssh://${jump#ssh://}") # без ssh:// порт сочтут частью имени
+                    done
+                    ;;
+            esac
+        done < <(ssh -G -- "${ask[i]}" 2>/dev/null)
+    done
+}
+
+# Всё, что выдаёт стенд, по одному в строке: адреса и имена из окружения, от ssh и от самих узлов.
+stand_names() {
+    local var
+    printf '%s\n' "${OWN_NAMES[@]}"
+    for var in "${!LAZARUS_@}" VIRTAX_API; do
+        case $var in
+            VIRTAX_API | LAZARUS_*_SSH | LAZARUS_*_AT | LAZARUS_PUBLIC_ADDRESS | LAZARUS_CTRL | LAZARUS_NVME_PATH) ;;
+            *) continue ;;
+        esac
+        printf '%s\n' "${!var:-}"
+        [[ $var != LAZARUS_*_SSH || -z ${!var:-} ]] || ssh_names "${!var}"
+    done
+}
+
+# scrub ФАЙЛ — заменяет на <адрес> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6.
+scrub() {
+    local file=$1 value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
+    local -a hide=()
+    while read -r value; do
+        host=${value#*://}
+        host=${host%%/*}
+        [[ $host != *@* ]] || hide+=("${host%@*}") # логин встречается и сам по себе: /home/<логин>
+        host=${host##*@}
+        hide+=("$value" "$host")
+        if [[ $host =~ ^([^:]+|\[.*\]):[0-9]+$ ]]; then hide+=("${BASH_REMATCH[1]}"); fi
+    done < <(stand_names)
+    # Длинные раньше коротких: иначе от ctl.example.net при коротком имени ctl останется домен.
+    mapfile -t hide < <(printf '%s\n' "${hide[@]}" | awk '{ print length "\t" $0 }' | sort -rn | cut -f 2-)
+    text=$(<"$file")
+    for value in "${hide[@]}"; do
+        case $value in
+            # Короткое, имя роли и общие слова ничего не выдают, а текст портят.
+            ?? | ? | '' | control | worker1 | worker2 | root | ubuntu | debian | admin | localhost | lazarus | virtax) ;;
+            *) text=${text//"$value"/<адрес>} ;;
+        esac
+    done
+    local h='[0-9a-fA-F]{1,4}' edge='[^[:alnum:]_:]'
+    local v6="($h:){7}$h|$h(:$h){0,6}::($h(:$h){0,6})?|::$h(:$h){0,6}"
+    sed -E -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<адрес>/g' \
+        -e ":again; s/(^|$edge)($v6)($edge|\$)/\\1<адрес>\\8/; t again" <<<"$text" >"$file"
+}

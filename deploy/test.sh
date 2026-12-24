@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Проверки обвязки без стенда: shellcheck, отказ без переменных, оба шаблона, сертификаты, сухой прогон установщика.
+# Работает в копии во временной папке. Скачивает virtax-install, если его там нет. Нужны shellcheck, openssl, python3.
+# shellcheck source=deploy/run/lib.sh
+. "$(dirname "$0")/run/lib.sh"
+
+need_cmd shellcheck openssl python3 curl
+shellcheck -x -P "$ROOT" "$ROOT"/deploy/*.sh "$ROOT"/deploy/run/*.sh
+
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+cp -r "$ROOT/deploy" "$copy/"
+clean() { env -i PATH="$PATH" HOME="$copy" ${HTTPS_PROXY:+HTTPS_PROXY="$HTTPS_PROXY"} "$@"; }
+
+# Без переменной — её имя и никаких действий.
+fails_naming() {
+    local name=$1 out
+    shift
+    if out=$(clean "$@" 2>&1); then die "прошло без $name: $*"; fi
+    [[ $out == *"$name"* ]] || die "$*: не назвал $name: $out"
+}
+fails_naming LAZARUS_LAYOUT "$copy/deploy/render.sh" base
+fails_naming LAZARUS_PUBLIC_ADDRESS LAZARUS_LAYOUT=single "$copy/deploy/install.sh" base
+fails_naming VIRTAX_API "$copy/deploy/virtax-secrets.sh"
+fails_naming LAZARUS_CTRL_BIN "$copy/deploy/ctrl-unit.sh"
+fails_naming LAZARUS_CONTROL_SSH LAZARUS_LAYOUT=single "$copy/deploy/run/first-day.sh"
+[[ ! -e $copy/cluster.toml && ! -e $copy/.virtax-state && ! -e $copy/.lazarus-state ]] || die "скрипт без переменных что-то создал"
+# shellcheck disable=SC2016
+fails_naming "нет в списке" LAZARUS_LAYOUT=single bash -c '. "$0"; ssh_node worker2 true' "$copy/deploy/run/lib.sh"
+
+clean "$copy/deploy/secrets.sh" 2>/dev/null
+dir=$copy/.lazarus-state
+openssl verify -x509_strict -purpose sslserver -verify_hostname lazarus-ctrl -CAfile "$dir/ca.pem" "$dir/ctrl.pem" >/dev/null
+if cmp -s "$dir/host-token" "$dir/operator-token"; then die "токены совпали"; fi
+
+# Файл результата и то, что уходит на узлы. vx и ssh здесь заменены заглушками — это не virtax. Ответ vx —
+# дословный от virtax-control 0.1.18 (`vx cluster version --json`).
+mkdir "$copy/stub"
+cat >"$copy/stub/vx" <<'EOF'
+#!/bin/sh
+echo "{\"build\":\"${STUB_BUILD:-b987270b0e13a273}\",\"differing\":[${STUB_DIFFERING:-}],\"rules\":9}"
+EOF
+cat >"$copy/stub/ssh" <<'EOF'
+#!/bin/sh
+for last; do target=$prev prev=$last; done
+# Ответ -G — как у настоящего ssh, только короче. Имя промежуточного он понимает лишь после ssh://, а перебирающий их
+# по кругу здесь не остановится сам: outer ведёт обратно к bastion.
+[ "$1" != -G ] || {
+    case $last in
+        ssh://op@bastion:2222 | ssh://bastion) printf 'user op\nhostname jump.example.org\nproxyjump outer\n' ;;
+        ssh://outer) printf 'user op\nhostname outer-gate.example.org\nproxyjump bastion\n' ;;
+        ssh://*) printf 'user op\nhostname %s\n' "${last#ssh://}" ;;
+        *) printf 'user ops-login\nhostname real-name.example.net\nhostkeyalias key-alias\n'
+            printf 'proxyjump op@bastion:2222,b2.example.org\n' ;;
+    esac
+    exit
+}
+case $last in
+    *'uname -n'*)
+        case $target in
+            u@w1) echo own-first ;;
+            u@w2) echo own-second ;;
+            *) printf 'own-name\nown-name.internal.example\n' ;;
+        esac ;;
+    *installed-server-version-control*) echo "${STUB_RELEASE:-0.1.18}" ;;
+    *'tar -x'*) cat >"$HOME/stage.tar" ;;
+    *'uname -r && '* | *'sudo -n true'*) echo 6.17.0 ;;
+    *'echo "ядро'*) [ -z "${STUB_NO_KVM:-}" ] || exit 1
+        echo "ядро 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.lab.example, время 12:34:56" ;;
+    *apt-get*) [ -z "${STUB_NO_LISTS:-}" ] ;;
+    *'ip -o -4 addr'*) echo "2: eth0    inet 192.0.2.10/24 scope global eth0"
+        echo "3: eth1    inet 192.0.2.11/32 scope global eth1"
+        echo "3: eth1    inet 192.0.2.12/32 scope global eth1" ;;
+esac
+EOF
+chmod +x "$copy/stub/vx" "$copy/stub/ssh"
+git -C "$copy" init -q
+printf '/stub/\n/late/\n/err\n/.lazarus-state/\n' >"$copy/.gitignore"
+git -C "$copy" add .gitignore deploy
+git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
+# Имя узла — начало имени API: вычистить надо оба целиком.
+stubbed=(PATH="$copy/stub:$PATH" VIRTAX_API=https://stand-host.lab.example/ VIRTAX_API_KEY=x LAZARUS_LAYOUT=single
+    LAZARUS_CONTROL_SSH=u@stand-host LAZARUS_CONTROL_AT=192.0.2.10)
+cluster=(LAZARUS_LAYOUT=cluster LAZARUS_WORKER1_SSH=u@w1 LAZARUS_WORKER2_SSH=u@w2 LAZARUS_INGRESS_AT=192.0.2.11
+    LAZARUS_PUBLIC_ADDRESS=192.0.2.12)
+
+cat >"$copy/deploy/run/probe.sh" <<'EOF'
+# shellcheck shell=bash
+. "$(dirname "$0")/lib.sh"
+mode=$1
+result_start probe
+tidy() {
+    # Так ssh называет узел и промежуточных, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
+    echo "ssh: connect to host real-name.example.net port 22: через outer-gate.example.org, jump.example.org, bastion" >&2
+    echo "ops-login@real-name.example.net: Permission denied (key-alias), /home/ops-login" >&2
+    echo "Dec 24 00:12:01 own-first lazarus-host[812]: own-second, own-name.internal.example, at-name.example.net"
+    case $mode in
+        tidy-fails) false ;;
+        *-again) kill -INT 0; sleep 30 ;; # ещё один Ctrl-C: терминал шлёт его всей группе процессов
+    esac
+    echo "уборка выполнена"
+}
+result_cleanup tidy
+case $mode in
+    ok | tidy-fails | ok-again) echo "api stand-host.lab.example" >>"$RESULT" ;;
+    fail) false ;;
+    PIPE) while :; do echo "шаг"; done ;;
+    TERM-storm) (while kill -TERM $$; do :; done) 2>/dev/null & # второй сигнал придёт и на входе в result_finish
+        wait; while :; do :; done ;;
+    *) kill -"${mode%-again}" $$ ;;
+esac
+[[ $mode == *ok* || $mode == tidy-fails ]] || echo "не должно дойти" >>"$RESULT"
+EOF
+git -C "$copy" add deploy && git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m probe
+
+# Ctrl-C и во время вычистки адресов: файл не должен остаться пустым.
+mkdir "$copy/late"
+printf '#!/bin/sh\nkill -INT 0\nexec %s "$@"\n' "$(command -v sed)" >"$copy/late/sed"
+chmod +x "$copy/late/sed"
+
+# probe АРГУМЕНТ КОД ИТОГ [ЧТО СКАЗАНО ОБ УБОРКЕ]. Читатель вывода уходит после первой строки; setsid — своя группа процессов.
+probe() {
+    local code=0 report tidied=${4:-$'connect to host <адрес> port 22: через <адрес>, <адрес>, <адрес>
+<адрес>: Permission denied (<адрес>), /home/<адрес>
+Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <адрес>
+уборка выполнена'}
+    rm -rf "$copy/results"
+    mkdir "$copy/results" && touch "$copy/results/earlier.md"
+    # LAZARUS_CONTROL_AT здесь — имя, которое больше ниоткуда не известно.
+    clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_CONTROL_AT=at-name.example.net PATH="$copy/late:$copy/stub:$PATH" \
+        setsid -w bash "$copy/deploy/run/probe.sh" "$1" 2>"$copy/err" | head -n 1 >/dev/null || code=$?
+    ((code == $2)) || die "прогон $1: код $code вместо $2"
+    [[ -z ${4:-} || $(<"$copy/err") == *"$4"* ]] || die "прогон $1: в stderr нет '$4': $(<"$copy/err")"
+    report=$(cat "$copy"/results/*-probe.md)
+    for want in "- дата:" "- коммит:" "- virtax: 0.1.18, сборка b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
+        "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
+        [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
+    done
+    for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
+        "192.0.2" "fd00" "db8"; do
+        [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
+    done
+}
+probe ok 0 успех
+probe fail 1 "ПРОВАЛ, код 1"
+probe INT 130 "ПРОВАЛ, код 130"
+probe TERM 143 "ПРОВАЛ, код 143"
+probe HUP 129 "ПРОВАЛ, код 129"
+probe PIPE 141 "ПРОВАЛ, код 141"
+for _ in 1 2 3; do probe TERM-storm 143 "ПРОВАЛ, код 143"; done # второй сигнал попадает в опасный миг не каждый раз
+probe tidy-fails 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 1"
+probe HUP-again 129 "ПРОВАЛ, код 129" "уборка tidy не удалась, код 130"
+probe ok-again 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 130"
+
+# Чужой кластер или воркер без KVM: прогон не начинается, файла нет, причина названа.
+refuses() {
+    local want=$1 out
+    shift
+    rm -rf "$copy/results"
+    if out=$(clean "${stubbed[@]}" "$@" bash "$copy/deploy/run/probe.sh" ok 2>&1); then die "прошло: $*"; fi
+    [[ $out == *"$want"* ]] || die "$*: нет '$want': $out"
+    [[ ! -e $copy/results ]] || die "$*: появился файл результата"
+}
+refuses "не сборка virtax" STUB_BUILD=4c1d07e9a2b35f86
+refuses "не сборка virtax" STUB_DIFFERING='"ctl-0"'
+refuses "а не 0.1.18" STUB_RELEASE=0.1.17
+refuses "control: нет /dev/kvm" STUB_NO_KVM=1
+
+clean "${stubbed[@]}" "$copy/deploy/run/first-day.sh" >/dev/null || die "first-day не прошёл на годных узлах"
+clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth1 "$copy/deploy/run/first-day.sh" >/dev/null ||
+    die "first-day не прошёл на годном кластере"
+fails_naming LAZARUS_INGRESS_IF "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth0 "$copy/deploy/run/first-day.sh"
+if out=$(clean "${stubbed[@]}" STUB_NO_LISTS=1 "$copy/deploy/run/first-day.sh" 2>&1); then die "first-day без списков apt"; fi
+[[ $out == *"apt-get update"* ]] || die "first-day не назвал команду: $out"
+
+# На узлы уходят адреса, видимые с узлов, а не адреса оператора.
+clean "${stubbed[@]}" LAZARUS_CTRL_BIN=/bin/true "$copy/deploy/ctrl-unit.sh"
+env_file=$(tar -x -O -f "$copy/stage.tar" ./ctrl.env)
+for want in VIRTAX_API=192.0.2.10 LAZARUS_WORKER_ADDRS=worker-0=192.0.2.10; do
+    grep -qx "$want" <<<"$env_file" || die "в ctrl.env нет $want"
+done
+
+# Выдуманные значения: адреса из блоков для документации.
+values=(LAZARUS_PUBLIC_ADDRESS=203.0.113.10 LAZARUS_OUTSIDE_IF=eth0 LAZARUS_DNS=192.0.2.53 LAZARUS_POOL_SIZE=200GiB
+    LAZARUS_CONTROL_SSH=u@192.0.2.10 LAZARUS_CONTROL_AT=192.0.2.10 LAZARUS_INGRESS_AT=192.0.2.11
+    LAZARUS_INGRESS_IF=eth1
+    LAZARUS_WORKER1_SSH=u@192.0.2.20 LAZARUS_WORKER1_AT=192.0.2.20
+    LAZARUS_WORKER2_SSH=u@192.0.2.21 LAZARUS_WORKER2_AT=192.0.2.21
+    LAZARUS_WORKER1_HOST_ID=00000000-0000-4000-8000-000000000001
+    LAZARUS_WORKER2_HOST_ID=00000000-0000-4000-8000-000000000002
+    LAZARUS_NVME_PATH=192.0.2.30:4420 LAZARUS_NVME_SUBSYSTEM=nqn.2024-08.example:pool
+    LAZARUS_NVME_NGUID=00000000-0000-4000-8000-0000000000aa LAZARUS_STORE_ID=sto_0123456789abcdef0123
+    LAZARUS_HOST_IMAGE=registry.example.com/lazarus-host:t LAZARUS_GUEST_IMAGE=registry.example.com/lazarus-guest:t)
+
+# Часть правил (два узла на одном адресе) установщик проверяет только в настоящем up, после осмотра узлов. Заглушка ssh
+# отвечает на этот осмотр («сервер и его boot_id» по ssh-цели), на остальные скрипты молча и ничего не выполняет.
+# Дальше сверки ключей кластера up с ней не идёт.
+mkdir "$copy/nodes"
+cat >"$copy/nodes/ssh" <<'EOF'
+#!/bin/sh
+for last; do target=$prev prev=$last; done
+case $(cat) in
+    *os-release*) echo "host $target $target" ;;
+esac
+EOF
+chmod +x "$copy/nodes/ssh"
+up_stubbed() {
+    clean PATH="$copy/nodes:$PATH" "$copy/.lazarus-state/bin/virtax-install-$VIRTAX_VERSION" up "$copy/cluster.toml" \
+        --state "$(mktemp -d "$copy/state.XXXXXX")" 2>&1 || true
+}
+
+for layout in single cluster; do
+    for mode in base full; do
+        clean "${values[@]}" LAZARUS_LAYOUT=$layout "$copy/deploy/install.sh" $mode --dry-run >"$copy/log" 2>&1 ||
+            { cat "$copy/log" >&2; die "$layout $mode: установщик не принял файл"; }
+        python3 -I - "$copy/cluster.toml" "$dir/ca.pem" $mode $layout <<'PY'
+import sys, tomllib
+file = tomllib.load(open(sys.argv[1], "rb"))
+cluster = file["cluster"]
+# Без edge порты молча не работают, а на одном сервере карту ingress настраивает сам установщик.
+assert file["ingress"][0].get("edge") == (["eth1"] if sys.argv[4] == "cluster" else None)
+if sys.argv[3] == "full":
+    config = cluster["host_services"][0]["config"]
+    assert config["ca"] == open(sys.argv[2]).read(), "CA исказился"
+    assert config["ctrl"] == "https://192.0.2.10:7600", config["ctrl"]
+else:
+    assert "host_services" not in cluster and "guest_services" not in cluster
+PY
+        out=$(up_stubbed)
+        [[ $out == *"the state is not the one"* ]] || die "$layout $mode: up не прошёл осмотр узлов: $out"
+        echo "$layout $mode: принят virtax-install $VIRTAX_VERSION (--dry-run и проверки up до изменений)"
+    done
+done
+# Заглушка и правда доводит до проверки адресов: с одним адресом на ctl-0 и ingress-0 up отказывает.
+clean "${values[@]}" LAZARUS_LAYOUT=cluster LAZARUS_INGRESS_AT=192.0.2.10 "$copy/deploy/render.sh" base
+out=$(up_stubbed)
+[[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"

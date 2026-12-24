@@ -1,0 +1,22 @@
+# Стенд
+
+Значения — в `.env` по образцу `.env.example`. Уровень проверки: на virtax ничего из этого не запускалось; без стенда
+проверяет `just check-deploy`.
+
+## Первый день
+
+1. Только cluster: control и ingress стоят на одном сервере, но ingress нужен свой адрес (`LAZARUS_INGRESS_AT`).
+   На этом сервере: `sudo ip addr add <адрес>/32 dev <интерфейс>`; после перезагрузки адрес пропадёт, если не
+   записать его в настройку сети. Воркеры должны до него доходить (на GCP это alias IP range, см.
+   docs.virtax.dev, setup/install/google-cloud).
+   `LAZARUS_INGRESS_IF` — интерфейс, на котором стоит `LAZARUS_PUBLIC_ADDRESS`: без него публичные порты выделяются, но
+   не отвечают.
+2. `just first-day` — узлы: ssh, `sudo` без пароля, systemd; на воркерах ядро 6.17+, `/dev/kvm` и списки пакетов
+   apt. На воркерах GCP ещё выставить `net.ipv4.conf.all.rp_filter = 2`.
+3. `just secrets`.
+4. `just install base --dry-run`, затем `just install base`. Ключи кластера появятся в `.virtax-state/`: сохранить,
+   без них повторный `up` невозможен. Ключ API из `.virtax-state/api-key` и адрес — в `.env`.
+5. `vx cluster version --json` — `build` равен `b987270b0e13a273`, `differing` пуст (так отвечает 0.1.18). Прогоны
+   сверяют это и номер релиза на control-узле сами.
+6. Когда есть образы (`just images`): `just virtax-secrets`, `just ctrl`, `just install full`. Последнее перезапускает
+   control-узлы и освобождает воркеры: делать не во время демо, на одном сервере сначала остановить машины.
