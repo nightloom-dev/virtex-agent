@@ -75,7 +75,7 @@ pool_sent() {
         awk -F: '{ sum += $2 } END { printf "%.0f\n", sum }'
 }
 
-# cost_report soak|curve ПАПКА… — отчёт в файл результата, рядом с ним те же числа в JSON и график. Вердикт — judge.
+# cost_report soak|curve ПАПКА… — отчёт в файл результата, рядом с ним те же числа в JSON и график. Вердикт — judge_report.
 cost_report() {
     local code=0 kind out=$OWNED/report
     lazarus-bench "$1" "${@:2}" --out "$out" 2>"$out.err" || code=$?
