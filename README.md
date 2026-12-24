@@ -44,9 +44,9 @@ sequenceDiagram
 - **Epochs.** The agent holds outgoing packets in `NFQUEUE`. The controller seals an epoch, captures the machine and
   waits until virtax reports the point ready. Only then are the packets of that epoch released. A client never sees a
   reply whose state could still be lost. The price is latency: every reply waits for a point.
-- **Generations.** virtax keeps at most 64 memory layers per machine, and layers under a live point cannot be merged. After
-  at most 40 epochs Lazarus opens a short *compaction window*: it drops all points but one and lets the layers merge. A
-  failure inside a window can lose acknowledged writes. Windows are measured and reported, not hidden.
+- **Generations.** virtax keeps at most 64 memory layers per machine, and layers under a live point cannot be merged.
+  After at most 40 epochs Lazarus opens a short *compaction window*: it drops all points but one and lets the layers
+  merge. A failure inside a window can lose acknowledged writes. Windows are measured and reported, not hidden.
 - **Failover.** The worker is declared dead. The controller raises the *term*, points the public ports at a stopped
   machine so that nobody answers clients with a reset, removes the old machine, starts a new one from the last ready
   point with the same address on another worker, points the ports at it and lets it speak. The guest kernel still has
@@ -70,8 +70,8 @@ It uses these parts of virtax: points and captures, disk copies, public ports, c
 You need Linux x86_64 with Rust, `just`, `vx` 0.1.18, `ssh` and Docker on your side, and servers on the other:
 
 - **one server** — enough for the epoch loop and for killing a machine's VMM;
-- **a cluster** — needed to survive the death of a worker: one server for control and ingress, two workers, and a storage
-  pool both workers can reach (NVMe over TCP, or a bucket).
+- **a cluster** — needed to survive the death of a worker: one server for control and ingress, two workers, and a
+  storage pool both workers can reach (NVMe over TCP, or a bucket).
 
 Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`. On Google Cloud, set
 `net.ipv4.conf.all.rp_filter = 2` on them.
@@ -104,8 +104,8 @@ Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`.
 
 A connection survives only if the client is patient and keeps knocking:
 
-- TCP keepalive of 1 second. Without it, a client waiting for a reply that was already released may wait forever. It is not
-  free: the guest answers every probe, the answer is output, and output costs an epoch. One idle connection with a
+- TCP keepalive of 1 second. Without it, a client waiting for a reply that was already released may wait forever. It is
+  not free: the guest answers every probe, the answer is output, and output costs an epoch. One idle connection with a
   1-second keepalive means about one epoch per second. A longer interval saves epochs and pool space but lets such a
   client wait longer after a failover.
 - `TCP_RTO_MAX_MS = 1000` (Linux 6.15+) together with `TCP_USER_TIMEOUT` of two minutes or more. The first keeps retries
@@ -139,13 +139,13 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 
 - **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
   dies inside a full compaction (one window in twelve), the whole memory of the machine is lost.
-- **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits for
-  several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
+- **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits
+  for several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
 - **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
   Inbound connections through a public port survive.
 - **Clients without keepalive** may hang after a failover if they were waiting for a reply that had been released.
-- **Output through virtax itself** — `vx machine exec`, `vx machine logs`, `vx gateway` — bypasses the network interface and is
-  not held. To protect SSH, run `sshd` in the machine behind a public port.
+- **Output through virtax itself** — `vx machine exec`, `vx machine logs`, `vx gateway` — bypasses the network interface
+  and is not held. To protect SSH, run `sshd` in the machine behind a public port.
 - **`oci` machines only.** `efi` machines have no guest services.
 - **A worker that reboots quickly** starts its machines cold from their disks before anyone calls it dead. The data is
   restored from the last point, but connections may break.
