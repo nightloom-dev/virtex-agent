@@ -174,7 +174,7 @@ class Stand(stands.Stand):
 
     def __init__(self, **odd):
         super().__init__(**odd)
-        self.window = ""  # что лежит в ctrl.env
+        self.width = ""  # что лежит в ctrl.env
         self.asked = 0  # сколько раз контроллер уже спросили под этой нагрузкой
         self.since = self.took = 0  # начало нагрузки, мкс; сколько она шла, с
         self.windows_set, self.gaps, self.order = [], None, []
@@ -217,14 +217,14 @@ class Stand(stands.Stand):
             self.windows_set.append(args[0])
             if self.run.log and self.machine in self.live:
                 self.wrong.append("контроллер перезапущен при защищённой машине")
-            self.window = "" if self.stuck else args[0]
+            self.width = "" if self.stuck else args[0]
             self.run.log, self.run.life = [], f"r{len(self.windows_set) + 1}"
         else:
             return super().fault(call, what, *args)
 
     def ssh(self, call, args, line):
         if "/etc/lazarus/ctrl.env" in line and stands.host(args) == "u@control":
-            call.out(self.window)
+            call.out(self.width)
         elif "ss -tinH dst pool.invalid:4420" in line and stands.host(args) == "u@worker1":
             half = self.epochs() * 3 << 20  # по 6 МиБ за эпоху в двух соединениях
             sent = f"ESTAB 0 0 a b\n\t cubic bytes_acked:{half} segs_out:9"
