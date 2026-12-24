@@ -93,10 +93,8 @@ def links(series):
         load, group = name.split("/")
         cut = {kind: n for kind, n in row["closed"].items() if n and kind not in APART}
         apart = sum(row["closed"].values()) - sum(cut.values())
-        r.say(
-            name,
-            f"застали смерть воркера {row['judged']} из {row['total']}, оборвалось {sum(cut.values())}; отдельно {apart}",
-        )
+        met = f"застали смерть воркера {row['judged']} из {row['total']}"
+        r.say(name, f"{met}, оборвалось {sum(cut.values())}; отдельно {apart}")
         if row["never_connected"]:
             r.say(f"{name}, не подключились", row["never_connected"])
         if group == "no-keepalive":
