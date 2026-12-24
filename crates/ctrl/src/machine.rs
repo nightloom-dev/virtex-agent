@@ -243,7 +243,10 @@ impl Machine {
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
         let failing = matches!(self.step, Step::Fence | Step::Restore);
         // О старой машине во время failover слушать нечего: только сроки и ответы на свои действия.
-        let own = matches!(event, Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. } | Event::RestoredLost);
+        let own = matches!(
+            event,
+            Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. } | Event::RestoredLost
+        );
         if self.failed || failing && !own {
             return Vec::new();
         }

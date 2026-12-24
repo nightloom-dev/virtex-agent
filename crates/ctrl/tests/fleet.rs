@@ -907,6 +907,16 @@ async fn parking(rig: &Rig) {
     rig.cloud.failover().parking(&["net0".to_owned()]).await.expect("стоянка");
 }
 
+/// Защищённая машина с обоими хостами, публичным портом и стоянкой.
+async fn served(rig: &mut Rig) -> (String, [Option<Host>; 2], String) {
+    let unit = rig.machine().await;
+    let hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
+    let port = published(rig, &unit).await;
+    parking(rig).await;
+    rig.protected(&unit).await;
+    (unit, hosts, port)
+}
+
 impl Rig {
     fn unit(&self) -> Unit {
         let mut units = self.fleet.journal().units("");
@@ -1006,11 +1016,7 @@ impl Rig {
 #[tokio::test]
 async fn five_worker_deaths_in_a_row_need_no_hands() {
     let mut rig = rig(Settings::default()).await;
-    let unit = rig.machine().await;
-    let mut hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
-    let port = published(&rig, &unit).await;
-    parking(&rig).await;
-    rig.protected(&unit).await;
+    let (unit, mut hosts, port) = served(&mut rig).await;
     let mut released: Vec<String> = Vec::new();
 
     for round in 0..5usize {
@@ -1160,11 +1166,7 @@ struct Doomed {
 
 async fn doomed(settings: Settings) -> Doomed {
     let mut rig = rig(settings).await;
-    let unit = rig.machine().await;
-    let hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
-    let port = published(&rig, &unit).await;
-    parking(&rig).await;
-    rig.protected(&unit).await;
+    let (unit, hosts, port) = served(&mut rig).await;
     rig.dirty(hosts[0].as_ref().expect("хост"), &unit, "before").await;
     let epoch = rig.released(&unit).await.epoch;
     let old = rig.record(&unit).await;
