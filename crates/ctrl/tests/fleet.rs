@@ -2,27 +2,32 @@
 //! передаёт команды агенту через `Inside/Call`.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contracts::lazarus::event::What;
 use contracts::lazarus::host_said::Said;
+use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
-    Answered, CtrlSaid, EpochDone, Heartbeat, HostSaid, OutputDirty, ReleaseRequest, State, StatusAnswer, StatusRequest,
+    Answered, CtrlSaid, EpochDone, Event, EventsRequest, Heartbeat, HostSaid, OutputDirty, ProtectRequest,
+    ReleaseRequest, State, StatusAnswer, StatusRequest, UnitsAnswer, UnitsRequest,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
-use lazarus_ctrl::fleet::{Fleet, Seen, Settings};
+use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::link::{Inside, Link};
+use lazarus_ctrl::operator::Operator;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::Status;
+use tonic::transport::server::TcpIncoming;
+use tonic::transport::{Channel, Server};
+use tonic::{Code, Request, Status};
 use virtax::{Client, Net, Point, PointState, Size, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
@@ -36,11 +41,17 @@ struct Wrapped {
     hangs: Arc<Mutex<Option<String>>>,
     /// Следующий `Capture` ответит проваленной точкой.
     breaks: Arc<AtomicBool>,
+    /// Следующий `Capture` кластер отклонит.
+    refuses: Arc<AtomicBool>,
+    /// Что агент «говорит» в `StatusAnswer.dropped`.
+    dropped: Arc<AtomicU32>,
     inject: Arc<Mutex<Option<mpsc::Sender<CloudEvent>>>>,
     /// События настоящего кластера проходят мимо.
     deaf: Arc<AtomicBool>,
     /// Эту машину остановить, когда подготовка читает её точки: саму машину она уже прочитала.
     stops: Arc<Mutex<Option<(Client, String)>>>,
+    /// Следующее чтение узлов столько ждёт.
+    slow_nodes: Arc<Mutex<Option<Duration>>>,
 }
 
 #[tonic::async_trait]
@@ -70,6 +81,9 @@ impl Cloud for Wrapped {
         if self.hangs.lock().unwrap().as_deref() == Some(machine) {
             std::future::pending::<()>().await;
         }
+        if self.refuses.swap(false, Ordering::SeqCst) {
+            return Err(Failure::Retry("пул полон".into()));
+        }
         let mut point = self.real.capture(machine, mark).await?;
         if self.breaks.swap(false, Ordering::SeqCst) {
             point.state = PointState::Failed { why: "пул полон".into() };
@@ -86,6 +100,10 @@ impl Cloud for Wrapped {
     }
 
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {
+        let slow = self.slow_nodes.lock().unwrap().take();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         self.real.nodes().await
     }
 
@@ -128,19 +146,20 @@ struct Rig {
     client: Client,
     cloud: Wrapped,
     link: Link,
-    fleet: Fleet,
-    seen: mpsc::UnboundedReceiver<Seen>,
-    past: Vec<Seen>,
+    fleet: Arc<Fleet>,
+    /// Место последнего прочитанного события.
+    at: u64,
+    past: Vec<Event>,
     releases: Arc<Mutex<Vec<Release>>>,
     /// Что агент «говорит» в `StatusAnswer.fault`.
     fault: Arc<Mutex<String>>,
 }
 
-fn fleet_of(cloud: &Wrapped, settings: Settings) -> (Link, Fleet, mpsc::UnboundedReceiver<Seen>) {
+fn fleet_of(cloud: &Wrapped, settings: Settings) -> (Link, Arc<Fleet>) {
     let (link, heard) = Link::new(Token::new("host").unwrap(), cloud.clone());
     let table = format!("{}={},{}={}", WORKERS[0], HOSTS[0], WORKERS[1], HOSTS[1]);
-    let (fleet, seen) = Fleet::start(Arc::new(cloud.clone()), link.clone(), heard, table, settings);
-    (link, fleet, seen)
+    let fleet = Fleet::start(Arc::new(cloud.clone()), link.clone(), heard, table, settings);
+    (link, Arc::new(fleet))
 }
 
 async fn rig(settings: Settings) -> Rig {
@@ -151,13 +170,16 @@ async fn rig(settings: Settings) -> Rig {
         real: Virtax::new(client.clone()),
         hangs: Arc::default(),
         breaks: Arc::default(),
+        refuses: Arc::default(),
+        dropped: Arc::default(),
         inject: Arc::default(),
         deaf: Arc::default(),
         stops: Arc::default(),
+        slow_nodes: Arc::default(),
     };
-    let (link, fleet, seen) = fleet_of(&cloud, settings);
+    let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past) = Default::default();
-    Rig { fake: Arc::new(fake), client, cloud, link, fleet, seen, past, releases, fault }
+    Rig { fake: Arc::new(fake), client, cloud, link, fleet, at: 0, past, releases, fault }
 }
 
 impl Rig {
@@ -212,7 +234,7 @@ impl Rig {
     }
 
     async fn quiet(&mut self) {
-        let seen = tokio::time::timeout(Duration::from_millis(300), self.seen.recv()).await;
+        let seen = tokio::time::timeout(Duration::from_millis(300), self.next()).await;
         assert!(seen.is_err(), "{seen:?}");
     }
 
@@ -242,9 +264,19 @@ impl Rig {
         StatusAnswer::decode(answer.await.expect("агент").as_slice()).unwrap()
     }
 
-    async fn next(&mut self) -> Seen {
-        let seen = tokio::time::timeout(WITHIN, self.seen.recv()).await;
-        let seen = seen.unwrap_or_else(|_| panic!("тишина после {:#?}", self.past)).expect("канал жив");
+    async fn next(&mut self) -> Event {
+        let journal = self.fleet.journal();
+        let mut grown = journal.grown();
+        let read = tokio::time::timeout(WITHIN, async {
+            loop {
+                if let Some(event) = journal.read(self.at).into_iter().next() {
+                    return event;
+                }
+                grown.changed().await.expect("журнал жив");
+            }
+        });
+        let seen = read.await.unwrap_or_else(|_| panic!("тишина после {:#?}", self.past));
+        self.at = seen.at;
         self.past.push(seen.clone());
         seen
     }
@@ -253,7 +285,7 @@ impl Rig {
     async fn state(&mut self, machine: &str, to: State) -> String {
         loop {
             let seen = self.next().await;
-            if let What::State(change) = seen.what
+            if let Some(What::State(change)) = seen.what
                 && seen.unit == machine
                 && change.to == i32::from(to)
             {
@@ -265,7 +297,7 @@ impl Rig {
     async fn epoch(&mut self, machine: &str) -> EpochDone {
         loop {
             let seen = self.next().await;
-            if let What::Epoch(done) = seen.what
+            if let Some(What::Epoch(done)) = seen.what
                 && seen.unit == machine
             {
                 return done;
@@ -336,9 +368,10 @@ impl Relay {
             Err(status) => (answered.code, answered.error) = (status.code() as u32, status.message().to_owned()),
         }
         let fault = self.fault.lock().unwrap().clone();
-        if method == StatusRequest::METHOD && !fault.is_empty() && answered.code == 0 {
+        if method == StatusRequest::METHOD && answered.code == 0 {
             let status = StatusAnswer::decode(answered.answer.as_slice()).unwrap();
-            answered.answer = StatusAnswer { fault, ..status }.encode_to_vec();
+            let dropped = self.cloud.dropped.load(Ordering::SeqCst);
+            answered.answer = StatusAnswer { fault, dropped, ..status }.encode_to_vec();
         }
         let _ = self.say.send(Ok(HostSaid { said: Some(Said::Answered(answered)) }));
     }
@@ -404,7 +437,7 @@ async fn failed_point_is_told_and_the_epoch_is_captured_again() {
     rig.cloud.breaks.store(true, Ordering::SeqCst);
     rig.dirty(&host, &machine, "p").await;
     let failed = loop {
-        if let What::PointFailed(failed) = rig.next().await.what {
+        if let Some(What::PointFailed(failed)) = rig.next().await.what {
             break failed;
         }
     };
@@ -435,6 +468,15 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
 
     rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
     assert_eq!(rig.state(&machine, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
+    // Повтор после FENCING защиту заново не заводит: прошлому поколению выпускать нечего. Сменить резервный воркер
+    // уже нельзя.
+    for (standby, expected) in
+        [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition)), ("worker-9", Err(Code::FailedPrecondition))]
+    {
+        let answer = rig.fleet.protect(&machine, standby).recv().await.expect("ответ");
+        assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
+    }
+    rig.quiet().await;
 }
 
 #[tokio::test]
@@ -458,6 +500,14 @@ async fn unfit_machines_are_refused_with_a_reason() {
         assert!(why.contains(expected), "{why}");
     }
 
+    // Отказ получают все, кто ждал подготовки.
+    let twice = [(); 2].map(|()| rig.fleet.protect(&good, "worker-9"));
+    for mut call in twice {
+        let refused = call.recv().await.expect("ответ").expect_err("отказ");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+    }
+    rig.state(&good, State::Failed).await;
+
     *rig.fault.lock().unwrap() = "правило не встало".into();
     rig.fleet.protect(&good, WORKERS[1]);
     let why = rig.state(&good, State::Failed).await;
@@ -479,7 +529,8 @@ async fn new_run_of_the_controller_numbers_epochs_above_the_old_ones() {
     rig.dirty(&host, &machine, "before").await;
     let before = rig.released(&machine).await.epoch;
 
-    (rig.link, rig.fleet, rig.seen) = fleet_of(&rig.cloud, Settings::default());
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, Settings::default());
+    rig.at = 0;
     drop(host);
     let host = rig.host(0).await;
     rig.fleet.protect(&machine, WORKERS[1]);
@@ -549,4 +600,190 @@ async fn reread_catches_up_with_events_that_passed_by() {
     rig.quiet().await;
     rig.inject(CloudEvent::Reread).await;
     rig.state(&machine, State::Fencing).await;
+}
+
+const SECRET: &str = "operator";
+
+type Asker = OperatorClient<Channel>;
+
+/// `Operator` этой защиты на настоящем порту.
+async fn operator(rig: &Rig) -> (Asker, JoinSet<()>) {
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).expect("порт");
+    let address = incoming.local_addr().expect("адрес");
+    let operator = Operator::new(Token::new(SECRET).unwrap(), rig.fleet.clone()).service();
+    let mut server = JoinSet::new();
+    server.spawn(async move { Server::builder().add_service(operator).serve_with_incoming(incoming).await.unwrap() });
+    let client = OperatorClient::connect(format!("http://{address}")).await.expect("соединение");
+    (client, server)
+}
+
+fn signed<T>(message: T, token: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+fn protect(machine: &str, standby: &str) -> Request<ProtectRequest> {
+    signed(ProtectRequest { machine: machine.into(), standby: standby.into() }, SECRET)
+}
+
+async fn units(operator: &mut Asker) -> UnitsAnswer {
+    operator.status(signed(UnitsRequest::default(), SECRET)).await.expect("Status").into_inner()
+}
+
+/// Всё, что журнал помнит после `after`.
+async fn journal(operator: &mut Asker, run: &str, after: u64) -> Vec<Event> {
+    let asked = EventsRequest { after, follow: false, run: run.into() };
+    let events = operator.events(signed(asked, SECRET)).await.expect("Events").into_inner();
+    events.map(|event| event.expect("событие")).collect().await
+}
+
+#[tokio::test]
+async fn operator_protects_and_reports_and_the_journal_resumes_from_a_place() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    let (mut operator, _server) = operator(&rig).await;
+    let follow = EventsRequest { follow: true, ..Default::default() };
+    let mut live = operator.events(signed(follow, SECRET)).await.expect("Events").into_inner();
+
+    let unit = operator.protect(protect(&machine, WORKERS[1])).await.expect("Protect").into_inner().unit;
+    let unit = unit.expect("машина");
+    assert_eq!((unit.machine.as_str(), unit.standby.as_str(), unit.term), (machine.as_str(), WORKERS[1], 1));
+    assert!(matches!(unit.state(), State::Arming | State::Protected), "{unit:?}");
+    rig.state(&machine, State::Protected).await;
+    rig.cloud.breaks.store(true, Ordering::SeqCst);
+    rig.cloud.refuses.store(true, Ordering::SeqCst);
+    rig.cloud.dropped.store(3, Ordering::SeqCst);
+    rig.dirty(&host, &machine, "p").await;
+    let done = rig.released(&machine).await;
+
+    let status = units(&mut operator).await;
+    let [unit] = &status.units[..] else { panic!("{status:?}") };
+    assert_eq!((unit.state(), unit.epoch, unit.chain), (State::Protected, done.epoch, 1));
+    assert!(!unit.point.is_empty() && unit.alarm.is_empty() && status.now_us > 0);
+    let counters = unit.counters.expect("счётчики");
+    assert_eq!((counters.epochs, counters.packets_released, counters.points_failed), (2, 1, 1));
+    assert_eq!((counters.captures_refused, counters.packets_dropped), (1, 3));
+    let worker = status.workers.iter().find(|worker| worker.name == WORKERS[0]).expect("воркер");
+    assert!(worker.alive && worker.linked && worker.silent_ms < 300, "{worker:?}");
+    // У второго воркера хоста нет: потока нет, молчит с запуска.
+    let idle = status.workers.iter().find(|worker| worker.name == WORKERS[1]).expect("второй воркер");
+    assert!(!idle.linked && idle.silent_ms > 0, "{idle:?}");
+    for (asked, found) in [(machine.as_str(), 1), ("mch-none", 0)] {
+        let request = signed(UnitsRequest { unit: asked.into() }, SECRET);
+        let answer = operator.status(request).await.expect("Status").into_inner();
+        assert_eq!(answer.units.len(), found, "{asked}");
+    }
+
+    // Счётчик агента растёт с запуска: прибавляется только прирост.
+    rig.cloud.dropped.store(5, Ordering::SeqCst);
+    rig.dirty(&host, &machine, "q").await;
+    rig.released(&machine).await;
+    assert_eq!(units(&mut operator).await.units[0].counters.expect("счётчики").packets_dropped, 5);
+
+    // Повтор — успех; новый резервный воркер должен быть в кластере. Свой воркер годится, но с тревогой.
+    operator.protect(protect(&machine, WORKERS[1])).await.expect("повтор");
+    let unfit = operator.protect(protect(&machine, "worker-9")).await.expect_err("нет такого");
+    assert_eq!(unfit.code(), Code::FailedPrecondition);
+    let same = operator.protect(protect(&machine, WORKERS[0])).await.expect("свой воркер").into_inner();
+    let same = same.unit.expect("машина");
+    assert_eq!(same.standby, WORKERS[0]);
+    assert!(same.alarm.contains("только от смерти VMM"), "{same:?}");
+    let moved = operator.protect(protect(&machine, WORKERS[1])).await.expect("обратно").into_inner();
+    let moved = moved.unit.expect("машина");
+    assert_eq!(moved.standby, WORKERS[1]);
+    assert!(moved.alarm.is_empty(), "{moved:?}");
+
+    let all = journal(&mut operator, "", 0).await;
+    assert_eq!(all.iter().map(|event| event.at).collect::<Vec<_>>(), (1..=all.len() as u64).collect::<Vec<_>>());
+    assert!(all.iter().all(|event| event.run == status.run && event.unit == machine));
+    assert_eq!(journal(&mut operator, &status.run, 3).await, all[3..]);
+    // Место чужого запуска не в счёт.
+    assert_eq!(journal(&mut operator, "прошлый", 3).await, all);
+    for expected in &all {
+        let event = tokio::time::timeout(WITHIN, live.next()).await.expect("вовремя").expect("поток");
+        assert_eq!(&event.expect("событие"), expected);
+    }
+}
+
+#[tokio::test]
+async fn operator_refuses_with_a_reason_and_without_its_token() {
+    let rig = rig(Settings { arm_within: Duration::from_secs(2), ..Settings::default() }).await;
+    let _host = rig.host(0).await;
+    let machine = rig.machine().await;
+    let (mut operator, _server) = operator(&rig).await;
+
+    let none = operator.protect(protect("mch-none", WORKERS[1])).await.expect_err("нет машины");
+    assert_eq!((none.code(), none.message()), (Code::NotFound, "машины mch-none нет"));
+    let unfit = operator.protect(protect(&machine, "worker-9")).await.expect_err("нет воркера");
+    assert_eq!((unfit.code(), unfit.message()), (Code::FailedPrecondition, "резервного воркера worker-9 нет"));
+    assert!(units(&mut operator).await.units.is_empty());
+    // Отказ не мешает начать заново.
+    operator.protect(protect(&machine, WORKERS[1])).await.expect("Protect");
+
+    for token in ["host", ""] {
+        let asked = ProtectRequest { machine: machine.clone(), standby: WORKERS[1].into() };
+        let codes = [
+            operator.protect(signed(asked, token)).await.map(drop),
+            operator.status(signed(UnitsRequest::default(), token)).await.map(drop),
+            operator.events(signed(EventsRequest::default(), token)).await.map(drop),
+        ];
+        assert!(codes.iter().all(|answer| answer.as_ref().is_err_and(|e| e.code() == Code::Unauthenticated)));
+    }
+    let bare = operator.status(UnitsRequest::default()).await.expect_err("без токена");
+    assert_eq!(bare.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn restarted_controller_has_another_run() {
+    let mut rig = rig(Settings::default()).await;
+    let (mut first, _server) = operator(&rig).await;
+    let before = units(&mut first).await.run;
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, Settings::default());
+    let (mut second, _server) = operator(&rig).await;
+    assert_ne!(units(&mut second).await.run, before);
+}
+
+#[tokio::test]
+async fn last_standby_wins_even_if_an_earlier_caller_left() {
+    let (rig, machine, _host) = guarded().await;
+    let (mut operator, _server) = operator(&rig).await;
+    *rig.cloud.slow_nodes.lock().unwrap() = Some(Duration::from_millis(600));
+    let abandoned =
+        tokio::time::timeout(Duration::from_millis(200), operator.protect(protect(&machine, WORKERS[0]))).await;
+    assert!(abandoned.is_err());
+    let last = operator.protect(protect(&machine, WORKERS[1])).await.expect("второй").into_inner().unit.unwrap();
+    assert_eq!(last.standby, WORKERS[1]);
+    // Дольше медленного чтения узлов: ранний запрос не должен перебить поздний.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let now = units(&mut operator).await.units.remove(0);
+    assert_eq!((now.standby.as_str(), now.alarm.as_str()), (WORKERS[1], ""));
+}
+
+#[tokio::test]
+async fn protects_during_preparation_are_answered_and_the_last_standby_wins() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    rig.fake.set_delays(Delays { guest: Duration::from_millis(500), ..Delays::default() });
+    let calls = [WORKERS[1], WORKERS[0], WORKERS[1]].map(|standby| rig.fleet.protect(&machine, standby));
+    for mut call in calls {
+        assert!(call.recv().await.expect("ответ").is_ok());
+    }
+    rig.state(&machine, State::Protected).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.fleet.journal().units("")[0].standby, WORKERS[1]);
+}
+
+#[tokio::test]
+async fn protect_answers_before_the_base_point() {
+    let rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    let (mut operator, _server) = operator(&rig).await;
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let answered = tokio::time::timeout(WITHIN, operator.protect(protect(&machine, WORKERS[1]))).await;
+    let unit = answered.expect("ответ не ждёт базовой точки").expect("Protect").into_inner().unit.unwrap();
+    assert_eq!(unit.state(), State::Arming);
 }
