@@ -1,6 +1,8 @@
 //! Настоящий процесс `lazarus-ctrl` против процесса подделки: окружение, TLS, токены, `kill -9` и SIGTERM. Порт 7600 у
 //! контроллера один, поэтому всё в одном тесте.
 
+mod common;
+
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
@@ -10,20 +12,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use common::{WITHIN, machine, signed};
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{Heartbeat, HostSaid, ProtectRequest, State, Unit, UnitsRequest};
-use lazarus_fake_virtax::NETWORK;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::Code;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
-use tonic::{Code, Request};
-use virtax::{Client, Net, Size};
+use virtax::Client;
 
 const PORT: u16 = 7600;
-const WITHIN: Duration = Duration::from_secs(30);
 const HOST: &str = "host-token-7c1e";
 const OPERATOR: &str = "operator-token-9a4f";
 const API_KEY: &str = "api-key-52bd";
@@ -148,12 +149,6 @@ async fn connect(process: &Process, ca: &str) -> Channel {
     }
 }
 
-fn signed<T>(message: T, token: &str) -> Request<T> {
-    let mut request = Request::new(message);
-    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request
-}
-
 /// Код отказа `Attach` с этим токеном; `None` — поток принят.
 async fn attach(channel: &Channel, token: &str) -> Option<Code> {
     let heartbeat = Heartbeat { worker: "worker-1".into(), sequence: 1 };
@@ -178,15 +173,6 @@ async fn unit(channel: &Channel, process: &Process, what: impl Fn(&Unit) -> bool
         }
         assert!(Instant::now() < until, "в Status {units:?}; {}", process.said());
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn machine(client: &Client) -> String {
-    let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
-    let create = client.machines().create_oci(&boot.id, Size::default()).net(Net::new("net0", NETWORK));
-    match tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина") {
-        virtax::Arrival::Arrived(machine) => machine.id.to_string(),
-        other => panic!("машина не дошла: {other:?}"),
     }
 }
 

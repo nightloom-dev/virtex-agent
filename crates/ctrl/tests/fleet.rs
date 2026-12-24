@@ -1,11 +1,14 @@
 //! Исполнитель и разводка на подделке: настоящий SDK и настоящий `Link`, гость в памяти, хост — поток `Link::open`, который
 //! передаёт команды агенту через `Inside/Call`.
 
+mod common;
+
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::signed;
 use contracts::lazarus::event::What;
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::operator_client::OperatorClient;
@@ -28,7 +31,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Status};
-use virtax::{Client, Net, Point, PointState, Size, UsesService};
+use virtax::{Client, Point, PointState, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -192,13 +195,7 @@ async fn rig(settings: Settings) -> Rig {
 
 impl Rig {
     async fn machine(&self) -> String {
-        let boot = self.client.disks().from_image("library/redis:8").wait().await.expect("диск");
-        let net = Net::new("net0", NETWORK);
-        let create = self.client.machines().create_oci(&boot.id, Size::default()).net(net);
-        match tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина") {
-            virtax::Arrival::Arrived(machine) => machine.id.to_string(),
-            other => panic!("машина не дошла: {other:?}"),
-        }
+        common::machine(&self.client).await
     }
 
     /// Хост воркера `n`: heartbeat каждые 100 мс и передача команд агенту.
@@ -623,12 +620,6 @@ async fn operator(rig: &Rig) -> (Asker, JoinSet<()>) {
     server.spawn(async move { Server::builder().add_service(operator).serve_with_incoming(incoming).await.unwrap() });
     let client = OperatorClient::connect(format!("http://{address}")).await.expect("соединение");
     (client, server)
-}
-
-fn signed<T>(message: T, token: &str) -> Request<T> {
-    let mut request = Request::new(message);
-    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request
 }
 
 fn protect(machine: &str, standby: &str) -> Request<ProtectRequest> {
