@@ -102,6 +102,7 @@ impl World {
                     full_every: 4,
                     full_idle: 3,
                     idle: Duration::from_millis(60),
+                    idle_from: 2,
                     merge: Duration::from_millis(10),
                     ready: Duration::from_millis(200),
                     ..Settings::default()

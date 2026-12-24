@@ -20,6 +20,8 @@ pub(crate) enum Cause {
     Failover,
     /// Точка не становится готовой.
     Capture,
+    /// Окно поколения стало полной компактификацией.
+    Full,
 }
 
 #[derive(Clone)]

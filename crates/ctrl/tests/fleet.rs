@@ -1536,6 +1536,24 @@ async fn point_that_does_not_get_ready_opens_a_window_and_then_passes() {
     let seen = windows(&rig.past);
     assert_eq!((seen.len(), seen[0].kind, seen[0].reason), (1, WindowKind::Generation, WindowReason::Epochs));
     assert!((60..64).contains(&seen[0].epochs), "{seen:?}");
+    assert_eq!(overdue(&rig.past), 1);
+    assert_eq!(rig.unit().counters.expect("счётчики").points_failed, 1);
+}
+
+/// Точки, о которых журнал сказал «не готова за срок», каждая по разу.
+fn overdue(log: &[Event]) -> usize {
+    let points: Vec<_> = log
+        .iter()
+        .filter_map(|event| match &event.what {
+            Some(What::PointFailed(failed)) if failed.why == "не готова за срок" => {
+                Some(failed.point.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let distinct: std::collections::HashSet<_> = points.iter().collect();
+    assert_eq!(distinct.len(), points.len(), "{points:?}");
+    points.len()
 }
 
 #[tokio::test]
@@ -1559,7 +1577,10 @@ async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name
         _ => None,
     });
     assert!(alarm.await.text.contains("полной компактификацией"));
+    assert_eq!(overdue(&rig.past), 2);
     let unit = rig.unit();
+    assert!(unit.counters.as_ref().expect("счётчики").points_failed >= 2, "{unit:?}");
+    assert_eq!((unit.epoch, unit.point.as_str()), (0, ""));
     assert_eq!((unit.state(), unit.window.map(|window| window.kind())), (State::Compacting, Some(WindowKind::Full)));
     assert!(rig.fake.sent(&machine).is_empty());
 
@@ -1575,7 +1596,8 @@ async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name
 #[tokio::test]
 async fn idle_opens_one_window() {
     let idle = Duration::from_millis(300);
-    let mut rig = rig(brisk(machine::Settings { idle, merge: Duration::from_millis(30), ..Default::default() })).await;
+    let merge = Duration::from_millis(30);
+    let mut rig = rig(brisk(machine::Settings { idle, idle_from: 1, merge, ..Default::default() })).await;
     let machine = rig.machine().await;
     let host = rig.host(0).await;
     rig.protected(&machine).await;
@@ -1590,6 +1612,35 @@ async fn idle_opens_one_window() {
     rig.points_settle(&machine, 1).await;
     tokio::time::sleep(idle).await;
     rig.quiet().await;
+}
+
+/// Окно поколения оставляет базовую точку и снятые позже окна, остальные удаляет.
+#[tokio::test]
+async fn generation_window_removes_all_points_but_the_base_and_later_ones() {
+    let merge = Duration::from_secs(3);
+    let two = machine::Settings { generation: 2, merge, idle: Duration::MAX, ..Default::default() };
+    let (mut rig, machine, host) = brisk_guarded(two).await;
+    // Такую оставил бы снимок, сделанный после окна, когда до него доходит опоздавший повтор удаления.
+    let boot_id = rig.status(&machine).await.boot_id;
+    rig.cloud.capture(&machine, &Mark { term: 1, epoch: 1000, boot_id }).await.expect("точка");
+    for n in 0..2 {
+        rig.dirty(&host, &machine, &format!("p{n}")).await;
+        rig.released(&machine).await;
+    }
+    let opened = rig.told(|what| match what {
+        What::WindowOpened(opened) => Some(opened),
+        _ => None,
+    });
+    let base = opened.await.base_epoch;
+    assert_eq!(rig.unit().epoch, base);
+    rig.points_settle(&machine, 2).await;
+    // Удалять больше нечего, а новая базовая ещё не снята: выдержка на слияние.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let points = rig.cloud.points(&machine).await.expect("точки");
+    let mut left: Vec<_> = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|m| m.epoch).collect();
+    left.sort_unstable();
+    assert_eq!(left, [base, 1000]);
+    assert!(rig.unit().window.is_some());
 }
 
 #[tokio::test]

@@ -21,6 +21,9 @@ pub struct Settings {
     /// Простой: столько после конца эпохи без `Dirty` — окно раньше срока. Значение — догадка; меньше интервала
     /// keepalive клиентов его делать незачем (A-43). `Duration::MAX` — по простою окон нет.
     pub idle: Duration,
+    /// Столько подтверждённых точек после базовой — и простой открывает окно. Раньше ждём: в простое слои не растут и
+    /// отказ ничего не теряет, а окно эту гарантию снимает (поправка к ADR-0005).
+    pub idle_from: u32,
     /// Выдержка на слияние слоёв после удаления точек. Чем снаружи виден его конец, неизвестно: догадка.
     pub merge: Duration,
     /// Срок готовности точки (A-36). Значение — догадка.
@@ -37,6 +40,7 @@ impl Default for Settings {
             full_every: 12,
             full_idle: 10,
             idle: Duration::from_secs(2),
+            idle_from: 20,
             merge: Duration::from_secs(2),
             ready: Duration::from_secs(10),
         }
@@ -243,7 +247,8 @@ pub struct Machine {
     idle_at: Option<Duration>,
     /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
     dirty: Option<Duration>,
-    silent: bool,
+    /// Когда пропал heartbeat; `None` — он есть.
+    silent: Option<Duration>,
     failed: bool,
     retry_at: Option<Duration>,
     /// Все проваленные точки текущей эпохи: их ответы и отказы могут прийти в любом порядке.
@@ -271,7 +276,7 @@ impl Machine {
             stuck: 0,
             idle_at: None,
             dirty: None,
-            silent: false,
+            silent: None,
             failed: false,
             retry_at: Some(Duration::ZERO),
             failed_points: Vec::new(),
@@ -292,10 +297,10 @@ impl Machine {
             _ if self.failed => State::Failed,
             Step::Fence => State::Fencing,
             Step::Restore => State::Restoring,
-            _ if self.compaction.is_some() && self.silent => State::Suspect,
+            _ if self.compaction.is_some() && self.silent.is_some() => State::Suspect,
             _ if self.compaction.is_some() => State::Compacting,
             _ if self.base.is_none() => State::Arming,
-            _ if self.silent => State::Suspect,
+            _ if self.silent.is_some() => State::Suspect,
             _ => State::Protected,
         }
     }
@@ -347,10 +352,10 @@ impl Machine {
         let step = match self.step {
             Step::Window { until } => Some(until),
             // Без heartbeat окно стоит, и новое не открывается (A-22).
-            _ if self.silent => None,
+            _ if self.silent.is_some() => None,
             Step::Merge { until } => Some(until),
             Step::Ready { until, .. } if self.may_compact() => until,
-            Step::Idle if self.chain > 0 => self.idle_at,
+            Step::Idle if self.idle_counts() => self.idle_at,
             _ => None,
         };
         [step, self.retry_at, self.remove_at].into_iter().flatten().min()
@@ -467,11 +472,19 @@ impl Machine {
                     self.retry_at = Some(now + self.settings.retry);
                 }
             }
-            Event::HeartbeatLost => self.silent = true,
+            Event::HeartbeatLost => {
+                self.silent.get_or_insert(now);
+            }
             Event::HeartbeatBack => {
+                let Some(since) = self.silent.take() else { return Vec::new() };
+                // Молчание связи — не простой машины и не медленная точка: оба срока отодвигаются на его длину.
+                let quiet = now.saturating_sub(since);
+                self.idle_at = self.idle_at.map(|at| at.saturating_add(quiet));
+                if let Step::Ready { until, .. } = &mut self.step {
+                    *until = until.map(|at| at.saturating_add(quiet));
+                }
                 // Повторяем только придержанное: Release и шаг окна. Остальные вызовы уже в пути или ждут срока повтора.
-                if !std::mem::replace(&mut self.silent, false) {
-                } else if matches!(self.step, Step::Release { .. }) || self.compaction.is_some() {
+                if matches!(self.step, Step::Release { .. }) || self.compaction.is_some() {
                     self.retry_at = None;
                     return self.call().into_iter().collect();
                 } else if matches!(self.step, Step::Idle) && self.due() {
@@ -485,7 +498,7 @@ impl Machine {
                     return lost;
                 }
                 // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21).
-                (self.base, self.silent) = (None, false);
+                (self.base, self.silent) = (None, None);
                 if let Some(kept) = &self.last {
                     (self.epoch, self.depth) = (kept.epoch, kept.depth);
                 }
@@ -534,7 +547,7 @@ impl Machine {
         let mut actions = Vec::new();
         if let Some(window) = closing {
             self.generations = if window.kind == Kind::Full { 0 } else { self.generations + 1 };
-            // Старая базовая удаляется до выпуска.
+            // Удаление старой базовой уходит вместе с Release и его не ждёт: новая уже подтверждена.
             actions.extend(self.base.take().map(|old| Action::RemovePoint(old.point)));
             self.last = None;
         }
@@ -551,6 +564,11 @@ impl Machine {
     /// Окно есть из чего открыть. Без базовой точки и вне окна удалять нечего, а E_last старой машины трогать нельзя.
     fn may_compact(&self) -> bool {
         self.base.is_some() || self.compaction.is_some()
+    }
+
+    /// Набралось ли в поколении столько точек, чтобы простой его кончил. Пустое не кончает никогда.
+    fn idle_counts(&self) -> bool {
+        self.chain >= self.settings.idle_from.max(1)
     }
 
     /// Поколение кончилось: по эпохам или по слоям — после failover на следующей машине нужен ещё один.
@@ -613,7 +631,7 @@ impl Machine {
     fn call(&self) -> Option<Action> {
         let term = self.term;
         match self.step {
-            _ if self.silent && self.compaction.is_some() => None,
+            _ if self.silent.is_some() && self.compaction.is_some() => None,
             Step::Compact { upto } => {
                 Some(Action::Compact { keep: self.base.as_ref().map(|base| base.point.clone()), upto })
             }
@@ -621,7 +639,9 @@ impl Machine {
             Step::Seal { epoch } => Some(Action::Seal { term, epoch }),
             Step::Capture { epoch } => Some(Action::Capture { term, epoch }),
             Step::Confirm { epoch, .. } => Some(Action::Status { epoch }),
-            Step::Release { epoch, .. } if !self.silent => Some(Action::Release { term, epoch, run: self.run.clone() }),
+            Step::Release { epoch, .. } if self.silent.is_none() => {
+                Some(Action::Release { term, epoch, run: self.run.clone() })
+            }
             Step::Fence => self.last.clone().map(|Kept { epoch, point, .. }| Action::Fence { term, epoch, point }),
             Step::Restore => self.last.clone().map(|Kept { epoch, point, .. }| Action::Restore { term, epoch, point }),
             _ => None,
@@ -642,7 +662,7 @@ impl Machine {
     }
 
     fn next_epoch(&mut self, now: Duration) -> Vec<Action> {
-        if !self.silent && self.due() {
+        if self.silent.is_none() && self.due() {
             return self.open(Reason::Epochs);
         }
         self.idle_at = now.checked_add(self.settings.idle);
@@ -662,14 +682,18 @@ impl Machine {
         let past = |at: Duration| at <= now;
         if matches!(self.step, Step::Window { until } if past(until)) {
             actions.extend(self.seal());
-        } else if matches!(self.step, Step::Merge { until } if past(until)) && !self.silent {
+        } else if matches!(self.step, Step::Merge { until } if past(until)) && self.silent.is_none() {
             actions.extend(self.merged());
         } else if matches!(self.step, Step::Ready { until: Some(until), .. } if past(until))
-            && !self.silent
+            && self.silent.is_none()
             && self.may_compact()
         {
             actions.extend(self.overdue());
-        } else if matches!(self.step, Step::Idle) && self.chain > 0 && !self.silent && self.idle_at.is_some_and(past) {
+        } else if matches!(self.step, Step::Idle)
+            && self.idle_counts()
+            && self.silent.is_none()
+            && self.idle_at.is_some_and(past)
+        {
             actions.extend(self.open(Reason::Idle));
         } else if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
