@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034  # STATE, SECRETS, VIRTAX_VERSION читают те, кто подключает
 # Общее для скриптов стенда: проверка окружения, ssh только к узлам из списка, файл результата.
 # Подключать: . "$(dirname "$0")/run/lib.sh" (из deploy/run/ — . "$(dirname "$0")/lib.sh").
-# После result_start свой trap на EXIT, INT, TERM, HUP не ставить: он отменит итог и вычистку адресов. Уборка — result_cleanup.
+# После result_start свой trap на EXIT и сигналы не ставить: он отменит итог и вычистку адресов. Уборка — result_cleanup.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -107,19 +107,28 @@ result_start() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    trap 'exit 141' PIPE # читатель вывода ушёл раньше: deploy/run/<опыт>.sh | head
 }
 
 # result_cleanup ФУНКЦИЯ — вызвать при выходе, до итога (убрать машины опыта и т. п.).
 result_cleanup() { CLEANUPS+=("$1"); }
 
 result_finish() {
-    local code=$? cleanup
+    local code=$? cleanup rc
+    trap : INT TERM HUP PIPE # второй сигнал прерывает уборку, но не запись итога и не вычистку адресов
     for cleanup in "${CLEANUPS[@]}"; do
-        ("$cleanup") || { # в подоболочке: die внутри уборки не должен отменить итог
-            printf 'уборка %s не удалась\n' "$cleanup" >>"$RESULT"
+        # В подоболочке: die внутри уборки не должен отменить итог. Без «||» после неё: иначе set -e внутри не действует.
+        # Вывод — в файл: в закрытый stdout (… | head) уборка умерла бы на первом же echo.
+        set +e
+        (set -e; "$cleanup") >>"$RESULT" 2>&1
+        rc=$?
+        set -e
+        ((rc == 0)) || {
+            printf 'уборка %s не удалась, код %s\n' "$cleanup" "$rc" >>"$RESULT"
             ((code)) || code=1
         }
     done
+    trap '' INT TERM HUP PIPE # дальше сигналов не слышат и дочерние процессы: оборванный sed оставил бы пустой файл
     if ((code == 0)); then
         printf '\nитог: успех\n' >>"$RESULT"
     else
@@ -131,7 +140,7 @@ result_finish() {
 
 # scrub ФАЙЛ — заменяет на <адрес> известные адреса и имена серверов из окружения и всё похожее на IPv4 и IPv6.
 scrub() {
-    local file=$1 var value host text
+    local file=$1 var value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
     local -a hide=()
     for var in "${!LAZARUS_@}" VIRTAX_API; do
         case $var in
@@ -141,9 +150,12 @@ scrub() {
         value=${!var:-}
         host=${value#*://}
         host=${host#*@}
+        host=${host%%/*}
         hide+=("$value" "$host")
         if [[ $host =~ ^([^:]+|\[.*\]):[0-9]+$ ]]; then hide+=("${BASH_REMATCH[1]}"); fi
     done
+    # Длинные раньше коротких: иначе от ctl.example.net при коротком имени ctl останется домен.
+    mapfile -t hide < <(printf '%s\n' "${hide[@]}" | awk '{ print length "\t" $0 }' | sort -rn | cut -f 2-)
     text=$(<"$file")
     for value in "${hide[@]}"; do
         case $value in

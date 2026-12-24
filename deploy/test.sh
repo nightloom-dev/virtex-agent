@@ -48,7 +48,7 @@ case $last in
     *'tar -x'*) cat >"$HOME/stage.tar" ;;
     *'uname -r && '* | *'sudo -n true'*) echo 6.17.0 ;;
     *'echo "ядро'*) [ -z "${STUB_NO_KVM:-}" ] || exit 1
-        echo "ядро 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.example, время 12:34:56" ;;
+        echo "ядро 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.lab.example, время 12:34:56" ;;
     *apt-get*) [ -z "${STUB_NO_LISTS:-}" ] ;;
     *'ip -o -4 addr'*) echo "2: eth0    inet 192.0.2.10/24 scope global eth0"
         echo "3: eth1    inet 192.0.2.11/32 scope global eth1"
@@ -57,40 +57,54 @@ esac
 EOF
 chmod +x "$copy/stub/vx" "$copy/stub/ssh"
 git -C "$copy" init -q
-printf '/stub/\n/.lazarus-state/\n' >"$copy/.gitignore"
+printf '/stub/\n/late/\n/.lazarus-state/\n' >"$copy/.gitignore"
 git -C "$copy" add .gitignore deploy
 git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
-stubbed=(PATH="$copy/stub:$PATH" VIRTAX_API=stand-api.example:7400 VIRTAX_API_KEY=x LAZARUS_LAYOUT=single
-    LAZARUS_CONTROL_SSH=u@stand-host.example LAZARUS_CONTROL_AT=192.0.2.10)
+# Имя узла — начало имени API: вычистить надо оба целиком.
+stubbed=(PATH="$copy/stub:$PATH" VIRTAX_API=https://stand-host.lab.example/ VIRTAX_API_KEY=x LAZARUS_LAYOUT=single
+    LAZARUS_CONTROL_SSH=u@stand-host LAZARUS_CONTROL_AT=192.0.2.10)
 
 cat >"$copy/deploy/run/probe.sh" <<'EOF'
 # shellcheck shell=bash
 . "$(dirname "$0")/lib.sh"
+mode=$1
 result_start probe
-tidy() { echo "уборка выполнена" >>"$RESULT"; }
+tidy() {
+    case $mode in
+        tidy-fails) false ;;
+        *-again) kill -INT 0; sleep 30 ;; # ещё один Ctrl-C: терминал шлёт его всей группе процессов
+    esac
+    echo "уборка выполнена"
+}
 result_cleanup tidy
-case $1 in
-    ok) echo "api stand-api.example" >>"$RESULT" ;;
+case $mode in
+    ok | tidy-fails | ok-again) echo "api stand-host.lab.example" >>"$RESULT" ;;
     fail) false ;;
-    *) kill -"$1" $$ ;;
+    PIPE) while :; do echo "шаг"; done ;;
+    *) kill -"${mode%-again}" $$ ;;
 esac
-[[ $1 == ok ]] || echo "не должно дойти" >>"$RESULT"
+[[ $mode == *ok* || $mode == tidy-fails ]] || echo "не должно дойти" >>"$RESULT"
 EOF
 git -C "$copy" add deploy && git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m probe
 
-# probe АРГУМЕНТ КОД ИТОГ
+# Ctrl-C и во время вычистки адресов: файл не должен остаться пустым.
+mkdir "$copy/late"
+printf '#!/bin/sh\nkill -INT 0\nexec %s "$@"\n' "$(command -v sed)" >"$copy/late/sed"
+chmod +x "$copy/late/sed"
+
+# probe АРГУМЕНТ КОД ИТОГ [ЧТО СКАЗАНО ОБ УБОРКЕ]. Читатель вывода уходит после первой строки; setsid — своя группа процессов.
 probe() {
-    local code=0 report
+    local code=0 report tidied=${4:-уборка выполнена}
     rm -rf "$copy/results"
     mkdir "$copy/results" && touch "$copy/results/earlier.md"
-    clean "${stubbed[@]}" bash "$copy/deploy/run/probe.sh" "$1" || code=$?
+    clean "${stubbed[@]}" PATH="$copy/late:$copy/stub:$PATH" setsid -w bash "$copy/deploy/run/probe.sh" "$1" | head -n 1 >/dev/null || code=$?
     ((code == $2)) || die "прогон $1: код $code вместо $2"
     report=$(cat "$copy"/results/*-probe.md)
     for want in "- дата:" "- коммит:" "- virtax: 0.1.18, сборка b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
-        "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "уборка выполнена" "итог: $3"; do
+        "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
-    for unwanted in "не должно дойти" "незакоммиченными" "stand-" "192.0.2" "fd00" "db8"; do
+    for unwanted in "не должно дойти" "незакоммиченные" "stand-" "lab.example" "192.0.2" "fd00" "db8"; do
         [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
     done
 }
@@ -99,6 +113,10 @@ probe fail 1 "ПРОВАЛ, код 1"
 probe INT 130 "ПРОВАЛ, код 130"
 probe TERM 143 "ПРОВАЛ, код 143"
 probe HUP 129 "ПРОВАЛ, код 129"
+probe PIPE 141 "ПРОВАЛ, код 141"
+probe tidy-fails 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 1"
+probe HUP-again 129 "ПРОВАЛ, код 129" "уборка tidy не удалась, код 130"
+probe ok-again 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 130"
 
 # Чужой кластер или воркер без KVM: прогон не начинается, файла нет, причина названа.
 refuses() {
