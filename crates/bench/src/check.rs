@@ -88,16 +88,14 @@ pub struct Fault {
 pub struct Window {
     pub from_us: i64,
     pub to_us: Option<i64>,
-    #[serde(default)]
     pub keeps: Keeps,
 }
 
 /// Что обязано пережить отказ внутри окна.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Keeps {
     /// Полная компактификация: отказ вправе стереть всё.
-    #[default]
     Nothing,
     /// Откат к базовой точке: в ней всё, что клиент видел до этого мига по часам контроллера.
     Until(i64),

@@ -219,7 +219,7 @@ fn a_series_of_two_folders_is_told_truthfully() {
     assert_eq!(report["spontaneous"], json!([{"folder": 1, "term": 4}]));
     assert_eq!(report["unfinished"], 1);
     for line in [
-        "**потеряно вне окон и при неясных отказах: 3**",
+        "**потеряно вне окон, старше базовой точки и неясные: 3**",
         "| reboot | 2 | 3 | 0 |",
         "| reboot-fast | 0 | 0 | 1 |",
         "| vmm | 1 | 0 | 0 |",
@@ -513,17 +513,61 @@ fn a_generation_window_keeps_what_the_base_point_holds() {
         (vec![new], None, "GENERATION", 7, (1, 1, 1, 0)),
         (vec![old, new], Some(20_000_000), "FULL", 0, (0, 0, 0, 2)),
     ];
-    for (i, (keys, done, kind, base_epoch, expected)) in cases.into_iter().enumerate() {
+    // Открытое окно и закрытое, перед которым выпущена обычная эпоха: граница та же.
+    let each = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+    for (i, ((keys, done, kind, base_epoch, expected), closed)) in each.enumerate() {
+        let (done, base_epoch) = (*done, *base_epoch);
         let mut history = Vec::new();
-        for &(key, call) in &keys {
+        for &(key, call) in keys {
             history.extend([write(1, key, call, call + 100_000), gone(key, 50_000_000)]);
         }
         let mut events: Vec<Value> = done.map(base).into_iter().collect();
+        if closed {
+            events.push(event("r1", 28_000_000, "epoch", json!({"epoch": 8, "base": false})));
+        }
         events.push(opened(kind, base_epoch));
+        if closed {
+            events.push(event("r1", 45_000_000, "window_closed", json!({"kind": kind, "base_epoch": base_epoch})));
+        }
         let files = machine(&events, &[fault("reboot", 40_000_000)], &history, load(&[(1, "plain", None)], 0));
         let (code, written) = dir.report(&[dir.folder(&i.to_string(), &files)]);
         let losses = &written.unwrap().0["losses"];
         let count = |name: &str| losses[name].as_u64().unwrap();
-        assert_eq!((code, count("outside"), count("unclear"), count("in_window")), expected, "случай {i}");
+        assert_eq!((code, count("outside"), count("unclear"), count("in_window")), *expected, "случай {i}");
     }
+}
+
+/// После отката в окне новая машина считает эпохи с `base + 1`, и номер новой базовой точки уже носит обычная эпоха
+/// прежней. Без `EpochDone` самой точки граница неизвестна.
+#[test]
+fn a_plain_epoch_with_the_number_of_the_base_one_is_not_the_boundary() {
+    let dir = Dir::new("renumbered");
+    let epoch = |time, epoch: u64, base: bool| event("r1", time, "epoch", json!({"epoch": epoch, "base": base}));
+    let window = |time, what: &str, base_epoch: u64| {
+        event("r1", time, what, json!({"kind": "GENERATION", "base_epoch": base_epoch}))
+    };
+    let events = [
+        epoch(1_000_000, 7, true),
+        epoch(2_000_000, 8, false),
+        window(3_000_000, "window_opened", 7),
+        step(2, "VERDICT", 6_000_000),
+        step(2, "PROMOTED", 7_000_000),
+        window(8_000_000, "window_closed", 7),
+        epoch(12_000_000, 9, false),
+        window(30_000_000, "window_opened", 8),
+    ];
+    let history = [
+        write(1, "a", 9_000_000, 9_100_000),
+        json!({"client": 1, "conn": 1, "op": "read", "value": "a", "key": "a", "call_us": 9_200_000,
+            "return_us": 9_300_000, "outcome": "ok"}),
+        gone("a", 50_000_000),
+    ];
+    let faults = [fault("vmm", 5_000_000), fault("reboot", 40_000_000)];
+    let files = machine(&events, &faults, &history, load(&[(1, "plain", None)], 0));
+    let (code, written) = dir.report(&[dir.folder("1", &files)]);
+    let losses = &written.unwrap().0["losses"];
+    assert_eq!(
+        (code, &losses["outside"], &losses["unclear"], &losses["in_window"]),
+        (1, &json!(1), &json!(1), &json!(0))
+    );
 }

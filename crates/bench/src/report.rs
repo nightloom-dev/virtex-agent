@@ -100,9 +100,9 @@ pub struct Header {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Losses {
-    /// Главная строка: вне окон вместе с неясными.
+    /// Главная строка: вне окон, старше базовой точки окна поколения и неясные.
     pub outside: usize,
-    /// Из главной строки — при неясных отказах.
+    /// Из главной строки — неясные: часы или неизвестная базовая точка.
     pub unclear: usize,
     pub in_window: usize,
     pub unverified: usize,
@@ -261,12 +261,13 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
     done
 }
 
-/// Что сохранит откат из окна: граница — `EpochDone` базовой эпохи, последний перед открытием окна.
+/// Что сохранит откат из окна: граница — `EpochDone` базовой точки этой эпохи, последний перед открытием окна. Одного
+/// номера мало: после отката номера эпох повторяются.
 fn keeps(before: &[Event], base_epoch: u64) -> Keeps {
     if base_epoch == 0 {
         return Keeps::Nothing;
     }
-    let done = before.iter().rev().find(|e| e.epoch.as_ref().is_some_and(|p| p.epoch == base_epoch));
+    let done = before.iter().rev().find(|e| e.epoch.as_ref().is_some_and(|p| p.base && p.epoch == base_epoch));
     done.map_or(Keeps::Unknown, |e| Keeps::Until(e.time_us))
 }
 
@@ -547,7 +548,7 @@ fn one(
 }
 
 impl Report {
-    /// Есть нарушения вне окон.
+    /// Есть нарушения в главной строке.
     pub fn broken(&self) -> bool {
         self.violations.iter().any(|f| !f.violation.in_window)
     }
@@ -575,8 +576,8 @@ impl Report {
         }
         let l = &self.losses;
         writeln!(out, "\n## Подтверждённые записи\n")?;
-        writeln!(out, "- **потеряно вне окон и при неясных отказах: {}**", l.outside)?;
-        writeln!(out, "- из них при неясных отказах: {}", l.unclear)?;
+        writeln!(out, "- **потеряно вне окон, старше базовой точки и неясные: {}**", l.outside)?;
+        writeln!(out, "- из них неясные (часы или неизвестная базовая точка): {}", l.unclear)?;
         writeln!(out, "- потеряно внутри окон (отдельно, в сумму не входит): {}", l.in_window)?;
         writeln!(out, "- unverified: {}, unread: {}", l.unverified, l.unread)?;
         let mut kinds: BTreeMap<String, [usize; 2]> = BTreeMap::new();
@@ -585,7 +586,7 @@ impl Report {
         }
         writeln!(out, "\nНарушения линеаризуемости:{}\n", if kinds.is_empty() { " нет" } else { "" })?;
         for (kind, [outside, inside]) in kinds {
-            writeln!(out, "- {kind}: вне окон {outside}, внутри окон {inside}")?;
+            writeln!(out, "- {kind}: вне окон, старше базовой точки и неясные {outside}, в окнах {inside}")?;
         }
 
         writeln!(out, "\n## Отказы\n\n| вид | в окне | вне окна | неясно |\n| --- | --- | --- | --- |")?;

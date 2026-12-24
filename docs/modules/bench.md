@@ -24,8 +24,9 @@
   2 — `vim`, с 3 — без keepalive.
 - `lazarus-bench check ИСТОРИЯ [--failures ФАЙЛ]` — `check::Report` строкой JSON; код 1 при нарушениях, 2 — не разобрано.
   Файл отказов — `check::Failures`.
-- `lazarus-bench report ПАПКА… --out БАЗА` — отчёт серии: БАЗА.json и БАЗА.md. Отказов bench не вызывает. Код 0 — вне
-  окон нарушений нет, 1 — есть, 2 — не разобрано, файлы не пишутся.
+- `lazarus-bench report ПАПКА… --out БАЗА` — отчёт серии: БАЗА.json и БАЗА.md. Отказов bench не вызывает. Код 0 — в
+  главной строке (вне окон, старше базовой точки окна поколения, неясные) нарушений нет, 1 — есть, 2 — не разобрано,
+  файлы не пишутся.
 
 Группы (ADR-0018): `plain` — keepalive 1 с; `capped` — ещё `TCP_RTO_MAX_MS` и `TCP_USER_TIMEOUT`; `--clients` делится
 пополам. Ядро без `TCP_RTO_MAX_MS` — причина в `capped_refused`.
@@ -71,7 +72,8 @@ bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `f
 
 ## Зависит от
 
-`contracts`; от контроллера — только время окон и этапов failover.
+`contracts`; от контроллера — только время окон и этапов failover,
+`base_epoch` окна и `epoch`, `base` из `EpochDone`.
 
 ## Заметки для воркера
 

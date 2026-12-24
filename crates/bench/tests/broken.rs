@@ -469,3 +469,26 @@ fn a_read_before_the_base_point_pins_the_value_too() {
     let report = run(&h, &[at(450)], &[Window { from_us: 440, to_us: None, keeps: Keeps::Until(200) }]);
     assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1));
 }
+
+/// Окна вокруг отказа могут накладываться (конец прежнего пропал из журнала): судит самое строгое, в каком бы порядке они
+/// ни шли.
+#[test]
+fn the_strictest_of_the_windows_around_a_fault_judges() {
+    let h = seq(vec![w("1"), Op::Read(None)]);
+    let (full, generation) = (
+        Window { from_us: 0, to_us: None, keeps: Keeps::Nothing },
+        Window { from_us: 0, to_us: None, keeps: Keeps::Until(400) },
+    );
+    for windows in [[full, generation], [generation, full]] {
+        let report = run(&h, &[at(250)], &windows);
+        assert_eq!((report.lost_acked(false), report.lost_acked(true)), (1, 0), "{windows:?}");
+    }
+}
+
+/// Забытое `keeps` молча извинило бы всё.
+#[test]
+fn a_window_in_a_failures_file_has_to_say_what_it_keeps() {
+    let window = |text| serde_json::from_str::<Window>(text).map(|w| w.keeps).ok();
+    assert_eq!(window(r#"{"from_us":1,"to_us":2}"#), None);
+    assert_eq!(window(r#"{"from_us":1,"to_us":2,"keeps":"nothing"}"#), Some(Keeps::Nothing));
+}
