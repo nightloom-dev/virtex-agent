@@ -220,7 +220,7 @@ impl Stand {
     async fn new() -> Self {
         let fake = Fake::start_free().await.expect("свободный адрес");
         // Подделка принимает любой ключ.
-        let key: virtax::ApiKey = "любой".parse().expect("ключ");
+        let key: virtax::ApiKey = "secret".parse().expect("ключ");
         let client = Client::connect(&fake.ip().to_string().parse().expect("адрес API"), key).await.expect("клиент");
         let dir = Dir::new(&fake);
         fake.serve_worker("worker-1", &dir.0.join("worker.sock")).expect("сокет воркера");
