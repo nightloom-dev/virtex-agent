@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/contracts");
+    // Путь — при запуске, а не env!: с общим target cargo берёт скрипт, собранный в другой копии репозитория.
+    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join("../../docs/architecture/contracts");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
