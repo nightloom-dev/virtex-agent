@@ -17,6 +17,7 @@ from statistics import median
 STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
 LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд без компактификации прожить нельзя
 AGENT_BACK = 500_000  # мкс: init поднимает упавший сервис через секунду, раньше агент вернуться не мог
+DOOR = "10.64.255.201"  # адрес lazarus-host, пока агенту не сказали другой (ADR-0013)
 QUIET = 10  # во столько раз простой длиннее обычного промежутка между эпохами: короткий найдётся и под нагрузкой
 
 
@@ -67,20 +68,24 @@ def protection(answer, log, unit=None):
 
 
 def wire_filter(machine, door):
-    """Что ловить на воркере: всё, что машина отдаёт по IPv4, кроме вызовов Door — они идут мимо очереди (ADR-0013)."""
-    return f"ip and src host {machine} and not (dst host {door} and tcp dst port 7601)"
+    """Что ловить на воркере: всё, что машина отдаёт по IPv4, кроме вызовов Door — они идут мимо очереди (ADR-0013).
+
+    Пока init не прислал агенту конфиг, тот зовёт Door по адресу по умолчанию, каким бы ни был адрес в кластере.
+    """
+    doors = " or ".join(f"dst host {at}" for at in sorted({door, DOOR}))
+    return f"ip and src host {machine} and not (({doors}) and tcp dst port 7601)"
 
 
-def packets(lines, log):
-    """Времена пакетов, которые машина отдала воркеру, в микросекундах.
+def packets(lines, log, ahead=0):
+    """Времена пакетов, которые машина отдала воркеру, в микросекундах по часам журнала.
 
     Вход — `tcpdump --immediate-mode -s 128 -B 32768 -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере.
     virtax 0.1.18 показывает такой пакет дважды, на tap машины (`virtax-x…`) и на общем интерфейсе; считаем первый.
     log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего
     несколько мест, без `-B 32768` он не успевает за переполненной очередью: она выпускается разом. Пока фильтр не
     встал, ядро насчитывает и чужие пакеты: через пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1
-    — он допишет в log промежуточный итог, эти пакеты вычитаются. Часы tcpdump и журнала должны быть одни: на другом
-    узле, чем контроллер, времена пересчитать.
+    — он допишет в log промежуточный итог, эти пакеты вычитаются. ahead — на сколько часы воркера впереди часов
+    контроллера: на одном сервере часы одни, в кластере разницу меряет скрипт.
     """
     kinds = ("captured", "received by filter", "dropped by kernel")
     taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
@@ -101,7 +106,7 @@ def packets(lines, log):
         if not packet:
             raise Broken(f"строка tcpdump не разобрана: {line.strip()[:80]}")
         if packet[3].startswith("virtax-x") and packet[4] != "Out":
-            out.append(int(packet[1]) * 1_000_000 + int(packet[2]))
+            out.append(int(packet[1]) * 1_000_000 + int(packet[2]) - ahead)
     return sorted(out)
 
 
@@ -426,6 +431,7 @@ def main(argv):
     for name in ("ac1", "ac2"):
         sub.choices[name].add_argument("packets")
         sub.choices[name].add_argument("log", help="stderr tcpdump")
+        sub.choices[name].add_argument("--ahead", type=int, default=0, help="часы воркера впереди контроллера, мкс")
     sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец в микросекундах")
     a2 = sub.choices["ac2"]
     a2.add_argument("before", help="lazarus status --json до отказов")
@@ -451,9 +457,9 @@ def main(argv):
     try:
         log = events(text(a.events).splitlines(), getattr(a, "runs", 1), a.unit)
         if a.what == "ac1":
-            r = ac1(log, packets(text(a.packets).splitlines(), text(a.log)), a.idle)
+            r = ac1(log, packets(text(a.packets).splitlines(), text(a.log), a.ahead), a.idle)
         elif a.what == "ac2":
-            wire = packets(text(a.packets).splitlines(), text(a.log))
+            wire = packets(text(a.packets).splitlines(), text(a.log), a.ahead)
             r = ac2(log, wire, unit(a.before), unit(a.after), a.gone, a.same_connection)
         elif a.what == "ac5":
             r = ac5(log, unit(a.status))

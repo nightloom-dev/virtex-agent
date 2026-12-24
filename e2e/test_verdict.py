@@ -82,10 +82,11 @@ class Run:
     def lines(self):
         return [json.dumps(e) for e in self.log]
 
-    def files(self):
-        """Журнал и пакеты, как их пишут `lazarus events` и tcpdump на воркере, и его stderr."""
+    def files(self, ahead=0):
+        """Журнал и пакеты, как их пишут `lazarus events` и tcpdump воркера, и его stderr; ahead — его часы впереди."""
         tail = "IP 192.0.2.7.6379 > 192.0.2.1.40000: Flags [P.], length 5"
-        seen = [f"{at // 10**6}.{at % 10**6:06d} virtax-x0a1b2c In  {tail}" for at in sorted(self.wire)]
+        times = [at + ahead for at in sorted(self.wire)]
+        seen = [f"{at // 10**6}.{at % 10**6:06d} virtax-x0a1b2c In  {tail}" for at in times]
         return {"log": "\n".join(self.lines()), "packets": "\n".join(seen), "err": tcpdump(len(seen))}
 
     def events(self, **kw):
@@ -577,9 +578,27 @@ class Files(unittest.TestCase):
                 code, out = self.call(*first, *argv, **files)
                 self.assertEqual((code, why in out), (want, True), out)
 
+    def test_worker_clock(self):
+        """Часы воркера отстают на 5 мс: без поправки выпущенное кажется утечкой."""
+        run, (begin, end) = quiet()
+        ac1 = ["ac1", "log", "packets", "err", "--idle", f"{begin},{end}"]
+        gone, (begin, end) = killed()
+        ac2 = ["ac2", "log", "packets", "err", "before", "after", "--gone", f"{begin},{end}", "--unit", "mch_1"]
+        files = {**gone.files(ahead=-5 * MS), "before": status(), "after": status(dropped=1)}
+        for argv, given in [(ac1, run.files(ahead=-5 * MS)), ([*ac2, "--same-connection"], files)]:
+            for ahead, want in [((), 1), (("--ahead", "-5000"), 0), (("--ahead", "5000"), 1)]:
+                with self.subTest(what=argv[0], ahead=ahead):
+                    code, out = self.call(*argv, *ahead, **given)
+                    self.assertEqual((code, "утечка" in out), (want, bool(want)), out)
+
     def test_filter(self):
-        want = "ip and src host 192.0.2.7 and not (dst host 192.0.2.99 and tcp dst port 7601)\n"
-        self.assertEqual(self.call("filter", "192.0.2.7", "192.0.2.99"), (0, want))
+        """Кроме Door кластера мимо очереди идёт адрес по умолчанию: его агент зовёт, пока не получил конфиг."""
+        for door, doors in [
+            ("192.0.2.99", "dst host 10.64.255.201 or dst host 192.0.2.99"),
+            ("10.64.255.201", "dst host 10.64.255.201"),
+        ]:
+            want = f"ip and src host 192.0.2.7 and not (({doors}) and tcp dst port 7601)\n"
+            self.assertEqual(self.call("filter", "192.0.2.7", door), (0, want))
 
 
 if __name__ == "__main__":
