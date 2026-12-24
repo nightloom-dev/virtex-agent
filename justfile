@@ -41,3 +41,7 @@ ctrl:
 # проверки deploy/ без стенда
 check-deploy:
     deploy/test.sh
+
+# сценарий приёмки на стенде: just e2e 1 (e2e/README.md)
+e2e n:
+    exec e2e/ac-{{n}}.sh
