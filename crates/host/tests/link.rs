@@ -137,16 +137,19 @@ impl Controller {
         tokio::time::timeout(SOON, self.attached.recv()).await.expect("вовремя").expect("контроллер жив")
     }
 
-    fn stop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
+    /// Ждёт, пока рантайм не закроет порт и соединения.
+    async fn stop(&mut self) {
+        let runtime = self.runtime.take().expect("контроллер запущен");
+        let stopped = tokio::task::spawn_blocking(move || runtime.shutdown_timeout(SOON));
+        stopped.await.expect("остановка контроллера");
     }
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.stop();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -362,7 +365,7 @@ async fn the_stream_comes_back_after_the_controller_restarts() {
     tokio::time::timeout(SOON, sealing.recv()).await.expect("вовремя").expect("Seal дошёл до гостя");
 
     let at = stand.controller.at;
-    stand.controller.stop();
+    stand.controller.stop().await;
     stand.controller = Controller::start(at, &stand.cert);
     let mut link = stand.controller.attached().await;
     assert!(matches!(link.said().await, Said::Heartbeat(_)), "первым — heartbeat");
