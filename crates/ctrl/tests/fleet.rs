@@ -262,6 +262,15 @@ impl Rig {
     }
 }
 
+/// Машина на первом воркере под защитой и его хост.
+async fn guarded() -> (Rig, String, Host) {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.protected(&machine).await;
+    (rig, machine, host)
+}
+
 #[derive(Clone)]
 struct Relay {
     fake: Arc<Fake>,
@@ -299,10 +308,7 @@ impl Relay {
 
 #[tokio::test]
 async fn forty_epochs_release_only_after_their_point_is_ready() {
-    let mut rig = rig(Settings::default()).await;
-    let machine = rig.machine().await;
-    let host = rig.host(0).await;
-    rig.protected(&machine).await;
+    let (mut rig, machine, host) = guarded().await;
     let mut packets = Vec::new();
     let mut last = 1;
     for n in 0..40 {
@@ -419,10 +425,7 @@ async fn unfit_machines_are_refused_with_a_reason() {
 
 #[tokio::test]
 async fn new_run_of_the_controller_numbers_epochs_above_the_old_ones() {
-    let mut rig = rig(Settings::default()).await;
-    let machine = rig.machine().await;
-    let host = rig.host(0).await;
-    rig.protected(&machine).await;
+    let (mut rig, machine, host) = guarded().await;
     rig.dirty(&host, &machine, "before").await;
     let before = rig.released(&machine).await.epoch;
 
