@@ -513,7 +513,9 @@ class Stand:
         return 2
 
 
-class Scripts(unittest.TestCase):
+class Play(unittest.TestCase):
+    """Копия deploy/ и e2e/, где вместо команд стенда — STUB."""
+
     @classmethod
     def setUpClass(cls):
         cls.home = pathlib.Path(tempfile.mkdtemp())
@@ -575,6 +577,8 @@ class Scripts(unittest.TestCase):
         self.assertEqual(left, ({}, [], False, False), out)
         return stand.script.returncode, out
 
+
+class Scripts(Play):
     def test_ac1(self):
         def early(run):
             run.wire[60] -= 20 * MS

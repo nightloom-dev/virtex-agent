@@ -21,7 +21,7 @@ LOADS = ("redis", "pg", "ssh")
 STAGES = ("обнаружение", "fencing", "диски", "старт", "выпуск", "первый ответ после PROMOTED", "всего")
 SLACK = {"none": 3, "google": 5}  # с сверх dead_after: железо и GCP, как их называет systemd-detect-virt
 SHARE = 0.9  # времени под гарантией
-SEGMENT = 64 << 20  # байт: мельче пул места не выдаёт
+GENERATION = 40 * 64 << 20  # байт: на столько занятое в пуле законно ходит вверх и вниз внутри поколения (ADR-0005)
 WINDOWS = (20, 50, 100, 250)  # мс
 
 
@@ -177,7 +177,7 @@ def soak(report, minutes):
     pauses = report["pauses_ms"] or {"n": 0}
     r.need(pauses["n"], "пауз машины в отчёте нет")
     if pauses["n"]:
-        numbers = " / ".join(f"{pauses[k]:.0f}" for k in ("p50", "p95", "p99", "max"))
+        numbers = " / ".join(f"{pauses[k]:.1f}" for k in ("p50", "p95", "p99", "max"))
         r.say("паузы машины, мс", f"p50 / p95 / p99 / самая долгая = {numbers}, всего {pauses['n']}")
     share = report["protected_share"]
     r.say("окон без гарантии", f"{report['windows']['count']}, вместе {report['windows']['us'] / 1e6:.1f} с")
@@ -185,7 +185,8 @@ def soak(report, minutes):
     r.need(share >= SHARE, f"доля защищённого времени {share:.3f}, а нужно {SHARE}")
     growth = report["pool"]["growth"]
     r.say("прирост занятого в пуле, МиБ", growth >> 20)
-    r.need(growth <= SEGMENT, f"занятое в пуле выросло на {growth >> 20} МиБ; критерий под вопросом, A-37")
+    most = GENERATION >> 20
+    r.need(growth <= GENERATION, f"занятое в пуле выросло на {growth >> 20} МиБ, а поколение — {most}; A-37")
     intact(report, r)
     return r
 
