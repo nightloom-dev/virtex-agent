@@ -75,7 +75,9 @@ ingress() { iptables-legacy -w 5 "$1" OUTPUT -p tcp --dport 6379 -j REJECT --rej
 
 act() { # КОГДА. STUB_RUN — только в этом прогоне
     [[ ${STUB_DO:-} != "$1:"* || ${STUB_RUN:-$(<"$STUB/run")} != "$(<"$STUB/run")" ]] || case ${STUB_DO#*:} in
-        flush) ip -n "$STUB_NS" link set eth0 down; ip -n "$STUB_NS" link set eth0 up ;; # очередь пуста, агент не знает
+        flush) # очередь пуста, агент не знает; в неё встают новые пакеты, их не меньше прежних
+            ip -n "$STUB_NS" link set eth0 down; ip -n "$STUB_NS" link set eth0 up
+            inside bash -c 'for _ in {1..8}; do echo x >/dev/udp/10.9.0.2/9; done' ;;
         leak) inside iptables-legacy -w 5 -t mangle -F POSTROUTING ;;
         promote)
             ask Status | tail -c +3 | head -c 2 >"$STUB/sealed" # поле 2, запечатанная эпоха
@@ -86,6 +88,7 @@ act() { # КОГДА. STUB_RUN — только в этом прогоне
         offline) refuse 7 "no control node is leading right now" ;;
         hang) exec /bin/sleep 600 ;;
         empty) sed -i 's/^\x08[^\x12]*//' "$STUB/said" ;; # поле held ответа на Seal
+        forget) sed -i 's/\x20.//' "$STUB/said" ;; # поле held_packets ответа на Status
         cut) cable down ;;
         restart) rm "$STUB/agent.sock"; agent -9; agent_up ;;
         vanish) rm "$STUB/loop"; agent -9 ;;
@@ -174,6 +177,7 @@ case $what in
         grpc "$5" >"$STUB/said"
         [[ ${STUB_DO:-} != point:reboot || ! -e $STUB/from-point ]] || sed -i 's/-4[0-9a-f]\{3\}-/-4000-/' "$STUB/said"
         [[ $5 != */Seal ]] || act seal
+        [[ $5 != */Status || ! -e $STUB/from-point ]] || act status
         [[ $5 != */Seal || ! -e $STUB/promoted ]] || act last-seal
         cat "$STUB/said" ;;
     "port allocate")
@@ -264,6 +268,10 @@ try дырявое-правило 0 STUB_DO=create:leak <<<"- $held**нет** �
 try агент-не-пережил 0 STUB_DO=point:restart \
     <<<"- $held**нет** — прогон 1: агент не пережил старт из точки: эпоха 0, удержано пакетов:" &
 try очередь-пуста 0 STUB_DO=point:flush <<<"- $held**нет** — прогон 1: очередь не пережила старт из точки: эпоха" &
+try учёт-пуст 0 STUB_DO=status:forget <<EOF &
+- $held**нет** — прогон 1: очередь не пережила старт из точки: эпоха
+, удержано пакетов: 0, в очереди ядра:
+EOF
 try агента-нет 0 STUB_DO=point:vanish <<<"- $held**нет** — прогон 1: после старта из точки агент не отвечает" &
 try утечка-у-снимка 0 STUB_DO=capture:promote \
     <<<"- $held**нет** — прогон 1: ответ вышел без Release, когда точка готова" &
