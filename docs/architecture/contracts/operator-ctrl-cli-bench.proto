@@ -11,6 +11,7 @@ service Operator {
   // Начать защиту. Отвечает, когда агент в машине ответил и держит вывод; базовая точка готовится дальше, конец —
   // состояние PROTECTED. Повтор для той же машины — успех, другой standby — меняет резервный воркер.
   // Отказы: нет машины — NOT_FOUND; не oci, не работает, агент молчит, standby негоден — FAILED_PRECONDITION с причиной.
+  // Идёт failover — успех только для standby, который сейчас показывает Status, любой другой — FAILED_PRECONDITION.
   rpc Protect(ProtectRequest) returns (ProtectAnswer);
   rpc Status(UnitsRequest) returns (UnitsAnswer);
   // Журнал: сначала то, что помнит контроллер после места after, потом, если follow, новое по мере появления.
@@ -44,11 +45,11 @@ enum State {                   // SPEC §3.5
 
 message Unit {
   string unit = 1;             // id первой защищённой машины, при failover не меняется
-  string machine = 2;          // машина сейчас
+  string machine = 2;          // машина сейчас; при failover с шага CREATED — новая
   string name = 3;
   State state = 4;
-  string worker = 5;
-  string standby = 6;
+  string worker = 5;           // воркер этой машины, меняется вместе с machine
+  string standby = 6;          // где поднимать после следующего отказа; меняется вместе с machine
   uint64 term = 7;
   uint64 epoch = 8;            // последняя подтверждённая эпоха, E_last
   string point = 9;            // её точка
