@@ -14,6 +14,7 @@ machine_init() {
     VX_ERROR=$OWNED/err
     RUN_LABEL=lazarus-run=$(date -u +%Y%m%d%H%M%S)-$$
     MADE=(--label "$RUN_LABEL" --json)
+    printf 'Метка прогона: %s\n\n' "$RUN_LABEL" >>"$RESULT" # после kill -9 уборки нет, и своё ищут по ней
     result_cleanup machine_cleanup
 }
 
@@ -190,6 +191,7 @@ capture_start() {
 # capture_wait ТОЧКА СРОК_С НАЧАЛО_МС
 capture_wait() {
     local rc=0
+    CAPTURE_ERROR='' READY_MS=- # от прошлой точки
     vx_wait "$2" point wait "$1" || rc=$?
     case $rc in
         0) CAPTURE_STATE=ready READY_MS=$(($(now_ms) - $3)) ;;
