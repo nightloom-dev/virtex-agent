@@ -134,11 +134,11 @@ message FailoverStep {
   enum Step {
     STEP_UNSPECIFIED = 0;
     STEP_VERDICT = 1;          // узел dead или у машины другой boot_id
-    STEP_FENCED = 2;           // старая машина удалена
+    STEP_FENCED = 2;           // порты на стоянке, старая машина удалена (ADR-0017)
     STEP_DISKS = 3;            // копии дисков готовы
     STEP_CREATED = 4;          // Create принят
-    STEP_RUNNING = 5;          // агент новой машины ответил
-    STEP_PORTS = 6;            // порты переведены
+    STEP_PORTS = 5;            // порты переведены на новую машину, она ещё запускается
+    STEP_RUNNING = 6;          // агент новой машины ответил
     STEP_PROMOTED = 7;         // удержанное выпущено
   }
   Step step = 1;
