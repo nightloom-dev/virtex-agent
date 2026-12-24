@@ -1,28 +1,29 @@
 //! Настоящий бинарь `lazarus-host`: сокет воркера подделки, гость и тестовый контроллер с TLS по настоящему TCP.
 //! Время настоящее: по ту сторону отдельный процесс.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use contracts::lazarus::door_client::DoorClient;
 use contracts::lazarus::guard_server::{Guard, GuardServer};
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_server::{self, LinkServer};
 use contracts::lazarus::{
-    Answered, CtrlSaid, HostSaid, PromoteAnswer, PromoteRequest, ReleaseAnswer, ReleaseRequest, SealAnswer,
-    SealRequest, StatusAnswer, StatusRequest,
+    Answered, CtrlSaid, DirtyRequest, HostSaid, OutputDirty, PromoteAnswer, PromoteRequest, ReleaseAnswer,
+    ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest,
 };
-use contracts::{CTRL_NAME, GUEST_SERVICE, GuardCall};
+use contracts::{CTRL_NAME, DOOR_PORT, GUEST_SERVICE, GuardCall};
 use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use prost::Message;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{UnboundedReceiverStream, UnixListenerStream};
 use tonic::transport::server::TcpIncoming;
-use tonic::transport::{Identity, Server, ServerTlsConfig};
-use tonic::{Request, Response, Status, Streaming};
+use tonic::transport::{Endpoint, Identity, Server, ServerTlsConfig};
+use tonic::{Code, Request, Response, Status, Streaming};
 use virtax::{Arrival, Client, Net, Size, UsesService};
 
 const TOKEN: &str = "host-secret-7d1f";
@@ -59,6 +60,17 @@ impl Attached {
         loop {
             if let Said::Answered(answered) = self.said().await {
                 return answered;
+            }
+        }
+    }
+
+    /// Следующий `OutputDirty`, мимо heartbeat.
+    async fn dirty(&mut self) -> OutputDirty {
+        loop {
+            match self.said().await {
+                Said::Dirty(dirty) => return dirty,
+                Said::Heartbeat(_) => {}
+                other @ Said::Answered(_) => panic!("вместо OutputDirty пришло {other:?}"),
             }
         }
     }
@@ -182,12 +194,12 @@ struct HostService {
 
 impl HostService {
     /// Так, как его запускает virtax на `worker-1`.
-    fn start(dir: &Path, controller: SocketAddr, ca: &str) -> Self {
+    fn start(dir: &Path, listen: IpAddr, controller: SocketAddr, ca: &str) -> Self {
         let (config, log) = (dir.join("config.json"), dir.join("host.log"));
         let json = serde_json::json!({ "ctrl": format!("https://{controller}"), "ca": ca });
         std::fs::write(&config, json.to_string()).expect("конфиг");
         let child = Command::new(env!("CARGO_BIN_EXE_lazarus-host"))
-            .arg("--listen=127.0.0.1")
+            .arg(format!("--listen={listen}"))
             .arg(format!("--config={}", config.display()))
             .arg(format!("--worker={}", dir.join("worker.sock").display()))
             .env_clear()
@@ -229,7 +241,7 @@ impl Stand {
         fake.serve_worker("worker-1", &dir.0.join("worker.sock")).expect("сокет воркера");
         let cert = Cert::new();
         let controller = Controller::start(any_port(), &cert);
-        let host = HostService::start(&dir.0, controller.at, &cert.pem);
+        let host = HostService::start(&dir.0, fake.ip(), controller.at, &cert.pem);
         Self { host, controller, cert, client, fake, dir }
     }
 
@@ -241,10 +253,26 @@ impl Stand {
         machine
     }
 
+    /// Машина с адресом из 127.0.0.0/8: с него тест может звонить в `Door` как она.
+    async fn addressed_machine(&self, worker: &str, address: &str) -> String {
+        self.create(worker, Net::new("net0", NETWORK).address(address)).await
+    }
+
+    /// `Door.Dirty` с этого адреса. Отказ соединения — не ответ `Door`, тест на нём падает.
+    async fn dirty(&self, from: &str, held: u32) -> Result<(), Status> {
+        let door = Endpoint::from_shared(format!("http://{}", SocketAddr::new(self.fake.ip(), DOOR_PORT)));
+        let door = door.expect("адрес Door").local_address(Some(from.parse().expect("адрес машины")));
+        let mut door = DoorClient::new(door.connect().await.expect("Door слушает"));
+        door.dirty(DirtyRequest { held, boot_id: "boot-1".into() }).await.map(drop)
+    }
+
     /// Машина без гостевого сервиса.
     async fn bare_machine(&self, worker: &str) -> String {
+        self.create(worker, Net::new("net0", NETWORK)).await
+    }
+
+    async fn create(&self, worker: &str, net: Net) -> String {
         let boot = self.client.disks().from_image("library/redis:8").wait().await.expect("диск");
-        let net = Net::new("net0", NETWORK);
         let arriving = self.client.machines().create_oci(&boot.id, Size::default()).net(net).on(worker).wait();
         let Arrival::Arrived(machine) = arriving.await.expect("машина") else {
             panic!("машина не дошла")
@@ -348,6 +376,68 @@ async fn commands_reach_the_guest_and_answers_come_back() {
 }
 
 #[tokio::test]
+async fn dirty_reaches_the_controller_only_under_the_name_who_is_gave() {
+    let mut stand = Stand::new().await;
+    let machine = stand.addressed_machine("worker-1", "127.0.0.2").await;
+    let neighbour = stand.addressed_machine("worker-1", "127.0.0.3").await;
+    stand.addressed_machine("worker-2", "127.0.0.4").await;
+    let mut link = stand.controller.attached().await;
+
+    stand.dirty("127.0.0.2", 7).await.expect("своя машина");
+    let said = link.dirty().await;
+    assert_eq!((said.machine.as_str(), said.held, said.boot_id.as_str()), (machine.as_str(), 7, "boot-1"));
+
+    // Машина другого воркера и адрес без машины: отказ, и до контроллера ничего не доходит — следующим придёт соседнее.
+    for foreign in ["127.0.0.4", "127.0.0.9"] {
+        let refused = stand.dirty(foreign, 1).await.expect_err("чужой адрес");
+        assert_eq!(refused.code(), Code::PermissionDenied, "{foreign}: {refused}");
+    }
+    stand.dirty("127.0.0.3", 2).await.expect("своя машина");
+    assert_eq!(link.dirty().await.machine, neighbour);
+
+    // Адрес перешёл другой машине: прежний ответ `WhoIs` не помнят.
+    let stopped = stand.client.machine(&*machine).stop().force().wait().await.expect("остановка");
+    assert!(matches!(stopped, Arrival::Arrived(_)), "машина не остановилась");
+    stand.client.machine(&*machine).remove().await.expect("удаление");
+    let heir = stand.addressed_machine("worker-1", "127.0.0.2").await;
+    stand.dirty("127.0.0.2", 3).await.expect("новая машина");
+    assert_eq!(link.dirty().await.machine, heir);
+}
+
+#[tokio::test]
+async fn dirty_is_refused_while_there_is_no_stream() {
+    let mut stand = Stand::new().await;
+    let machine = stand.addressed_machine("worker-1", "127.0.0.2").await;
+    let link = stand.controller.attached().await;
+    stand.dirty("127.0.0.2", 1).await.expect("поток есть");
+
+    let at = stand.controller.at;
+    stand.controller.stop().await;
+    drop(link);
+    let asked = Instant::now();
+    let refused = loop {
+        // Обрыв хост замечает не мгновенно.
+        if let Err(refused) = stand.dirty("127.0.0.2", 2).await {
+            break refused;
+        }
+        assert!(asked.elapsed() < SOON, "Door принимает без потока");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(refused.code(), Code::Unavailable, "{refused}");
+
+    // Отказанное не откладывается: в новый поток приходит только новый вызов.
+    stand.controller = Controller::start(at, &stand.cert);
+    let mut link = stand.controller.attached().await;
+    let asked = Instant::now();
+    while let Err(refused) = stand.dirty("127.0.0.2", 3).await {
+        assert!(asked.elapsed() < SOON, "Door не видит новый поток: {refused}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let said = link.dirty().await;
+    assert_eq!((said.machine, said.held), (machine, 3));
+}
+
+#[tokio::test]
 async fn a_hung_guest_times_out_without_holding_other_machines() {
     let mut stand = Stand::new().await;
     let (hung, other) = (stand.machine("worker-1").await, stand.machine("worker-1").await);
@@ -422,7 +512,7 @@ async fn a_controller_with_a_foreign_certificate_is_refused() {
     let dir = Dir::new(&fake);
     let mut controller = Controller::start(any_port(), &Cert::new());
     let started = Instant::now();
-    let host = HostService::start(&dir.0, controller.at, &Cert::new().pem);
+    let host = HostService::start(&dir.0, fake.ip(), controller.at, &Cert::new().pem);
 
     let refused = async {
         while host.log().matches("нет потока к контроллеру").count() < 5 {
@@ -444,7 +534,7 @@ async fn a_controller_silent_in_the_tls_handshake_is_dropped_and_the_pause_keeps
     let cert = Cert::new();
     let listener = tokio::net::TcpListener::bind(any_port()).await.expect("порт");
     let at = listener.local_addr().expect("адрес");
-    let _host = HostService::start(&dir.0, at, &cert.pem);
+    let _host = HostService::start(&dir.0, fake.ip(), at, &cert.pem);
 
     // TCP принят, а `ServerHello` не будет: хост обязан бросить попытку сам.
     let (mut held, mut accepted) = (Vec::new(), Vec::new());
