@@ -12,7 +12,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from statistics import median
 
 STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
@@ -314,6 +314,13 @@ class Report:
         if not ok:
             self.bad.append(why)
 
+    def show(self):
+        """Напечатать всё; код выхода."""
+        print("\n".join(self.lines))
+        for why in self.bad:
+            print(f"НАРУШЕНИЕ: {why}")
+        return 1 if self.bad else 0
+
 
 def held(log, wire, report):
     """Общее для AC-1 и AC-2: снаружи ровно то, что выпущено, и не раньше готовности точки."""
@@ -408,6 +415,23 @@ def ac5(log, unit):
     return r
 
 
+def same(rows, count, moved, r):
+    """Одна и та же машина до первого отказа и после каждого: загрузка, процесс Redis и адрес прежние, uptime не шёл
+    назад. А вот machine — каждый раз новая, и moved — ещё и на другом воркере (AC-4)."""
+    if len(rows) != count + 1:
+        raise Broken(f"о машине строк {len(rows)}, а нужно {count + 1}: до первого отказа и после каждого")
+    for key in ("boot_id", "pid", "started", "address"):
+        if not all(row[key] for row in rows):
+            raise Broken(f"в строках о машине пусто поле {key}")
+        seen = list(dict.fromkeys(row[key] for row in rows))
+        r.need(len(seen) == 1, f"{key} сменился: {' → '.join(seen)}")
+    for n, (a, b) in enumerate(pairwise(rows), 1):
+        r.need(b["uptime"] > a["uptime"], f"отказ {n}: uptime отступил с {a['uptime']} до {b['uptime']} с")
+        r.need(b["machine"] != a["machine"], f"отказ {n}: машина прежняя, {b['machine']}")
+        r.need(not moved or b["worker"] != a["worker"], f"отказ {n}: машина осталась на {b['worker']}")
+    r.say("uptime до первого отказа и после последнего, с", f"{rows[0]['uptime']} → {rows[-1]['uptime']}")
+
+
 def chain(log, count):
     """Цепочка failover для AC-4, AC-6, AC-9: столько отказов, сколько устроили, каждый доведён до конца."""
     if count < 1:
@@ -462,6 +486,8 @@ def main(argv):
     c = sub.choices["chain"]
     c.add_argument("--count", type=int, required=True, help="сколько отказов устроили")
     c.add_argument("--runs", type=int, default=1, help="сколько запусков контроллера допустимо")
+    c.add_argument("--same", metavar="ФАЙЛ", help="строки identity: до первого отказа и после каждого")
+    c.add_argument("--moved", action="store_true", help="каждый отказ обязан сменить воркер")
     a = p.parse_args(argv)
     if a.what == "filter":
         print(wire_filter(a.machine, a.door))
@@ -485,13 +511,12 @@ def main(argv):
             r = ac5(log, unit(a.status))
         else:
             r = chain(log, a.count)
+            if a.same:
+                same([json.loads(line) for line in text(a.same).splitlines()], a.count, a.moved, r)
     except Broken as why:
         print(f"вывода нет: {why}")
         return 1
-    print("\n".join(r.lines))
-    for why in r.bad:
-        print(f"НАРУШЕНИЕ: {why}")
-    return 1 if r.bad else 0
+    return r.show()
 
 
 if __name__ == "__main__":

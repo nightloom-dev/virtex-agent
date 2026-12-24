@@ -1,4 +1,4 @@
-"""Скрипты приёмки на подставном стенде: vx, ssh, lazarus и нагрузку изображает этот процесс, время идёт от sleep.
+"""Скрипты приёмки на подставном стенде: vx, ssh, lazarus, нагрузку и отказы изображает этот процесс, время идёт от sleep.
 
 Проверяется сам скрипт: порядок действий, вердикт, уборка. О virtax и о контроллере такой прогон не говорит ничего.
 """
@@ -17,7 +17,7 @@ import time
 import unittest
 
 import clock
-from test_verdict import MS, Run, status, tcpdump
+from test_verdict import MS, START, Run, status, tcpdump
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REAL = ROOT / "deploy/run/testdata/vx"  # ответы настоящего vx; здесь в них меняется только id
@@ -39,6 +39,14 @@ while IFS= read -r line <&3; do
     esac
 done
 exit 99
+"""
+# Вместо deploy/run/faults.sh: у него свои тесты, здесь важно, когда и что сценарий роняет.
+FAULTS = """
+fault_reboot() { fault reboot "$1"; }
+fault_vmm() { fault vmm "$1"; }
+node_back() { fault back "$1"; }
+run_meta() { fault meta "$2"; }
+clock_follow() { :; }
 """
 
 
@@ -70,6 +78,11 @@ class Stand:
         on=None,
         refused=0,
         shut=False,
+        third=None,
+        cold=False,
+        lossy=False,
+        slow=False,
+        mute=False,
     ):
         self.ahead, self.spoil, self.leak, self.broken = ahead, spoil, leak, broken
         self.windows, self.pool, self.on, self.refused, self.shut = windows, pool, on or {}, refused, shut
@@ -79,8 +92,13 @@ class Stand:
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь
-        self.wire, self.wire_stop, self.client, self.reader = None, threading.Event(), None, None
+        self.wire, self.wire_stop, self.clients, self.reader = None, threading.Event(), [], None
         self.wrong, self.script = [], None
+        self.third = third or {}  # каким выйдет третий failover: ключи Run.failover
+        self.cold, self.lossy, self.slow, self.mute = cold, lossy, slow, mute
+        self.unit, self.machine, self.worker, self.down = "mch_1", "mch_1", "worker-1", set()
+        self.linked = 0  # когда вернувшийся воркер подключится к контроллеру: позже, чем оживёт
+        self.faults, self.seen = [], 0  # какие были отказы; на какой эпохе скрипт последний раз смотрел на машину
 
     def sleep(self, us):
         until = self.run.now + us
@@ -119,6 +137,11 @@ class Stand:
                 return self.lazarus(call, args)
             if name == "vx":
                 return self.vx(call, args, line)
+            if name == "fault":
+                return self.fault(call, *args)
+            if name == "lazarus-bench" and args[0] == "report":
+                pathlib.Path(args[3] + ".md").write_text("отчёт по папке прогона\n", encoding="utf-8")
+                return int(self.lossy)
             if name == "ssh" and "exec tcpdump" not in line:
                 return self.ssh(call, args, line)
             if name == "ssh":
@@ -132,10 +155,11 @@ class Stand:
         return self.tcpdump(call) if name == "ssh" else self.bench(call)
 
     def bench(self, call):
-        self.client = call
+        self.clients.append(call)
         call.rfile.readline()  # SIGTERM или disconnect
         with self.lock:
-            self.load(False)
+            self.clients.remove(call)
+            self.load(bool(self.clients))
         closed = {"at_us": self.run.now, "why": "сброс"} if self.broken else None
         refused = {"count": self.refused, "first": "OOM command not allowed" if self.refused else None}
         call.out(json.dumps({"clients": [{"client": 1, "acked": 9, "closed": closed}], "refused": refused}))
@@ -154,7 +178,36 @@ class Stand:
     def disconnect(self):
         """Оборвались все соединения: нагрузка печатает сводку и кончает сама."""
         self.broken = True
-        self.client.connection.shutdown(socket.SHUT_RD)
+        for client in list(self.clients):
+            client.connection.shutdown(socket.SHUT_RD)
+
+    def fault(self, call, what, target):
+        """Отказ и всё, что сделал бы после него контроллер."""
+        if what == "meta":
+            return
+        if what == "back":
+            self.down.remove(target)
+            self.linked = self.run.now + 3 * SECOND
+            return
+        node = target if what == "reboot" else self.worker.replace("-", "")
+        spare = "worker1" if self.worker == "worker-2" else "worker2"
+        if target != (node if what == "reboot" else self.machine) or node != self.worker.replace("-", ""):
+            self.wrong.append(f"уронили не то: {what} {target}")
+        if self.down or self.run.now < self.linked:
+            self.wrong.append("отказ, когда поднимать негде")
+        if self.run.last < self.seen + 2:
+            self.wrong.append("точка может быть старше последней строки identity")
+        call.out(json.dumps({"kind": what, "node": node, "from_us": self.run.now, "to_us": self.run.now + MS}))
+        self.faults.append(what)
+        if what == "reboot":
+            self.down.add(node)
+        self.run.now += SECOND
+        self.run.failover(**(self.third if len(self.faults) == 3 else {}))
+        self.count["machine"] += 1
+        self.live[f"mch_{self.count['machine']}"] = self.live.pop(self.machine)
+        self.machine = f"mch_{self.count['machine']}"
+        self.worker = spare.replace("worker", "worker-")
+        self.due = self.run.now + PERIOD
 
     def tcpdump(self, call):
         self.wire_stop.wait()
@@ -198,7 +251,19 @@ class Stand:
             answer = json.loads(status(dropped=self.dropped))
             answer["now_us"] = self.run.now
             mine = answer["units"][1]
-            mine |= {"epoch": self.run.last, "window": None}
+            mine |= {"epoch": self.run.last, "window": None, "state": "PROTECTED", "term": self.run.term}
+            workers = {"worker-1": "worker1", "worker-2": "worker2"}
+            standby = next(name for name in workers if name != self.worker)
+            mine |= {"machine": self.machine, "worker": self.worker, "standby": standby}
+            answer["workers"] = [
+                {
+                    "name": name,
+                    "alive": node not in self.down,
+                    "linked": node not in self.down and (name == self.worker or self.run.now >= self.linked),
+                    "silent_ms": 1,
+                }
+                for name, node in workers.items()
+            ]
             mine["counters"]["windows"] = self.closed()
             if args[2:]:
                 answer["units"] = [u for u in answer["units"] if u["unit"] == args[2]]
@@ -224,8 +289,16 @@ class Stand:
             call.out(json.dumps(answer))
         elif verb in ("remove", "release"):
             del self.live[rest[0]]
+        elif (what, verb) == ("node", "list"):
+            if self.mute:
+                return 7
+            health = "dead" if self.slow else "alive"
+            call.out(json.dumps({"members": [{"name": name, "health": health} for name in ("worker-1", "worker-2")]}))
         elif verb == "list":
             call.out(json.dumps({f"{what}s": [{"id": id} for id, kind in self.live.items() if kind == what]}))
+        elif (what, verb) == ("machine", "get"):
+            answer = json.loads((REAL / "machine-create.out").read_text(encoding="utf-8"))
+            call.out(json.dumps({**answer, "id": rest[0], "on": self.worker}))
         elif (what, verb) == ("cluster", "version"):
             call.out((REAL / "cluster-version.out").read_text(encoding="utf-8"))
         elif (what, verb) == ("cluster", "pool"):
@@ -238,6 +311,9 @@ class Stand:
         elif (what, verb) == ("machine", "call"):
             return int(self.run.now < self.back)
         elif (what, verb) == ("machine", "exec"):
+            if rest[0] != self.machine:
+                call.say("2", f"error: no machine {rest[0]}")
+                return 3
             return self.guest(call, rest[-1])
         elif verb != "wait":
             return self.unknown(call, "vx", line)
@@ -253,6 +329,10 @@ class Stand:
                 self.run.wire.append(self.run.now + SECOND)
         elif "/dev/udp/" in script:
             self.dropped += 100
+        elif "/proc/uptime" in script:
+            self.seen = self.run.last
+            boot = "b2" if self.cold and self.faults else "b1"
+            call.out(f"{boot} {(self.run.now - START) / SECOND:.2f} 7 1325")
         else:
             return self.unknown(call, "guest", script)
 
@@ -269,7 +349,8 @@ class Scripts(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, cls.home)
         for part in ("deploy", "e2e"):
             shutil.copytree(ROOT / part, cls.home / part, ignore=shutil.ignore_patterns("__pycache__"))
-        for name in ("vx", "ssh", "sleep", "lazarus", "lazarus-bench"):
+        (cls.home / "deploy/run/faults.sh").write_text(FAULTS, encoding="utf-8")
+        for name in ("vx", "ssh", "sleep", "lazarus", "lazarus-bench", "fault"):
             stub = cls.home / "stub" / name
             stub.parent.mkdir(exist_ok=True)
             stub.write_text(STUB, encoding="utf-8")
@@ -363,6 +444,47 @@ class Scripts(unittest.TestCase):
         code, out = self.play("ac-5.sh", stand)
         self.assertEqual((code, "в пуле свободно 16384 МиБ" in out), (1, True), out)
         self.assertEqual(stand.count, {}, "до проверки пула не создаём ничего")
+
+    def test_ac4(self):
+        swapped = {"steps": ["VERDICT", "DISKS", "FENCED", "CREATED", "PORTS", "RUNNING", "PROMOTED"]}
+
+        def human(stand):
+            """Контроллер перезапустили руками: журнал кончается другим запуском."""
+            stand.run.put(run="r2", alarm={"text": "x", "raised": True}).log[-1]["at"] = 1
+
+        def late(stand):
+            if len(stand.faults) == 4:
+                stand.disconnect()
+
+        for why, want, stand in [
+            ("failover: 5 из 5", 0, Stand()),
+            ("отчёт по папке прогона", 1, Stand(lossy=True)),
+            ("шаг DISKS вместо FENCED", 1, Stand(third=swapped)),
+            ("boot_id сменился: b1 → b2", 1, Stand(cold=True)),
+            ("контроллер перезапускался", 1, Stand(on={"events": human})),
+            ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect})),
+            ("закрылись все её соединения", 1, Stand(on={"reboot worker1": late})),
+        ]:
+            with self.subTest(why):
+                code, out = self.play("ac-4.sh", stand, LAZARUS_DEMO_IMAGE="registry.invalid/lazarus-demo:t")
+                self.assertEqual((code, why in out), (want, True), out)
+                self.assertIn("reboot", stand.faults)
+
+    def test_ac6(self):
+        code, out = self.play("ac-6.sh", stand := Stand())
+        self.assertEqual((code, stand.faults, "failover: 2 из 2" in out), (0, ["vmm", "reboot"], True), out)
+        run = max((self.home / ".lazarus-state/runs").iterdir(), key=lambda p: p.stat().st_mtime)
+        kinds = [json.loads(line)["kind"] for line in (run / "faults.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(kinds, ["vmm", "reboot-fast"], "отчёт считает их соединения отдельно от критерия")
+        for why, want, stand in [
+            ("увеличь его на время прогона", 1, Stand(slow=True)),
+            ("неизвестно, счёл ли кластер воркер мёртвым", 1, Stand(mute=True)),
+            ("отчёт по папке прогона", 1, Stand(lossy=True)),
+            ("boot_id сменился", 1, Stand(cold=True)),
+        ]:
+            with self.subTest(why):
+                code, out = self.play("ac-6.sh", stand)
+                self.assertEqual((code, why in out), (want, True), out)
 
 
 class Clock(unittest.TestCase):
