@@ -24,8 +24,15 @@ virtax-secrets:
 
 # образы lazarus-guest и lazarus-host
 images:
-    @test -x deploy/images/build.sh || { echo "образов ещё нет: задача lazarus-qyd (deploy/images/build.sh)" >&2; exit 1; }
     deploy/images/build.sh
+
+# iptables из образа агента ставит и удаляет правило в сетевом namespace
+check-images:
+    deploy/images/check.sh
+
+# отправить собранные образы в реестр
+publish:
+    deploy/images/publish.sh
 
 # lazarus-ctrl на control-узле под systemd
 ctrl:

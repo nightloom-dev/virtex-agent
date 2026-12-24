@@ -18,5 +18,6 @@
    без них повторный `up` невозможен. Ключ API из `.virtax-state/api-key` и адрес — в `.env`.
 5. `vx cluster version --json` — `build` равен `b987270b0e13a273`, `differing` пуст (так отвечает 0.1.18). Прогоны
    сверяют это и номер релиза на control-узле сами.
-6. Когда есть образы (`just images`): `just virtax-secrets`, `just ctrl`, `just install full`. Последнее перезапускает
+6. Образы: `just images`, `just check-images`, затем `just publish` (нужен `docker login`; тег в `LAZARUS_*_IMAGE` —
+   коммит). Когда они в реестре: `just virtax-secrets`, `just ctrl`, `just install full`. Последнее перезапускает
    control-узлы и освобождает воркеры: делать не во время демо, на одном сервере сначала остановить машины.
