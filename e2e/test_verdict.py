@@ -11,6 +11,7 @@ import verdict as v
 
 MS = 1000
 START = 1_800_000_000_000_000
+WINDOW_END = ["window_closed", "state", "epoch"]  # порядок контракта
 
 
 class Run:
@@ -28,17 +29,20 @@ class Run:
         return self.put(state={"from": before, "to": to, "why": ""})
 
     def protect(self):
-        """Базовая точка: сначала PROTECTED, потом выпуск её эпохи."""
-        return self.state("ARMING", "UNSPECIFIED").state("PROTECTED", "ARMING").epoch(base=True)
+        """Базовая точка подтверждена — PROTECTED, и только потом выпуск её эпохи."""
+        done = lambda: self.state("PROTECTED", "ARMING")  # noqa: E731
+        return self.state("ARMING", "UNSPECIFIED").epoch(base=True, confirmed=done)
 
-    def epoch(self, packets=3, base=False, period=250 * MS):
-        """Точка готова → сверка 1 мс → выпуск 2 мс → событие."""
-        self.now += period
-        self.wire += [self.now + 1 * MS + n * 100 for n in range(packets)]
-        self.now += 3 * MS
+    def epoch(self, packets=3, base=False, period=250 * MS, confirmed=None):
+        """Точка готова → сверка 1 мс → выпуск 2 мс → событие. confirmed — что записано между сверкой и выпуском."""
+        self.now += period + 1 * MS
         self.last += 1
         if base:
             self.base = self.last
+        if confirmed:
+            confirmed()
+        self.wire += [self.now + n * 100 for n in range(packets)]
+        self.now += 2 * MS
         times = {"seal_us": 500, "capture_us": 9000, "ready_us": 90000, "confirm_us": 1 * MS, "release_us": 2 * MS}
         body = {"term": self.term, "epoch": self.last, "packets": packets, **times, "chain": 0, "base": base}
         return self.put(epoch=body)
@@ -55,12 +59,13 @@ class Run:
         base = 0 if kind == "FULL" else self.base
         return self.put(window_opened={"kind": kind, "reason": "EPOCHS", "base_epoch": base})
 
-    def close(self, kind="GENERATION"):
-        return self.put(window_closed={"kind": kind, "base_epoch": self.last})
+    def close(self, kind="GENERATION", base=None):
+        return self.put(window_closed={"kind": kind, "base_epoch": self.last if base is None else base})
 
     def window(self, kind="GENERATION", length=500 * MS, packets=3):
-        self.state("COMPACTING").open(kind).epoch(packets, base=True, period=length)
-        return self.close(kind).state("PROTECTED", "COMPACTING")
+        """Порядок контракта: базовая точка подтверждена — окно закрыто, выпуск и EpochDone — после."""
+        done = lambda: self.close(kind).state("PROTECTED", "COMPACTING")  # noqa: E731
+        return self.state("COMPACTING").open(kind).epoch(packets, base=True, period=length, confirmed=done)
 
     def failover(self, steps=v.STEPS, back=0):
         """Поднялись из точки, которая на back эпох старше последней выпущенной."""
@@ -77,6 +82,12 @@ class Run:
     def lines(self):
         return [json.dumps(e) for e in self.log]
 
+    def files(self):
+        """Журнал и пакеты, как их пишут `lazarus events` и tcpdump на воркере, и его stderr."""
+        tail = "IP 192.0.2.7.6379 > 192.0.2.1.40000: Flags [P.], length 5"
+        seen = [f"{at // 10**6}.{at % 10**6:06d} virtax-x0a1b2c In  {tail}" for at in sorted(self.wire)]
+        return {"log": "\n".join(self.lines()), "packets": "\n".join(seen), "err": tcpdump(len(seen))}
+
     def events(self, **kw):
         return v.events(self.lines(), **kw)
 
@@ -90,11 +101,52 @@ def together(*runs):
     return out
 
 
+def quiet(change=lambda run: None, count=45, in_idle=lambda run: None, before=lambda run: None):
+    """Прогон AC-1: нагрузка, 10 секунд простоя, ещё эпоха. И границы простоя."""
+    run = Run().protect()
+    before(run)
+    run.epochs(count)
+    begin = run.now
+    in_idle(run)
+    run.now += 10_000 * MS
+    end = run.now
+    run.epoch()
+    change(run)
+    return run, (begin, end)
+
+
+def killed(leak=False, later=5):
+    """Прогон AC-2: агента нет две секунды. И границы этого времени."""
+    run = Run().protect().epochs(5)
+    begin = run.now
+    run.now += 2_000 * MS
+    if leak:
+        run.wire.append(begin + 1_000 * MS)
+    end = run.now
+    return run.epoch(packets=3 if later else 0).epochs(later), (begin, end)
+
+
+def generations(count=15, epochs=40, length=500 * MS, full=12, middle=lambda run: None, end=lambda run: None):
+    """Прогон AC-5: поколения подряд, полная компактификация — в окне номер full."""
+    run = Run().protect()
+    for n in range(1, count + 1):
+        run.epochs(epochs).window("FULL" if n == full else "GENERATION", length)
+        if n == 8:
+            middle(run)
+    end(run)
+    return run
+
+
 def unit(refused=0, dropped=0, failed=0):
     return {
         "unit": "mch_1",
         "counters": {"captures_refused": refused, "packets_dropped": dropped, "points_failed": failed},
     }
+
+
+def status(**counters):
+    """`lazarus status --json`: рядом с нашей машиной — чужая."""
+    return json.dumps({"run": "r1", "units": [{**unit(), "unit": "mch_9"}, unit(**counters)]})
 
 
 def tcpdump(captured, received=None, dropped=0):
@@ -119,7 +171,7 @@ class Reading(unittest.TestCase):
         }.items():
             with self.subTest(name), self.assertRaises(v.Broken):
                 run.events()
-        with self.assertRaises(v.Broken):
+        with self.assertRaisesRegex(v.Broken, "не JSON"):
             v.events([*Run().protect().lines(), "оборвано {"])
         self.assertEqual(len(two.events(runs=2)), 4)
 
@@ -169,23 +221,20 @@ class Reading(unittest.TestCase):
 
 
 class Ac1(unittest.TestCase):
-    def judge(self, change=lambda run: None, count=45, in_idle=lambda run: None, idle=None, before=lambda run: None):
-        run = Run().protect()
-        before(run)
-        run.epochs(count)
-        begin = run.now
-        in_idle(run)
-        run.now += 10_000 * MS
-        whole = (begin, run.now)
-        run.epoch()
-        change(run)
-        return v.ac1(run.events(), sorted(run.wire), idle(whole) if idle else whole).bad
+    def judge(self, *change, idle=lambda whole: whole, **kw):
+        run, whole = quiet(*change, **kw)
+        return v.ac1(run.events(), sorted(run.wire), idle(whole)).bad
 
     def test_whole_run_is_green(self):
         self.assertEqual(self.judge(), [])
         rebase = self.judge(in_idle=lambda run: run.window(length=5_000 * MS, packets=0))
         self.assertEqual(rebase, [], "новая базовая точка в простое разрешена, и с пустой очередью")
         self.assertEqual(self.judge(before=Run.failed_point), [], "проваленная точка до череды ей не мешает")
+
+        def between(run):
+            run.wire[60] -= 500
+
+        self.assertEqual(self.judge(between), [], "после PointReady, но до конца сверки — не утечка")
 
     def test_every_break_is_red(self):
         def early(run):
@@ -222,7 +271,6 @@ class Ac1(unittest.TestCase):
 
     def test_idle_must_lie_inside_the_journal(self):
         for name, idle in {
-            "пустой отрезок": lambda whole: (whole[0], whole[0]),
             "до журнала": lambda whole: (1, whole[1]),
             "после журнала": lambda whole: (whole[0], whole[1] + 60_000 * MS),
             "миллисекунды вместо микросекунд": lambda whole: (whole[0] // 1000, whole[1] // 1000),
@@ -232,6 +280,13 @@ class Ac1(unittest.TestCase):
         silent = Run().state("PROTECTED", "ARMING")
         with self.assertRaises(v.Broken):
             v.covered(silent.events(), (START - 2, START - 1), "журнал без эпох")
+
+    def test_idle_is_longer_than_a_usual_gap(self):
+        """Эпохи — раз в 253 мс: отрезок в пару эпох без снимков есть и под нагрузкой."""
+        for length in (0, 2_400 * MS):
+            short = self.judge(idle=lambda whole, length=length: (whole[0], whole[0] + length))
+            self.assertEqual(short, ["простой короче 10 обычных промежутков между эпохами"])
+        self.assertEqual(self.judge(idle=lambda whole: (whole[0], whole[0] + 2_600 * MS)), [])
 
     def test_what_breaks_the_row(self):
         for name, change, want in [
@@ -257,17 +312,9 @@ class Ac1(unittest.TestCase):
 
 
 class Ac2(unittest.TestCase):
-    def judge(self, leak=False, later=5, dropped=1, same=True, gone=None):
-        run = Run().protect().epochs(5)
-        begin = run.now
-        run.now += 2_000 * MS
-        if leak:
-            run.wire.append(begin + 1_000 * MS)
-        end = run.now
-        run.epoch(packets=3 if later else 0).epochs(later)
-        whole = (begin, end)
-        gone = gone(whole) if gone else whole
-        return v.ac2(run.events(), sorted(run.wire), unit(), unit(dropped=dropped), gone, same).bad
+    def judge(self, dropped=1, same=True, gone=lambda whole: whole, **kw):
+        run, whole = killed(**kw)
+        return v.ac2(run.events(), sorted(run.wire), unit(), unit(dropped=dropped), gone(whole), same).bad
 
     def test_whole_and_broken(self):
         self.assertEqual(self.judge(), [])
@@ -280,36 +327,33 @@ class Ac2(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(self.judge(**kw))
         for name, gone in {
-            "агента не убивали": lambda whole: (whole[0], whole[0]),
             "агент не вернулся": lambda whole: (whole[0], whole[1] + 60_000 * MS),
             "миллисекунды вместо микросекунд": lambda whole: (whole[0] // 1000, whole[1] // 1000),
         }.items():
             with self.subTest(name), self.assertRaises(v.Broken):
                 self.judge(gone=gone)
+        for length in (0, 490 * MS):
+            short = self.judge(gone=lambda whole, length=length: (whole[0], whole[0] + length))
+            self.assertEqual(short, ["агент ответил сразу: его не убивали"])
+        self.assertEqual(self.judge(gone=lambda whole: (whole[0], whole[0] + 510 * MS)), [])
 
 
 class Ac5(unittest.TestCase):
-    def judge(self, generations=15, epochs=40, length=500 * MS, full=12, end=lambda run: None, middle=None, **counters):
-        run = Run().protect()
-        for n in range(1, generations + 1):
-            run.epochs(epochs).window("FULL" if n == full else "GENERATION", length)
-            if n == 8 and middle:
-                middle(run)
-        end(run)
-        self.report = v.ac5(run.events(), unit(**counters))
+    def judge(self, refused=0, failed=0, **kw):
+        self.report = v.ac5(generations(**kw).events(), unit(refused=refused, failed=failed))
         return self.report.bad
 
     def test_whole_and_broken(self):
         self.assertEqual(self.judge(), [])
         self.assertIn("из них с полной компактификацией: 1", self.report.lines)
+        self.assertEqual(self.judge(length=1_100 * MS), [], "под защитой 90,2% времени")
         for name, kw in {
-            "мало поколений": {"generations": 14},
+            "мало поколений": {"count": 14},
             "без полной компактификации": {"full": 0},
             "Capture отклонён": {"refused": 1},
             "точки не становились готовыми, знает счётчик": {"failed": 12},
             "точка не стала готовой, видно в журнале": {"middle": Run.failed_point},
-            "окна длинные": {"length": 15_000 * MS},
-            "окно не закрылось": {"end": Run.open},
+            "окна длинные: под защитой 89,4% времени": {"length": 1_200 * MS},
             "до предела слоёв не дошли": {"epochs": 2, "length": 10 * MS},
             "посреди серии failover": {"middle": Run.failover},
             "посреди серии новая постановка под защиту": {"middle": lambda run: run.state("ARMING")},
@@ -317,31 +361,53 @@ class Ac5(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertTrue(self.judge(**kw))
+        with self.assertRaises(v.Broken):
+            self.judge(end=Run.open)
 
     def test_windows_come_in_pairs(self):
         for name, run in {
-            "открыто дважды": Run().protect().open().open(),
+            "открыто дважды": Run().protect().open().open().epoch(base=True).close(),
             "закрыто без открытия": Run().protect().close(),
             "закрыто дважды": Run().protect().window().close(),
             "закрыт другой вид": Run().protect().open("FULL").epoch(base=True).close(),
-            "без новой базовой точки": Run().protect().open().epoch().close(),
+            "последнее не закрыто": Run().protect().window().open(),
+            "без новой базовой точки": Run().protect().open().close(base=2),
+            "закрыто старой базовой точкой": Run().protect().epochs(3).open().epoch(base=True).close(base=1),
+            "закрыто раньше, чем новая базовая точка готова": Run().protect().open().close(base=2).epoch(base=True),
+            "в окне выпущена обычная эпоха": Run().protect().open().epoch().epoch(base=True).close(),
         }.items():
             with self.subTest(name), self.assertRaises(v.Broken):
                 v.windows(run.events())
+
+    def test_new_base_point_closes_the_window(self):
+        """Выпуск базовой эпохи виден после конца окна, как в контракте, до него или не виден вовсе."""
+        late = Run().protect().epochs(3).window()
+        self.assertEqual([next(iter(e.keys() - {"at", "time_us", "run", "unit"})) for e in late.log[-3:]], WINDOW_END)
+        soon = Run().protect().epochs(3).open().epoch(base=True).close()
+        for run in (late, soon):
+            self.assertEqual(len(v.windows(run.events())), 1)
+        never = Run().protect().epochs(3).open()
+        never.last += 1
+        never.close()
+        with self.assertRaises(v.Broken):
+            v.windows(never.events())
+        # Отказ между подтверждением и выпуском: машину подняли из этой самой точки.
+        self.assertEqual(v.chain(never.failover().events(), 1).bad, [])
 
     def test_failover_closes_the_window_too(self):
         run = Run().protect().open().failover(steps=v.STEPS[:-1])
         with self.assertRaises(v.Broken):
             v.windows(Run().protect().open().failover(steps=v.STEPS[:-1]).close().events())
         self.assertEqual(len(v.windows(run.step("PROMOTED").close().events())), 1)
+        before = Run().protect().epochs(2).failover().open().close()
+        with self.assertRaises(v.Broken):
+            v.windows(before.events())
 
-    def test_share_counts_the_open_window(self):
+    def test_share_is_the_time_outside_windows(self):
         run = Run().state("PROTECTED", "ARMING")
         run.now += 900 * MS
-        run.open()
-        run.now += 100 * MS
-        run.put(alarm={"text": "x", "raised": True})
-        self.assertAlmostEqual(v.protected_share(run.events(), v.windows(run.events())), 0.9)
+        run.window(length=99 * MS)
+        self.assertAlmostEqual(v.protected_share(run.events(), v.windows(run.events())), 902 / 1002)
 
     def test_no_protection_no_share(self):
         for name, run in {
@@ -377,6 +443,8 @@ class Chain(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertTrue(self.judge(**kw))
+        with self.assertRaises(v.Broken):
+            v.chain(Run().protect().epochs(3).events(), 0)
 
     def test_restarted_controller_may_repeat_a_step(self):
         run = Run().protect().epochs(2).failover(steps=v.STEPS[:4])
@@ -418,15 +486,41 @@ class Chain(unittest.TestCase):
     def test_loss_in_a_window_is_shown_and_ends_at_the_base_point(self):
         run = Run().protect().epochs(3).window().epochs(6).open()
         self.assertEqual((run.base, run.last), (5, 11))
-        r = v.chain(run.failover(back=6).events(), 1)
+        r = v.chain(run.failover(back=6).close().events(), 1)
         self.assertEqual(r.bad, [])
         self.assertIn("term 2, в окне потеряно эпох: 6", r.lines)
-        deeper = Run().protect().epochs(3).window().epochs(6).open().failover(back=7)
+        deeper = Run().protect().epochs(3).window().epochs(6).open().failover(back=7).close()
         self.assertTrue(v.chain(deeper.events(), 1).bad, "откат глубже обещанной базовой точки")
 
-    def test_next_failover_does_not_inherit_the_loss(self):
+    def test_failover_in_a_window_is_always_named(self):
+        """И без потерь: отказы в окнах считаем отдельно (ADR-0005)."""
+        r = v.chain(Run().protect().open().failover().close().epochs(2).failover().events(), 2)
+        self.assertEqual((r.bad, "из них в окне: 1" in r.lines), ([], True))
+
+    def test_only_a_closed_window_excuses_the_loss(self):
+        """Потеря четырёх выпущенных эпох вторым отказом не прощается, как бы ни было записано окно до него."""
+
+        def second(run):
+            run.epoch(base=True).state("PROTECTED", "ARMING").epochs(10).failover(back=4)
+            return v.chain(run.events(), len(v.failovers(run.events()))).bad
+
+        self.assertTrue(second(Run().protect().epochs(6).open().failover(back=3).close()))
+        for name, run in {
+            "окно не закрыто после failover": Run().protect().epochs(6).open().failover(back=3),
+            "обычное окно не закрыто": Run().protect().epochs(6).open(),
+            "открыто дважды": Run().protect().epochs(6).open().open(),
+        }.items():
+            with self.subTest(name), self.assertRaises(v.Broken):
+                second(run)
+
+    def test_window_lasts_until_it_is_closed(self):
+        def seen(run):
+            return [(f.lost, f.in_window) for f in v.failovers(run.events())]
+
         run = Run().protect().epochs(6).open().failover(back=3).close().epochs(2).failover()
-        self.assertEqual([(f.lost, f.in_window) for f in v.failovers(run.events())], [(3, True), (0, False)])
+        self.assertEqual(seen(run), [(3, True), (0, False)])
+        run = Run().protect().epochs(6).open().failover(back=3).failover().close()
+        self.assertEqual(seen(run), [(3, True), (0, True)], "PROMOTED окна не закрывает, его закрывает WindowClosed")
 
 
 class Files(unittest.TestCase):
@@ -455,13 +549,33 @@ class Files(unittest.TestCase):
         self.assertEqual(self.call("chain", "log", "--count", "5", log=again)[0], 1, "контроллер перезапускался")
         self.assertEqual(self.call("chain", "log", "--count", "5", "--runs", "2", log=again)[0], 0)
 
-    def test_status_file(self):
-        run = Run().protect()
-        for n in range(1, 17):
-            run.epochs(40).window("FULL" if n == 12 else "GENERATION")
-        journal, answer = "\n".join(run.lines()), json.dumps({"run": "r1", "units": [unit()]})
-        self.assertEqual(self.call("ac5", "log", "status", log=journal, status=answer)[0], 0)
-        self.assertEqual(self.call("ac5", "log", "status", log=journal, status=answer.replace("r1", "r2"))[0], 1)
+    def test_ac5(self):
+        journal, answer = "\n".join(generations().lines()), status()
+        self.assertEqual(self.call("ac5", "log", "status", "--unit", "mch_1", log=journal, status=answer)[0], 0)
+        self.assertEqual(self.call("ac5", "log", "status", log=journal, status=answer)[0], 1, "машин в состоянии две")
+        code, out = self.call("ac5", "log", "status", log=journal, status=answer.replace("r1", "r2"))
+        self.assertEqual((code, "разных запусков" in out), (1, True))
+
+    def test_ac1(self):
+        run, idle = quiet()
+        for why, begin, want in [("пакетов снаружи: 141", idle[0], 0), ("в простое сняты", idle[0] - 9_000 * MS, 1)]:
+            code, out = self.call("ac1", "log", "packets", "err", "--idle", f"{begin},{idle[1]}", **run.files())
+            self.assertEqual((code, why in out), (want, True), out)
+
+    def test_ac2(self):
+        run, (begin, end) = killed()
+        files = {**run.files(), "before": status(), "after": status(dropped=1)}
+        unit, same = ["--unit", "mch_1"], ["--same-connection"]
+        first = ["ac2", "log", "packets", "err"]
+        for why, want, argv in [
+            ("потеряно переполненной очередью: 1", 0, ["before", "after", "--gone", f"{begin},{end}", *unit, *same]),
+            ("соединение клиента не пережило", 1, ["before", "after", "--gone", f"{begin},{end}", *unit]),
+            ("переполнения в Status.dropped", 1, ["after", "before", "--gone", f"{begin},{end}", *unit, *same]),
+            ("его не убивали", 1, ["before", "after", "--gone", f"{begin},{begin + 30 * MS}", *unit, *same]),
+        ]:
+            with self.subTest(why):
+                code, out = self.call(*first, *argv, **files)
+                self.assertEqual((code, why in out), (want, True), out)
 
     def test_filter(self):
         want = "ip and src host 192.0.2.7 and not (dst host 192.0.2.99 and tcp dst port 7601)\n"
