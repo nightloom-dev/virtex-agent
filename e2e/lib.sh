@@ -260,7 +260,8 @@ losses() {
 
 e2e_cleanup() {
     [[ -z ${PAUSED:-} ]] || ctrl_resume
-    [[ -s $RUN/events.jsonl ]] || journal || true # прогон прерван: без журнала не понять, на чём
+    # Прогон прерван: без журнала не понять, на чём.
+    [[ -z ${RUN:-} || -s $RUN/events.jsonl ]] || journal || true
     ((${#LOAD[@]} == 0)) || kill "${!LOAD[@]}" 2>/dev/null || true
     [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true
     [[ -z ${WIRE:-} ]] || ssh_node "$NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
