@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AC-9: воркер с машиной отрезан от сети дольше, чем длится failover, и вернулся в неё. Старая машина не отдала наружу
 # ни пакета, клиентов обслуживает новая, вернувшийся воркер старую завершил.
+# shellcheck disable=SC2317 # функции отсюда зовут по имени
 # shellcheck source=e2e/lib.sh
 . "$(dirname "$0")/lib.sh"
 # shellcheck source=deploy/run/faults.sh

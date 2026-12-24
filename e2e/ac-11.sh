@@ -2,6 +2,7 @@
 # AC-11: остальные строки матрицы отказов, SPEC §4.6. host — упал lazarus-host; pool — пул закрыт на обоих воркерах;
 # standby — умер резервный воркер; ctrl — lazarus-ctrl упал посреди failover. Без аргумента — все по очереди, у каждой
 # своя машина и свой файл результата.
+# shellcheck disable=SC2317 # функции отсюда зовут по имени
 if (($# == 0)); then
     code=0
     for row in host pool standby ctrl; do "$0" "$row" || code=1; done
