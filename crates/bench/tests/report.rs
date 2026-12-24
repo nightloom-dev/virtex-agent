@@ -108,6 +108,17 @@ impl Drop for Dir {
     }
 }
 
+fn machine(events: &[Value], faults: &[Value], history: &[Value], load: String) -> Vec<(&'static str, String)> {
+    vec![
+        ("meta.json", meta(true).to_string()),
+        ("clock.jsonl", clock()),
+        ("faults.jsonl", lines(faults)),
+        ("events.jsonl", lines(events)),
+        ("history-redis.jsonl", lines(history)),
+        ("load-redis.json", load),
+    ]
+}
+
 fn first_machine() -> Vec<(&'static str, String)> {
     let history = [
         write(1, "a", 9_000_000, 9_100_000),
@@ -158,14 +169,7 @@ fn first_machine() -> Vec<(&'static str, String)> {
         (4, "plain", Some(9_000_000)),
         (5, "capped", Some(40_000_500)),
     ];
-    vec![
-        ("meta.json", meta(true).to_string()),
-        ("clock.jsonl", clock()),
-        ("faults.jsonl", lines(&faults)),
-        ("events.jsonl", lines(&events)),
-        ("history-redis.jsonl", lines(&history)),
-        ("load-redis.json", load(&clients, 0)),
-    ]
+    machine(&events, &faults, &history, load(&clients, 0))
 }
 
 /// Окно, оборванное сменой run, и окно, не закрытое до конца.
@@ -184,14 +188,7 @@ fn second_machine() -> Vec<(&'static str, String)> {
         event("r2", 20_000_000, "window_opened", json!({"kind": "FULL"})),
     ];
     let faults = [fault("reboot", 6_000_000), fault("reboot", 10_000_000), fault("reboot", 25_000_000)];
-    vec![
-        ("meta.json", meta(true).to_string()),
-        ("clock.jsonl", clock()),
-        ("faults.jsonl", lines(&faults)),
-        ("events.jsonl", lines(&events)),
-        ("history-redis.jsonl", lines(&history)),
-        ("load-redis.json", load(&[(1, "plain", None)], 2)),
-    ]
+    machine(&events, &faults, &history, load(&[(1, "plain", None)], 2))
 }
 
 #[test]
