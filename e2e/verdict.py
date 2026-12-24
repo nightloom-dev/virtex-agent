@@ -12,6 +12,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
+from itertools import accumulate
 from statistics import median
 
 STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
@@ -19,6 +20,7 @@ LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд 
 AGENT_BACK = 500_000  # мкс: init поднимает упавший сервис через секунду, раньше агент вернуться не мог
 DOOR = "10.64.255.201"  # адрес lazarus-host, пока агенту не сказали другой (ADR-0013)
 QUIET = 10  # во столько раз простой длиннее обычного промежутка между эпохами: короткий найдётся и под нагрузкой
+CLOCK = 5_000  # мкс: на столько может ошибиться --ahead, ведь часы расходятся и за время прогона
 
 
 class Broken(Exception):
@@ -118,6 +120,7 @@ class Epoch:
     epoch: int
     packets: int
     ready_at: int  # точка готова, контроллер это увидел
+    done_at: int  # агент ответил на Release
     base: bool
 
 
@@ -130,7 +133,7 @@ class Window:
 
 def epochs(log):
     return [
-        Epoch(d["epoch"], d["packets"], e["time_us"] - d["release_us"] - d["confirm_us"], d["base"])
+        Epoch(d["epoch"], d["packets"], e["time_us"] - d["release_us"] - d["confirm_us"], e["time_us"], d["base"])
         for e in log
         if (d := e.get("epoch"))
     ]
@@ -193,6 +196,17 @@ def early(done, wire):
     if len(wire) - allowed > worst:
         worst, first = len(wire) - allowed, first or "после последней"
     return worst, first
+
+
+def late(done, wire):
+    """Доля эпох, чей последний пакет вышел заметно позже, чем агент ответил на Release.
+
+    Ядро отдаёт пакеты раньше ответа агента, поэтому на верных часах таких эпох нет. Есть — часы воркера впереди, и на
+    столько же раньше срока мог выйти пакет, которого early() не заметит.
+    """
+    counted = zip(done, accumulate(e.packets for e in done), strict=True)
+    behind = [wire[upto - 1] > e.done_at + CLOCK for e, upto in counted if e.packets]
+    return sum(behind) / max(len(behind), 1)
 
 
 def longest_generation(log):
@@ -311,6 +325,8 @@ def held(log, wire, report):
     report.need(not leaked, f"утечка: {leaked} пакетов, впервые на эпохе {first}")
     # Недосчитались пакетов — значит, смотрели не туда, и ноль утечек ничего не доказывает.
     report.need(len(wire) >= released, f"снаружи меньше, чем выпущено: {len(wire)} из {released}")
+    if len(wire) >= released and late(done, wire) > 0.1:
+        raise Broken("пакеты вышли позже, чем агент ответил на Release: часы воркера впереди, нужен верный --ahead")
     return done
 
 
@@ -432,11 +448,11 @@ def main(argv):
         sub.choices[name].add_argument("packets")
         sub.choices[name].add_argument("log", help="stderr tcpdump")
         sub.choices[name].add_argument("--ahead", type=int, default=0, help="часы воркера впереди контроллера, мкс")
-    sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец в микросекундах")
+    sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец; часы журнала, мкс")
     a2 = sub.choices["ac2"]
     a2.add_argument("before", help="lazarus status --json до отказов")
     a2.add_argument("after", help="то же после")
-    a2.add_argument("--gone", type=span, required=True, help="агента не было: начало,конец в микросекундах")
+    a2.add_argument("--gone", type=span, required=True, help="агента не было: начало,конец; часы журнала, мкс")
     a2.add_argument("--same-connection", action="store_true", help="клиент дочитал ответы в том же соединении")
     sub.choices["ac5"].add_argument("status")
     c = sub.choices["chain"]

@@ -289,6 +289,21 @@ class Ac1(unittest.TestCase):
             self.assertEqual(short, ["простой короче 10 обычных промежутков между эпохами"])
         self.assertEqual(self.judge(idle=lambda whole: (whole[0], whole[0] + 2_600 * MS)), [])
 
+    def test_late_epochs_mean_a_wrong_clock(self):
+        """Редкой эпохе можно задержаться на воркере, всем — на ошибку часов; каждая десятая — это уже сами часы."""
+
+        def slow(count, by=8 * MS):
+            def change(run):
+                for n in range(count):
+                    run.wire[3 * n + 2] += by
+
+            return change
+
+        for few in (slow(4), slow(40, by=4 * MS)):
+            self.assertEqual(self.judge(few), [])
+        with self.assertRaises(v.Broken):
+            self.judge(slow(5))
+
     def test_what_breaks_the_row(self):
         for name, change, want in [
             ("окно", Run.window, 31),
@@ -366,7 +381,10 @@ class Ac5(unittest.TestCase):
             self.judge(end=Run.open)
 
     def test_windows_come_in_pairs(self):
+        ordinary = Run().protect().open()
+        ordinary.epoch(confirmed=ordinary.close)
         for name, run in {
+            "закрыто точкой, которая базовой не стала": ordinary,
             "открыто дважды": Run().protect().open().open().epoch(base=True).close(),
             "закрыто без открытия": Run().protect().close(),
             "закрыто дважды": Run().protect().window().close(),
@@ -554,6 +572,9 @@ class Files(unittest.TestCase):
         journal, answer = "\n".join(generations().lines()), status()
         self.assertEqual(self.call("ac5", "log", "status", "--unit", "mch_1", log=journal, status=answer)[0], 0)
         self.assertEqual(self.call("ac5", "log", "status", log=journal, status=answer)[0], 1, "машин в состоянии две")
+        again = "\n".join([journal, *Run().put(run="r2", alarm={"text": "x", "raised": True}).lines()])
+        code, out = self.call("ac5", "log", "status", "--unit", "mch_1", log=again, status=answer)
+        self.assertEqual((code, "контроллер перезапускался" in out), (1, True))
         code, out = self.call("ac5", "log", "status", log=journal, status=answer.replace("r1", "r2"))
         self.assertEqual((code, "разных запусков" in out), (1, True))
 
@@ -579,17 +600,21 @@ class Files(unittest.TestCase):
                 self.assertEqual((code, why in out), (want, True), out)
 
     def test_worker_clock(self):
-        """Часы воркера отстают на 5 мс: без поправки выпущенное кажется утечкой."""
+        """Часы воркера отстают — выпущенное кажется утечкой, спешат — утечка прячется. Без поправки красны оба."""
         run, (begin, end) = quiet()
         ac1 = ["ac1", "log", "packets", "err", "--idle", f"{begin},{end}"]
         gone, (begin, end) = killed()
         ac2 = ["ac2", "log", "packets", "err", "before", "after", "--gone", f"{begin},{end}", "--unit", "mch_1"]
-        files = {**gone.files(ahead=-5 * MS), "before": status(), "after": status(dropped=1)}
-        for argv, given in [(ac1, run.files(ahead=-5 * MS)), ([*ac2, "--same-connection"], files)]:
-            for ahead, want in [((), 1), (("--ahead", "-5000"), 0), (("--ahead", "5000"), 1)]:
-                with self.subTest(what=argv[0], ahead=ahead):
-                    code, out = self.call(*argv, *ahead, **given)
-                    self.assertEqual((code, "утечка" in out), (want, bool(want)), out)
+        both = {"before": status(), "after": status(dropped=1)}
+        for clock, why in [(-20 * MS, "утечка"), (20 * MS, "часы воркера впереди")]:
+            for argv, given in [
+                (ac1, run.files(ahead=clock)),
+                ([*ac2, "--same-connection"], {**gone.files(ahead=clock), **both}),
+            ]:
+                for ahead, want in [((), 1), (("--ahead", f"{clock}"), 0), (("--ahead", f"{-clock}"), 1)]:
+                    with self.subTest(what=argv[0], clock=clock, ahead=ahead):
+                        code, out = self.call(*argv, *ahead, **given)
+                        self.assertEqual((code, why in out), (want, bool(want)), out)
 
     def test_filter(self):
         """Кроме Door кластера мимо очереди идёт адрес по умолчанию: его агент зовёт, пока не получил конфиг."""
