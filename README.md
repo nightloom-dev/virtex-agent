@@ -88,15 +88,17 @@ Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`.
    | `LAZARUS_OUTSIDE_IF`, `LAZARUS_DNS` | the workers' uplink interface and a DNS server they can use |
    | `LAZARUS_NVME_*`, `LAZARUS_WORKER*_HOST_ID` | the shared pool; host ids come from `uuidgen` |
    | `LAZARUS_POOL_SIZE` | `single` only: size of the pool file |
-   | `LAZARUS_HOST_IMAGE`, `LAZARUS_GUEST_IMAGE`, `LAZARUS_CTRL_BIN` | the two images and the controller binary |
+   | `LAZARUS_HOST_IMAGE`, `LAZARUS_GUEST_IMAGE`, `LAZARUS_DEMO_IMAGE` | names of the three images in your registry; every build needs a new tag |
+   | `LAZARUS_CTRL_BIN` | the controller binary |
 
 2. `just first-day` checks the servers and changes nothing on them.
 3. `just secrets` creates a CA, a certificate for the controller and two tokens in `.lazarus-state/`.
 4. `just install base` installs virtax with its own installer. Keep `.virtax-state/`: without it the cluster cannot be
    changed again. Put the address of the control node and the key from `.virtax-state/api-key` into `.env` as
    `VIRTAX_API` and `VIRTAX_API_KEY`.
-5. `just images`, `just virtax-secrets`, `just ctrl`, then `just install full` adds the two services to the cluster. The
-   last step restarts the control node and drains the workers, so do it before the demo, not during it.
+5. `just images` builds the three images, `just publish` pushes them; run `docker login` first. Then
+   `just virtax-secrets`, `just ctrl` and `just install full`: the last one adds the two services to the cluster. It
+   restarts the control node and drains the workers, so do it before the demo, not during it.
 
 `just demo`, `just bench` and `just chaos` are not written yet.
 

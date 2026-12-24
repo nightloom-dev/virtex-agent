@@ -4,7 +4,8 @@
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "$0")/../run/lib.sh"
 
-need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE
+need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE LAZARUS_DEMO_IMAGE
 need_cmd docker
 docker push "$LAZARUS_GUEST_IMAGE"
 docker push "$LAZARUS_HOST_IMAGE"
+docker push "$LAZARUS_DEMO_IMAGE"

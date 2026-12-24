@@ -22,13 +22,14 @@ install mode="base" *flags:
 virtax-secrets:
     deploy/virtax-secrets.sh
 
-# образы lazarus-guest и lazarus-host
+# образы lazarus-guest, lazarus-host и lazarus-demo
 images:
     deploy/images/build.sh
 
-# iptables из образа агента ставит и удаляет правило в сетевом namespace
+# iptables из образа агента в сетевом namespace; сервисы lazarus-demo в контейнере
 check-images:
     deploy/images/check.sh
+    deploy/images/check-demo.sh
 
 # отправить собранные образы в реестр
 publish:
