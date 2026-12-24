@@ -44,8 +44,8 @@
 | `labelled ВИД` | id объектов `port`, `machine`, `point`, `disk`, `network` с меткой прогона |
 | `port_open МАШИНА ПОРТ` | публичный порт из диапазона `ports` на `eth0`; JSON `vx port allocate`. Пускает только `LAZARUS_CLIENTS` (`адрес/32`), по умолчанию — адрес, с которого `control` видит эту машину |
 
-Отказы узла и машины (`fault_reboot`, `fault_cut`, `fault_vmm`, `node_back`) — `deploy/run/faults.sh`, описаны в
-`deploy/run/README.md`. Роняют только воркеры из `LAZARUS_FAULT_NODES` (ADR-0007).
+Отказы (`fault_reboot`, `fault_cut`, `fault_vmm`, `fault_host`, `fault_pool`, `node_back`) и `vmm_at` —
+`deploy/run/faults.sh`, описаны в `deploy/run/README.md`. Роняют только воркеры из `LAZARUS_FAULT_NODES` (ADR-0007).
 
 ## Эксперимент 1: `deploy/run/exp-1.sh`
 
@@ -78,6 +78,8 @@
 - `just check-deploy` в `scripts/verify` не входит: запускать после правок `deploy/` и `justfile`, это минуты две-три.
 - Догадка, на virtax не проверено: на одном сервере API и контроллер доступны с узла по `LAZARUS_CONTROL_AT`, а
   host-сервис приходит с этого же адреса.
+- Догадки `faults-node.sh`, на virtax не проверено: соединение воркера с пулом видно в `ss` его собственной сети и идёт
+  через хуки `input` и `output`; `lazarus-host` виден на узле процессом с этим именем (`pgrep -x`).
 - Требования к серверу — `sources/HACKATHON.md` §7.
 - К установке на один сервер второй воркер не добавить: это две разные установки.
 - У ingress кластера нужен `edge` (интерфейс с публичным адресом), хотя в документации он необязателен: в эмуляции без

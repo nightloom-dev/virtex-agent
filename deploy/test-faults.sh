@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Прогон deploy/run/faults.sh и папки прогона (run_meta, clock_follow) с подставными vx, ssh и узлами — это не virtax, и
-# никто не падает. faults-node.sh исполняется как есть, но /proc и /run у каждого узла свои, а nft, systemd-run и
+# никто не падает. faults-node.sh исполняется как есть, но /proc и /run у каждого узла свои, а nft, ss, systemd-run и
 # journalctl — заглушки. Время настоящее: проверяются и порядок, и моменты.
 # shellcheck disable=SC2016 # переменные в одинарных кавычках раскрывает не этот скрипт, а заглушка или probe.sh
 # shellcheck source=deploy/run/lib.sh
@@ -8,7 +8,7 @@
 need_cmd jq git setsid
 
 copy=$(mktemp -d)
-trap 'kill "${vmm[@]}" 2>/dev/null; rm -rf "$copy"' EXIT
+trap 'kill "${vmm[@]}" $host 2>/dev/null; rm -rf "$copy"' EXIT
 cp -r "$ROOT/deploy" "$copy/"
 stub=$copy/stub
 mkdir -p "$stub/node"
@@ -23,6 +23,7 @@ command=${*: -1} name=${*: -2:1}
 name=${name#u@}
 export NODE=$STUB/$name SSH_CONNECTION='198.51.100.7 50000 192.0.2.20 22'
 echo "$name: $command" >>"$STUB/log"
+[[ ! -e $STUB/held || $command != *pool-shut* ]] || /bin/sleep 2 # команда ещё в дороге
 [[ ! -e $NODE/down ]] || { echo "ssh: connect to host 192.0.2.20 port 22: Connection timed out" >&2; exit 255; }
 case $command in
     *'uname -n'*) echo stand-node ;;
@@ -56,8 +57,17 @@ cat >"$stub/node/nft" <<'EOF'
 #!/usr/bin/env bash
 echo "nft $*" >>"$NODE/log"
 case $* in
-    '-c -f '*) grep -q 'chain in .* ingress devices = { "eth0","eth1","eth2" } .* drop' "$3" &&
-        grep -q 'chain out .* egress devices = { "eth0","eth1","eth2" } .* drop' "$3" ;;
+    '-c -f '*lazarus-pool.nft)
+        grep -q 'chain out .* hook output .* ip daddr 192.0.2.30 tcp dport 4420 counter drop' "$3" &&
+            grep -q 'chain in .* hook input .* ip saddr 192.0.2.30 tcp sport 4420 counter drop' "$3" ;;
+    '-f '*lazarus-pool.nft) [[ ! -e $STUB/lagging ]] || /bin/sleep 3; date +%s%6N >"$NODE/shut"; cp "$NODE/shut" "$NODE/shut.at" ;;
+    'delete table inet lazarus-pool') rm "$NODE/shut" && date +%s%6N >"$NODE/opened" ;;
+    'list tables') [[ ! -e $NODE/shut ]] || echo 'table inet lazarus-pool' ;;
+    'list chain inet lazarus-pool out')
+        [[ -e $NODE/shut ]] || exit 1
+        echo "ip daddr 192.0.2.30 tcp dport 4420 counter packets $([[ -e $NODE/idle ]] && echo 0 || echo 17) bytes 0 drop" ;;
+    '-c -f '*) grep -q 'chain in .* ingress devices = { "eth0","eth1","eth2","eth3" } .* drop' "$3" &&
+        grep -q 'chain out .* egress devices = { "eth0","eth1","eth2","eth3" } .* drop' "$3" ;;
     '-f '*) [[ ! -e $STUB/solid ]] || exit 0; date +%s%6N >"$NODE/fell"; touch "$NODE/down" ;;
     'delete table netdev lazarus-cut') rm "$NODE/down" && date +%s%6N >"$NODE/back" ;;
     *) exit 2 ;;
@@ -70,6 +80,7 @@ while [[ $1 == --* ]]; do
     [[ $1 != --on-active=* ]] || after=${1#*=}
     shift
 done
+[[ $after != *ms ]] || after=$(awk -v ms="${after%ms}" 'BEGIN { print ms / 1000 }')
 (/bin/sleep "$after"; exec "$@") </dev/null >/dev/null 2>&1 &
 EOF
 # Узел живёт вдесятеро быстрее, кроме срока из systemd-run: его задаёт проверка.
@@ -79,13 +90,27 @@ cat >"$stub/node/ip" <<'EOF'
 case $4 in
     192.0.2.10) echo '192.0.2.10 dev eth1 src 192.0.2.20 uid 0 \    cache ' ;;
     192.0.2.21) echo '192.0.2.21 dev eth2 src 192.0.2.20 uid 0 \    cache ' ;;
+    192.0.2.11) echo '192.0.2.11 dev eth3 src 192.0.2.20 uid 0 \    cache ' ;;
     198.51.100.7) echo '198.51.100.7 via 203.0.113.1 dev eth0 src 203.0.113.20 uid 0 \    cache ' ;;
     *) exit 2 ;;
 esac
 EOF
 printf '#!/bin/sh\ncat "$NODE/service"\n' >"$stub/node/systemctl"
 printf '#!/bin/sh\ncat "$NODE/journal"\n' >"$stub/node/journalctl"
-printf '#!/bin/sh\ncat "$NODE/vmm"\n' >"$stub/node/pgrep"
+cat >"$stub/node/pgrep" <<'EOF'
+#!/bin/sh
+case $* in
+    '-x lazarus-host') cat "$NODE/host" 2>/dev/null ;;
+    '-f virtax-vmm --orders') [ ! -e "$NODE/pgrep-broken" ] || exit 3; cat "$NODE/vmm" ;;
+    *) exit 2 ;;
+esac
+EOF
+cat >"$stub/node/ss" <<'EOF'
+#!/bin/sh
+[ "$*" = '-Htn state established dst 192.0.2.30:4420' ] || exit 2
+[ ! -e "$STUB/slow" ] || /bin/sleep 1
+[ -e "$NODE/nopool" ] || echo '0 0 192.0.2.20:50000 192.0.2.30:4420'
+EOF
 cat >"$stub/vx" <<'EOF'
 #!/usr/bin/env bash
 echo "vx $*" >>"$STUB/log"
@@ -96,7 +121,7 @@ case "$1 $2" in
         '(.members[] | select(.name == "worker-1")).health = $health' "$data/node-list-cluster.out" ;;
     'machine get') jq --arg on "${STUB_ON:-worker-1}" '.on = $on' "$data/machine-get-running.out" ;;
     *' list') # спрашивает только уборка
-        [[ ! -e $STUB/worker1/down ]] || touch "$STUB/early"
+        [[ ! -e $STUB/worker1/down && ! -e $STUB/worker1/shut && ! -e $STUB/worker2/shut ]] || touch "$STUB/early"
         echo '{"none": []}' ;;
     *) exit 2 ;;
 esac
@@ -122,11 +147,12 @@ git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
 
 ours=mch_d3330b59bee9a8d00cdd # машина из ответа vx machine get
 vmm=()
+host=''
 # run КОМАНДЫ [ПЕРЕМЕННЫЕ…] — чистый стенд; вывод в $out, код в $code, отчёт в $report.
 run() {
     local node tap pid probe=$1
     shift
-    kill "${vmm[@]}" 2>/dev/null || true
+    kill "${vmm[@]}" $host 2>/dev/null || true
     rm -rf "$copy/results"
     state=$(mktemp -d "$copy/state.XXXX") # новая: таймеры прошлого прогона ещё живы и пишут в свою
     vmm=()
@@ -146,14 +172,24 @@ run() {
         printf 'pos:\t0\n%s' "${tap:+$'iff:\t'$tap$'\n'}" >"$state/worker1/proc/$pid/fdinfo/7"
     done
     printf '%s\n' "${vmm[@]}" >"$state/worker1/vmm"
+    sleep 600 &
+    disown
+    host=$!
+    echo "$host" >"$state/worker1/host"
     sed "s/mch_bc1e4732d487df57c2bb/$ours/" "$copy/deploy/run/testdata/vx/worker-taps.out" >"$state/worker1/journal"
     [[ -z ${SOLID:-} ]] || touch "$state/solid"
     [[ -z ${FAST:-} ]] || touch "$state/fast"
+    [[ -z ${SLOW:-} ]] || touch "$state/slow"
+    [[ -z ${HELD:-} ]] || touch "$state/held"
+    [[ -z ${LAGGING:-} ]] || touch "$state/lagging"
+    [[ -z ${NOPOOL:-} ]] || touch "$state/$NOPOOL/nopool"
+    [[ -z ${IDLE:-} ]] || touch "$state/$IDLE/idle"
     code=0
     setsid -w env --default-signal=INT -i PATH="$stub:$PATH" HOME="$copy" STUB="$state" PROBE="$probe" \
         VIRTAX_API=https://stand.invalid VIRTAX_API_KEY=x LAZARUS_LAYOUT=cluster LAZARUS_CONTROL_SSH=u@control \
         LAZARUS_WORKER1_SSH=u@worker1 LAZARUS_WORKER2_SSH=u@worker2 LAZARUS_CONTROL_AT=192.0.2.10 \
-        LAZARUS_WORKER1_AT=192.0.2.20 LAZARUS_WORKER2_AT=192.0.2.21 \
+        LAZARUS_WORKER1_AT=192.0.2.20 LAZARUS_WORKER2_AT=192.0.2.21 LAZARUS_INGRESS_AT=192.0.2.11 \
+        LAZARUS_NVME_PATH=192.0.2.30:4420 \
         LAZARUS_FAULT_NODES=worker1 "$@" bash "$copy/deploy/run/probe.sh" >"$state/out" 2>"$state/err" || code=$?
     out=$(<"$state/out")
     report=$(cat "$copy"/results/*.md 2>/dev/null || true)
@@ -178,7 +214,8 @@ for list in '' 'worker1 worker3'; do
     run : LAZARUS_FAULT_NODES="$list"
     [[ $code == 1 && ! -e $state/log && $(<"$state/err") == *LAZARUS_FAULT_NODES* ]] || fail "список '$list' принят"
 done
-for fault in 'fault_reboot worker2' 'fault_cut worker2 5' "fault_vmm $ours"; do
+for fault in 'fault_reboot worker2' 'fault_cut worker2 5' "fault_vmm $ours" 'fault_host worker2' \
+    "vmm_at worker2 $ours" 'fault_pool 3'; do
     run "$fault" STUB_ON=worker-2 FAULT_BACK_S=1
     [[ $code == 1 && $(<"$state/err") == *"ронять узел 'worker2' нельзя"* && $(<"$state/log") != *"bash -s"* ]] ||
         fail "$fault: узел не из списка"
@@ -228,6 +265,80 @@ run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=20
 run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=1
 [[ $report == *"worker1 не вернулся за 1 с"*"уборка faults_cleanup не удалась"*"убрано всё с меткой"* ]] ||
     fail "невернувшийся узел остановил уборку"
+
+run 'fault_host worker1; now_us'
+((code == 0)) || fail "смерть lazarus-host"
+if kill -0 "$host" 2>/dev/null; then fail "lazarus-host жив"; fi
+kill -0 "${vmm[@]}" || fail "вместе с lazarus-host убит чужой процесс"
+head -n 1 <<<"$out" | jq -e --argjson after "$(tail -n 1 <<<"$out")" '.kind == "host" and .node == "worker1" and
+    .from_us < $after and .to_us - .from_us <= 1000000 and $after - .to_us < 1000000' >/dev/null ||
+    fail "host: момент мимо"
+run 'rm "$STUB/worker1/host"; fault_host worker1'
+[[ $code == 1 && -z $out && $(<"$state/err") == *"нет процесса lazarus-host"* ]] || fail "отказ без lazarus-host засчитан"
+
+run "vmm_at worker1 $ours"
+[[ $code == 0 && $out == "${vmm[2]}" ]] || fail "vmm_at: живой процесс не найден"
+kill -0 "${vmm[2]}" || fail "vmm_at убил процесс"
+# Нет карты в журнале (другая загрузка) и нет процесса с картой — «нет», а не ошибка.
+for gone in ': >"$STUB/worker1/journal"' 'echo >"$STUB/worker1/vmm"'; do
+    run "$gone; vmm_at worker1 $ours"
+    [[ $code == 0 && $out == - ]] || fail "vmm_at после '$gone'"
+done
+# «Не знаю» — это не «нет»: ни строки в stdout и ни строки в файле результата.
+for broken in down pgrep-broken; do
+    run "touch \"\$STUB/worker1/$broken\"; if got=\$(vmm_at worker1 $ours); then echo принят; fi; echo \"[\$got]\""
+    [[ $code == 0 && $out == '[]' && $report != *ошибка* ]] || fail "vmm_at при $broken"
+done
+
+# Пул: строка одна, на оба узла; возврат заведён раньше закрытия; открыт через СЕКУНД от начала вызова, и долгая
+# проверка связи этот срок не сдвигает.
+for slow in '' 1; do
+    SLOW=$slow run 's=$(now_us); fault_pool 3; echo "$s"; sleep 4' LAZARUS_FAULT_NODES='worker1 worker2'
+    ((code == 0)) || fail "закрытый пул"
+    [[ $(wc -l <<<"$out") == 2 ]] || fail "pool: строк не одна"
+    for node in worker1 worker2; do
+        head -n 1 <<<"$out" | jq -e --argjson shut "$(<"$state/$node/shut.at")" '.kind == "pool" and
+            .node == "worker1 worker2" and .from_us <= $shut and $shut <= .to_us and .to_us - .from_us <= 1500000' \
+            >/dev/null || fail "pool: момент закрытия $node мимо"
+        lasted=$(($(<"$state/$node/opened") - $(tail -n 1 <<<"$out")))
+        ((lasted >= 3000000 && lasted < 3800000)) || fail "pool: $node открыт через $lasted мкс"
+        log=$(<"$state/$node/log")
+        [[ $log == *"nft -c -f "*"systemd-run "*" nft delete table inet lazarus-pool "*$'\n'"nft -f "* ]] ||
+            fail "pool: возврат заведён не раньше закрытия: $log"
+    done
+done
+run 'fault_pool 3' LAZARUS_LAYOUT=single LAZARUS_FAULT_NODES=control
+[[ $code == 1 && $(<"$state/log") != *"bash -s"* && $(<"$state/err") == *"только в кластере"* ]] || fail "пул на одном сервере"
+NOPOOL=worker2 run 'fault_pool 3' LAZARUS_FAULT_NODES='worker1 worker2'
+[[ $code == 1 && -z $out && $(<"$state/err") == *"worker2: пул не там"* ]] || fail "нет соединения с пулом"
+[[ ! -e $state/worker1/log && ! -e $state/worker2/log ]] || fail "без соединения пул всё равно закрывали"
+# В пул никто не стучался: отказа не было, но правила стоят до таймера — уборка ждёт.
+IDLE=worker2 run 'fault_pool 3' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
+[[ $code == 1 && -z $out && $(<"$state/err") == *"worker2: в сторону пула никто не стучался"* ]] ||
+    fail "пустой счётчик принят"
+[[ -e $state/worker2/opened && ! -e $state/early && $report == *"убрано всё с меткой"* ]] ||
+    fail "пустой счётчик: уборка не дождалась пула"
+# Прогон прерван с закрытым пулом: после отказа и посреди него.
+for probe in 'fault_pool 4; kill -TERM $$' '(sleep 2; kill -TERM $$) & fault_pool 4'; do
+    idle='' # посреди отказа: счётчик пуст, пока не прервут
+    [[ $probe == fault_pool* ]] || idle=worker2
+    IDLE=$idle run "$probe" LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
+    [[ $code == 143 && $report == *"убрано всё с меткой"* ]] || fail "прерванный прогон с закрытым пулом"
+    [[ -e $state/worker1/opened && -e $state/worker2/opened && ! -e $state/early ]] ||
+        fail "уборка машин не дождалась пула"
+done
+# Прерван, пока команда закрытия ещё в дороге: открытому до срока пулу уборка не верит, а после срока ждёт снятия правил.
+HELD=1 run '(sleep 1; kill -TERM $$) & fault_pool 4' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
+[[ $code == 143 && -e $state/worker1/opened && -e $state/worker2/opened && ! -e $state/early ]] ||
+    fail "уборка не дождалась пула, команда закрытия которого была в дороге"
+# Пул закрылся позже, чем сработал таймер возврата: таймер всё равно открывает.
+LAGGING=1 run 'fault_pool 2' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=5
+for node in worker1 worker2; do
+    [[ -e $state/$node/opened && ! -e $state/$node/shut ]] || fail "$node: таймер сработал раньше закрытия, пул закрыт"
+done
+run 'fault_pool 4; kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=1
+[[ $report == *"пул всё ещё закрыт"*"уборка faults_cleanup не удалась"*"убрано всё с меткой"* ]] ||
+    fail "неоткрытый пул остановил уборку"
 
 run 'run_meta "$STUB" true; clock_follow "$STUB/clock.jsonl"; sleep 4; echo "$CLOCK"'
 ((code == 0)) || fail "папка прогона"

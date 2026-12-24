@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Та часть faults.sh, что исполняется на узле от root: приходит туда по stdin, на узел не ставится. Способы проверены в
-# эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла».
+# Та часть faults.sh, что исполняется на узле от root: приходит туда по stdin, на узел не ставится. Перезагрузка, обрыв
+# сети и поиск процесса машины проверены в эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла». host и
+# pool-* — только на подделке.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -9,6 +10,32 @@ shopt -s inherit_errexit
 beat() { for _ in {1..100}; do echo; sleep 0.1; done; }
 
 fail() { echo "$*" >&2 && exit 1; }
+
+# find_vmm МАШИНА — tap и pid процесса virtax-vmm машины; нет — pid пуст. В командной строке процесса машины нет, а рядом
+# стоит запасной: свой узнаётся по сетевой карте. Журнал только этой загрузки.
+find_vmm() {
+    local pids
+    tap=$(journalctl -b -u virtax-worker -o cat | sed 's/\x1b\[[0-9;]*m//g' |
+        sed -n "s/.*virtax\.machine\.id=$1[ }].* the tap carries its net tap=\([^ ]*\) .*/\1/p" | tail -n 1)
+    pid=''
+    [[ -n $tap ]] || return 0
+    pids=$(pgrep -f 'virtax-vmm --orders') || (($? == 1)) # 1 — ни одного; прочее — «не знаю»
+    for pid in $pids; do
+        grep -qs "^iff:[[:space:]]*$tap\$" "/proc/$pid"/fdinfo/* && return
+    done
+    pid=''
+}
+
+# slay PID… — строка о моменте отказа, SIGKILL и ждать, пока процессов не станет.
+slay() {
+    echo
+    kill -9 "$@"
+    for _ in {1..100}; do
+        kill -0 "$@" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    fail "процесс $* пережил SIGKILL"
+}
 
 case $1 in
     state) # какая загрузка, метка последнего возврата сети, работает ли virtax-worker
@@ -42,22 +69,50 @@ RULES
         wait
         fail "ssh пережил обрыв сети"
         ;;
-    vmm) # МАШИНА — в командной строке процесса её нет, а рядом стоит запасной: свой узнаётся по сетевой карте
-        tap=$(journalctl -b -u virtax-worker -o cat | sed 's/\x1b\[[0-9;]*m//g' |
-            sed -n "s/.*virtax\.machine\.id=$2[ }].* the tap carries its net tap=\([^ ]*\) .*/\1/p" | tail -n 1)
+    vmm) # МАШИНА
+        find_vmm "$2"
         [[ -n $tap ]] || fail "в журнале virtax-worker нет карты машины $2"
-        pid=''
-        for pid in $(pgrep -f 'virtax-vmm --orders'); do
-            grep -qs "^iff:[[:space:]]*$tap\$" "/proc/$pid"/fdinfo/* && break
-            pid=''
-        done
         [[ -n $pid ]] || fail "нет процесса virtax-vmm с картой $tap"
+        slay "$pid"
+        ;;
+    vmm-at) # МАШИНА
+        find_vmm "$2"
+        echo "${pid:--}"
+        ;;
+    host) # поднимет его сам virtax. Догадка: сервис виден на узле процессом с именем ровно lazarus-host
+        pids=$(pgrep -x lazarus-host) || fail "нет процесса lazarus-host"
+        # shellcheck disable=SC2086 # по слову на процесс
+        slay $pids
+        ;;
+    pool-check) # АДРЕС ПОРТ — без живого соединения правило ничего не закроет. Догадка: соединение воркера с пулом видно
+        # в ss его собственной сети, а его пакеты идут через хуки input и output
+        live=$(ss -Htn state established dst "$2:$3")
+        [[ -n $live ]] || fail "пул не там: нет TCP-соединения с $2:$3"
+        ;;
+    pool-shut) # МС АДРЕС ПОРТ — закрыть пул на МС миллисекунд и дождаться, пока в него постучатся
+        cat >/run/lazarus-pool.nft <<RULES
+table inet lazarus-pool {
+    chain out { type filter hook output priority -500; ip daddr $3 tcp dport $4 counter drop; }
+    chain in { type filter hook input priority -500; ip saddr $3 tcp sport $4 counter drop; }
+}
+RULES
+        nft -c -f /run/lazarus-pool.nft
+        # Возврат заводится раньше закрытия: прогон могут прервать в любой миг. На коротком остатке таймер может сработать
+        # раньше, чем таблица появится, поэтому удаляет с повтором, пока не удалит, но не дольше 60 с. Без $ в команде:
+        # systemd подставил бы своё.
+        systemd-run --quiet --collect --unit=lazarus-pool-heal --on-active="$2ms" --timer-property=AccuracySec=100ms \
+            timeout 60 sh -c 'until nft delete table inet lazarus-pool 2>/dev/null; do sleep 0.1; done'
+        nft -f /run/lazarus-pool.nft
         echo
-        kill -9 "$pid"
-        for _ in {1..100}; do
-            kill -0 "$pid" 2>/dev/null || exit 0
+        end=$((SECONDS + $2 / 1000 + 10))
+        while ((SECONDS < end)) && rules=$(nft list chain inet lazarus-pool out 2>/dev/null); do
+            [[ ! $rules =~ "counter packets "[1-9] ]] || exit 0
             sleep 0.1
         done
-        fail "процесс $pid пережил SIGKILL"
+        fail "в сторону пула никто не стучался: счётчик правила пуст"
+        ;;
+    pool-state)
+        tables=$(nft list tables)
+        if [[ $tables == *"table inet lazarus-pool"* ]]; then echo shut; else echo open; fi
         ;;
 esac
