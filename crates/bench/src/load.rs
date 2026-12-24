@@ -2,25 +2,21 @@
 //! потерянное ничем не перезаписано. Читают клиенты и свои, и чужие ключи. В конце все ключи читаются по отдельному новому
 //! соединению.
 
-use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use lazarus_bench::history::{Op, Outcome, Record};
-use lazarus_bench::summary::{Client, Closed, Group, Refused, Summary, percentile};
-use tokio::signal::unix::{SignalKind, signal};
+use anyhow::{Context, Result};
+use lazarus_bench::history::{Op, Outcome};
+use lazarus_bench::summary::{Client, Group, Refused};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::conn::{Conn, Reply};
+use crate::run::{self, CONNECT, DRAIN, History, Signals, stopped};
 
-/// Сколько по концу ждём ответа на уже посланное.
-const DRAIN: Duration = Duration::from_secs(5);
-const CONNECT: Duration = Duration::from_secs(10);
 const READ_BATCH: usize = 500;
 
 #[derive(clap::Args)]
@@ -50,28 +46,6 @@ pub struct Args {
     verify_s: u64,
 }
 
-/// История на диске: строка записана до того, как операция попала в сводку и клиент послал следующую.
-struct History {
-    file: Mutex<File>,
-    start: Instant,
-    start_us: i64,
-}
-
-impl History {
-    /// Unix-микросекунды по монотонным часам: перевод системных часов посреди прогона историю не ломает.
-    fn now(&self) -> i64 {
-        self.start_us + self.start.elapsed().as_micros() as i64
-    }
-
-    fn write(&self, client: u32, conn: u32, op: Op, key: &str, call_us: i64, outcome: Outcome) -> io::Result<()> {
-        let return_us = (outcome != Outcome::Unknown).then(|| self.now());
-        let record = Record { client, conn, op, key: key.into(), call_us, return_us, outcome };
-        let mut line = serde_json::to_vec(&record)?;
-        line.push(b'\n');
-        self.file.lock().expect("история").write_all(&line)
-    }
-}
-
 /// Что пишется в ключ: сам ключ (он же значение в истории) и набивка до `bytes`.
 fn payload(key: &str, bytes: usize) -> Vec<u8> {
     let mut value = format!("{key}:").into_bytes();
@@ -89,13 +63,6 @@ fn seen(key: &str, bytes: usize, data: Option<Vec<u8>>) -> Op {
             format!("испорчено: {}", String::from_utf8_lossy(&d))
         }
     }))
-}
-
-/// Ждёт конца прогона и ещё `grace`.
-async fn stopped(mut stop: watch::Receiver<bool>, grace: Duration) {
-    // Ошибка — отправителя нет: прогон тоже кончен.
-    let _ = stop.wait_for(|s| *s).await;
-    sleep(grace).await;
 }
 
 struct Load {
@@ -139,14 +106,6 @@ impl Load {
         refused.first.get_or_insert(why);
     }
 
-    /// Обрыв — событие в истории и в сводке.
-    fn close(&self, me: &mut Client, why: String) -> io::Result<()> {
-        let at_us = self.history.now();
-        self.history.write(me.client, 1, Op::Closed(why.clone()), "", at_us, Outcome::Ok)?;
-        me.closed = Some(Closed { at_us, why });
-        Ok(())
-    }
-
     /// Пишет и читает, пока прогон идёт и соединение цело. `Err` — не записалась история.
     async fn client(&self, mut me: Client, mut conn: Conn, stop: watch::Receiver<bool>) -> io::Result<Client> {
         let grace = if me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
@@ -185,7 +144,7 @@ impl Load {
                 me.latencies.push(waited);
             }
             if let Some(why) = broken {
-                self.close(&mut me, why)?;
+                self.history.close(&mut me, why)?;
                 break;
             }
             if outcome == Outcome::Unknown {
@@ -202,7 +161,7 @@ impl Load {
                     () = sleep(Duration::from_millis(self.args.pause_ms)) => None,
                 };
                 if let Some(why) = broken {
-                    self.close(&mut me, why)?;
+                    self.history.close(&mut me, why)?;
                     break;
                 }
             }
@@ -253,12 +212,8 @@ impl Load {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    // Обработчики — до первой операции: bash запускает фоновые команды с игнорируемым SIGINT.
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let file = File::create(&args.history).context("история не создана")?;
-    let start_us = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
-    let history = History { file: Mutex::new(file), start: Instant::now(), start_us };
+    let signals = Signals::new()?;
+    let history = History::create(&args.history)?;
     let writers = args.clients + args.no_keepalive;
     let keys = (0..writers).map(|_| Mutex::default()).collect();
     let load = Arc::new(Load { args, history, keys, refused: Mutex::default() });
@@ -273,7 +228,7 @@ pub async fn run(args: Args) -> Result<()> {
             c if c % 2 == 0 => Group::Capped,
             _ => Group::Plain,
         };
-        let mut me = Client { client, group, acked: 0, closed: None, longest_us: 0, latencies: vec![] };
+        let mut me = run::client(client, group);
         match timeout(CONNECT, Conn::open(&load.args.to, group)).await.map_err(io::Error::from).flatten() {
             Ok(conn) => {
                 capped_refused = capped_refused.or_else(|| conn.capped_refused.clone());
@@ -281,56 +236,28 @@ pub async fn run(args: Args) -> Result<()> {
             }
             Err(e) => {
                 // Сразу: время события — время этого отказа, а не конца всех подключений.
-                load.close(&mut me, e.to_string())?;
+                load.history.close(&mut me, e.to_string())?;
                 clients.push(me);
             }
         }
     }
-    let why = clients.first().and_then(|c| c.closed.as_ref()).map_or("клиентов нет", |c| &c.why);
-    ensure!(!connected.is_empty(), "не подключились: {why}");
+    run::ensure_connected(connected.len(), &clients)?;
     let (stop, stopping) = watch::channel(false);
-    let began = Instant::now();
     let mut tasks = JoinSet::new();
     for (me, conn) in connected {
         let (load, stopping) = (load.clone(), stopping.clone());
         tasks.spawn(async move { load.client(me, conn, stopping).await });
     }
-    let time_up = async {
-        match load.args.seconds {
-            Some(s) => sleep(Duration::from_secs(s)).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(time_up);
-    // Все соединения закрылись — задачи кончились, и ждать конца срока незачем.
-    while !tasks.is_empty() {
-        tokio::select! {
-            Some(done) = tasks.join_next() => clients.push(done?.context("история не записана")?),
-            () = &mut time_up, if !*stop.borrow() => { stop.send_replace(true); }
-            _ = term.recv() => { stop.send_replace(true); }
-            _ = int.recv() => { stop.send_replace(true); }
-        }
-    }
-    let seconds = began.elapsed().as_secs_f64();
-    clients.sort_by_key(|c| c.client);
+    let (done, seconds) = run::drive(tasks, stop, load.args.seconds, signals).await?;
+    clients.extend(done);
 
     let keys: Vec<String> = (0..load.keys.len()).flat_map(|w| std::mem::take(&mut *load.keys_of(w))).collect();
     let unread = load.read_back(with + without + 1, &keys).await.context("итоговая сверка")?;
 
-    let mut latencies: Vec<i64> = clients.iter_mut().flat_map(|c| std::mem::take(&mut c.latencies)).collect();
-    latencies.sort_unstable();
-    let summary = Summary {
-        acked: clients.iter().map(|c| c.acked).sum(),
-        seconds,
-        rps: latencies.len() as f64 / seconds,
-        p50_us: percentile(&latencies, 50),
-        p95_us: percentile(&latencies, 95),
-        p99_us: percentile(&latencies, 99),
-        capped_refused,
-        refused: std::mem::take(&mut *load.refused.lock().expect("отказы сервера")),
-        unread,
-        clients,
-    };
+    let mut summary = run::summary(clients, seconds);
+    summary.capped_refused = capped_refused;
+    summary.refused = std::mem::take(&mut *load.refused.lock().expect("отказы сервера"));
+    summary.unread = unread;
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }

@@ -53,6 +53,9 @@ pub struct Summary {
     pub refused: Refused,
     /// Ключи, которые итоговая сверка не прочитала.
     pub unread: usize,
+    /// Нагрузка `ssh`: PID и boot_id оболочек прежние, uptime не шёл назад. `null` — оболочка ни разу не ответила.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<bool>,
 }
 
 /// Ближайший ранг по отсортированным задержкам.
