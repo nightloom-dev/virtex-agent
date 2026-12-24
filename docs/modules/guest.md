@@ -2,7 +2,7 @@
 
 - Пути: `crates/guest/`
 - Контракты: `guard-guest-host-ctrl.proto`, `door-guest-host.proto`, `virtax-init-guest.proto`
-- Связанные ADR: ADR-0004, ADR-0012, ADR-0013
+- Связанные ADR: ADR-0004, ADR-0012, ADR-0013, ADR-0016, ADR-0018
 
 ## Назначение
 
@@ -14,8 +14,10 @@
 - Сервис `Guard` на `/run/virtax/services/lazarus-guest.sock`: `Seal`, `Release`, `Promote`, `Status`.
 - Сервис `virtax.init.Guest` на том же сокете: `Configure` и хуки `after-start-from-point`, `after-wake` — перейти в режим
   «держать всё».
-- Клиент `Door.Dirty` к `lazarus-host`: есть удержанные и не запечатанные пакеты.
-- Конфиг сервиса — JSON, необязательный: `{"door": "10.64.255.201:7601"}`.
+- Клиент `Door.Dirty` к `lazarus-host`: есть удержанные и не запечатанные пакеты; `held` — все удержанные.
+- Конфиг сервиса — JSON, необязательный: `{"door": "10.64.255.201:7601"}`. Он приходит `Configure`, уже после правила: новое
+  исключение встаёт, старое снимается.
+- Бинарь: `lazarus-guest [..] <сокет>`. `iptables` и `ip6tables` берутся из папки бинаря, иначе из `PATH` (сначала `-legacy`).
 
 ## Учёт эпох (`ledger`)
 
@@ -31,8 +33,17 @@
 по `AsRawFd` (`AsyncFd`). Закрытая очередь отбрасывает удержанное и новое. `ENOBUFS` пропускается: не влезшее в сокет ядро отбросило и в
 очередь не ставило, учёт цел. `Status.dropped` = `full + overrun`. Любая ошибка `recv`/`release` — очереди не доверять.
 
-Тесты требуют root или `unshare -Urn`, `ip`, `iptables`; идут **на ядре Linux** машины разработки, а не на гостевом ядре
-virtax. На гостевом ядре и virtax очередь не проверена.
+## Обвязка (`agent`, `rules`)
+
+- Старт: `boot_id` и `run`, очередь 0, `sysctl` ADR-0018, правило, потом сокет. Правила: `RETURN` для `lo` и `Door` в начале
+  `mangle/POSTROUTING`, `NFQUEUE` в конце, для IPv6 — `DROP`. Агент их не снимает; после рестарта не задваивает.
+- Очередь или правило не встали: `Seal`/`Release`/`Promote` — `UNAVAILABLE`, причина в `Status.fault`, через 5 с выход.
+  Сбой очереди или `iptables` на ходу — выход сразу.
+- `Seal` и `Status` сначала дочитывают netlink-сокет.
+- Правило, снятое кем-то другим в машине, агент не замечает.
+
+Тесты требуют root (`tests/agent.rs`; тесты очереди — root или `unshare -Urn`), `ip`, `iptables`, `iptables-legacy`; идут **на ядре Linux** машины разработки, а не на гостевом ядре
+virtax. На гостевом ядре и virtax агент не проверен. Отбрасывание IPv6 не проверено нигде: машина разработки без IPv6.
 
 ## Зависит от
 

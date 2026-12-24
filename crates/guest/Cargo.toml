@@ -8,3 +8,11 @@ publish.workspace = true
 contracts.workspace = true
 libc.workspace = true
 tonic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+hyper-util.workspace = true
+tower.workspace = true

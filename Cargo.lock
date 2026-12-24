@@ -566,8 +566,14 @@ name = "lazarus-guest"
 version = "0.0.0"
 dependencies = [
  "contracts",
+ "hyper-util",
  "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
  "tonic",
+ "tower",
 ]
 
 [[package]]

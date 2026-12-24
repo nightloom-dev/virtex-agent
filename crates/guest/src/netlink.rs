@@ -8,7 +8,10 @@
 //! новые сообщения ядро начнёт слать, когда буфер опустеет. Потери видны в [`Counters::overrun`].
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use tokio::io::Interest;
+use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 const SUBSYS_QUEUE: u16 = 3;
 const MSG_PACKET: u16 = SUBSYS_QUEUE << 8;
@@ -39,8 +42,7 @@ pub struct Counters {
     pub overrun: u32,
 }
 
-/// Привязка к очереди. Пока значение живо, очередь держит пакеты. `AsRawFd` — чтобы ждать сообщений в цикле событий
-/// (`tokio::io::unix::AsyncFd`).
+/// Привязка к очереди. Пока значение живо, очередь держит пакеты.
 #[derive(Debug)]
 pub struct Queue {
     fd: OwnedFd,
@@ -48,9 +50,15 @@ pub struct Queue {
     buf: Box<[u8; 8192]>,
 }
 
-impl AsRawFd for Queue {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
+/// Ожидание сообщений в цикле событий tokio. Держит свою копию дескриптора, поэтому [`Queue`] остаётся свободной для
+/// чтения и verdict.
+#[derive(Debug)]
+pub struct Watch(AsyncFd<OwnedFd>);
+
+impl Watch {
+    /// В сокете могут быть сообщения. `clear_ready` — только после того, как [`Queue::recv`] вернул `false`.
+    pub async fn readable(&self) -> io::Result<AsyncFdReadyGuard<'_, OwnedFd>> {
+        self.0.readable().await
     }
 }
 
@@ -91,6 +99,14 @@ impl Queue {
         params[4] = COPY_META;
         queue.send(MSG_CONFIG, 0, &[(NFQA_CFG_PARAMS, &params)])?;
         Ok(queue)
+    }
+
+    /// Звать внутри рантайма tokio.
+    pub fn watch(&self) -> io::Result<Watch> {
+        let fd = self.fd.try_clone()?;
+        // SAFETY: `OwnedFd` держит один и тот же открытый дескриптор всё время жизни `AsyncFd`, который им владеет.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        Ok(Watch(fd))
     }
 
     /// Дописывает в `ids` номера пришедших пакетов в порядке очереди. `true` — прочитана полная пачка и в сокете может
