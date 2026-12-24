@@ -105,9 +105,11 @@ tidy() {
     echo "уборка выполнена"
 }
 result_cleanup tidy
+broken() { false; }
 case $mode in
     ok | tidy-fails | ok-again) echo "api stand-host.lab.example" >>"$RESULT" ;;
-    fail) false ;;
+    fail) broken ;;
+    die) word=$(die "слова причины") ;; # и внутри $(…) причина доходит до файла
     PIPE) while :; do echo "шаг"; done ;;
     TERM-storm) (while kill -TERM $$; do :; done) 2>/dev/null & # второй сигнал придёт и на входе в result_finish
         wait; while :; do :; done ;;
@@ -140,13 +142,16 @@ Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <а�
         "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
+    [[ $1 != die || $report == *"ошибка: слова причины"* ]] || die "причины нет в файле результата: $report"
     for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
         "192.0.2" "fd00" "db8"; do
         [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
     done
 }
 probe ok 0 успех
-probe fail 1 "ПРОВАЛ, код 1"
+line() { grep -nF -- "$1" "$copy/deploy/run/probe.sh" | cut -d: -f1; }
+probe fail 1 "ПРОВАЛ, код 1 — probe.sh:$(line 'fail) broken') probe.sh:$(line 'broken() {')"
+probe die 1 "ПРОВАЛ, код 1 — probe.sh:$(line 'die) word')"
 probe INT 130 "ПРОВАЛ, код 130"
 probe TERM 143 "ПРОВАЛ, код 143"
 probe HUP 129 "ПРОВАЛ, код 129"
@@ -239,3 +244,5 @@ done
 clean "${values[@]}" LAZARUS_LAYOUT=cluster LAZARUS_INGRESS_AT=192.0.2.10 "$copy/deploy/render.sh" base
 out=$(up_stubbed)
 [[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"
+
+"$ROOT/deploy/test-exp-1.sh"
