@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AC-4: пять отказов воркера подряд, ни одного действия человека — та же машина на другом воркере, подтверждённое цело.
-: "${E2E_MEMORY:=1G}" # рядом с Redis в машине Postgres и sshd
+: "${AGENT_MEMORY:=1G}" # рядом с Redis в машине Postgres и sshd
 # shellcheck source=e2e/lib.sh
 . "$(dirname "$0")/lib.sh"
 # shellcheck source=deploy/run/faults.sh

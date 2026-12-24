@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # CAPTURE_*, CALL_MS, READY_MS читают те, кто подключает
-# Общая обвязка машин стенда для экспериментов, demo и e2e. Подключает lib.sh; функции — в docs/modules/deploy.md.
+# Общая обвязка машин стенда для экспериментов, demo и e2e. Подключает lib.sh; функции — в deploy/run/README.md.
 # Всё созданное помечено меткой прогона и убирается при любом выходе, чужое не трогается.
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -31,7 +31,7 @@ vx() {
         command vx "$@" 2>"$VX_ERROR" || rc=$?
         cat "$VX_ERROR" >&2
         case ${2:-} in
-            get | list | pool | version | update | stop) ;;
+            get | list | pool | version | update | stop | route) ;;
             remove | release) ((rc != 3 || try == 1)) || return 0 ;;
             *) return "$rc" ;;
         esac
@@ -70,6 +70,22 @@ worker_node() {
 place() {
     if [[ $LAZARUS_LAYOUT == single ]]; then echo worker-0; else echo worker-1; fi
 }
+
+# other_worker ВОРКЕР — первый из остальных воркеров кластера; пусто — он один.
+other_worker() {
+    vx node list --json | jq -r --arg on "$1" '[.members[] | select(.kind == "worker" and .name != $on)][0].name // ""'
+}
+
+# try_for СРОК_С КОМАНДА… — раз в секунду, пока команда не удастся; within называет ожидание и без него дальше не идёт.
+try_for() {
+    local end=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        ((SECONDS < end)) || return
+        sleep 1
+    done
+}
+within() { try_for "$1" "${@:3}" || die "не дождались: $2"; }
 
 # pool_has ЭПОХ ВОРКЕР [СРОК_С] — воркеру в пуле доступно не меньше ЭПОХ × 64 МиБ (машина с одним диском, A-37), иначе
 # die с обоими числами. handed — выданное воркерам впрок, а не занятое: этому доступны остаток своего и ещё никому не
@@ -128,7 +144,8 @@ exec redis-benchmark -q -t set -r $((half * 128)) -d 4096 -n 2000000000 -c 4 >/d
         --net "eth0=$net${ip:+:$ip}" ${on:+--on "$on"} --command sh --wait "${MADE[@]}" -- -c "$script"
 }
 
-# redis_from_point ТОЧКА [ВОРКЕР] [IP] — машина из точки: называет копию каждого диска и каждую карту точки.
+# redis_from_point ТОЧКА [ВОРКЕР] [IP] [ФЛАГИ vx machine create…] — машина из точки: называет копию каждого диска и каждую
+# карту точки.
 redis_from_point() {
     local point=$1 on=${2:-} ip=${3:-} shape name disk net address boot=''
     local -a args=()
@@ -141,7 +158,8 @@ redis_from_point() {
         args+=(--net "$name=$net:${ip:-$address}")
     done < <(jq -r '.shape.devices[] | select(.kind == "net") | "\(.name) \(.network) \(.address)"' <<<"$shape")
     [[ -n $boot ]] || die "у точки $point нет диска boot"
-    make machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait "${MADE[@]}"
+    make machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait \
+        "${MADE[@]}" "${@:4}"
 }
 
 # guest МАШИНА КОМАНДА — sh -c внутри машины, не дольше GUEST_LIMIT секунд: пропал воркер — vx ждёт ответа без конца
