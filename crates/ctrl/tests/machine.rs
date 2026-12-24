@@ -2,9 +2,14 @@
 
 use std::time::Duration;
 
-use lazarus_ctrl::machine::{Action, Event, Machine, PointId, Settings, State};
+use lazarus_ctrl::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, Settings, State};
 
 const TERM: u64 = 7;
+
+/// Окна по простою в этих тестах не открываются: про них свои тесты.
+fn settings() -> Settings {
+    Settings { idle: Duration::MAX, ..Settings::default() }
+}
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -42,7 +47,11 @@ fn dirty() -> Event {
 
 /// Машина после Prepare, ждёт ответа на Seal базовой эпохи.
 fn arming() -> Machine {
-    let mut m = Machine::new(Settings::default(), TERM);
+    arming_with(settings())
+}
+
+fn arming_with(settings: Settings) -> Machine {
+    let mut m = Machine::new(settings, TERM);
     assert_eq!(m.deadline(), Some(ms(0)));
     assert_eq!(m.handle(ms(0), Event::Tick), [Action::Prepare]);
     assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(1)]);
@@ -367,7 +376,272 @@ fn refused_release_goes_on_and_rejected_machine_fails() {
     assert_eq!(m.handle(ms(0), Event::ReleaseRefused { epoch: 2 }), []);
     open_epoch(&mut m, 100, 3);
 
-    let mut m = Machine::new(Settings::default(), TERM);
+    let mut m = Machine::new(settings(), TERM);
     m.handle(ms(0), Event::Rejected);
     assert_eq!((m.state(), m.deadline()), (State::Failed, None));
+}
+
+/// PROTECTED с базовой точкой `base` под своими настройками.
+fn based(settings: Settings) -> Machine {
+    let mut m = arming_with(settings);
+    confirm(&mut m, 1, "base");
+    m.handle(ms(0), Event::Released { epoch: 1 });
+    m
+}
+
+/// Поколение из двух эпох; идёт вторая, ждём ответа на её Release.
+fn last_epoch_of_generation(more: Settings) -> Machine {
+    let mut m = based(Settings { generation: 2, ..more });
+    for (epoch, name) in [(2, "p2"), (3, "p3")] {
+        open_epoch(&mut m, 0, epoch);
+        confirm(&mut m, epoch, name);
+        if epoch == 2 {
+            m.handle(ms(0), Event::Released { epoch });
+        }
+    }
+    m
+}
+
+fn compact(keep: Option<&str>, upto: u64) -> Action {
+    Action::Compact { keep: keep.map(point), upto }
+}
+
+#[test]
+fn generation_window_runs_its_steps_in_order_and_releases_only_after_the_new_base() {
+    let mut m = last_epoch_of_generation(settings());
+    assert_eq!((m.compaction(), m.chain()), (None, 2));
+    // Release последней эпохи подтверждён — окно.
+    assert_eq!(
+        m.handle(ms(0), Event::Released { epoch: 3 }),
+        [Action::RemovePoint(point("p2")), compact(Some("base"), 3)]
+    );
+    assert_eq!(m.compaction(), Some(Compaction { kind: Kind::Generation, reason: Reason::Epochs }));
+    // E_last отступила к базовой: остальное удаляется.
+    assert_eq!((m.state(), m.e_last()), (State::Compacting, Some((1, &point("base")))));
+    assert_eq!(m.handle(ms(5), dirty()), []);
+    assert_eq!(m.deadline(), None, "пока точки не удалены, ждать нечего");
+    assert_eq!(m.handle(ms(10), Event::Compacted { epoch: 3 }), []);
+    assert_eq!(m.deadline(), Some(ms(2010)));
+    assert_eq!(m.handle(ms(2009), Event::Tick), []);
+    assert_eq!(m.handle(ms(2010), Event::Tick), [seal(4)]);
+    // Очередь пуста, а базовая точка всё равно нужна.
+    assert_eq!(m.handle(ms(2010), sealed(4, 0)), [capture(4)]);
+    assert_eq!(m.handle(ms(2010), ready(4, "new")), [Action::Status { epoch: 4 }]);
+    assert_eq!(m.handle(ms(2010), status(4)), [Action::RemovePoint(point("base")), release(4)]);
+    assert_eq!((m.state(), m.compaction(), m.chain(), m.generations()), (State::Protected, None, 0, 1));
+    assert_eq!(m.e_last(), Some((4, &point("new"))));
+}
+
+#[test]
+fn window_waits_for_the_heartbeat() {
+    let mut m = last_epoch_of_generation(settings());
+    m.handle(ms(0), Event::Released { epoch: 3 });
+    assert_eq!(m.handle(ms(0), Event::HeartbeatLost), []);
+    assert_eq!(m.state(), State::Suspect);
+    assert_eq!(m.handle(ms(10), Event::Compacted { epoch: 3 }), []);
+    assert_eq!((m.deadline(), m.handle(ms(5000), Event::Tick)), (None, vec![]));
+    assert_eq!(m.handle(ms(5000), Event::HeartbeatBack), []);
+    assert_eq!(m.handle(ms(5000), Event::Tick), [seal(4)]);
+    m.handle(ms(5000), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(5000), sealed(4, 1)), [], "новых шагов окна без heartbeat нет");
+    assert_eq!(m.handle(ms(6000), Event::HeartbeatBack), [capture(4)]);
+    assert_eq!(m.state(), State::Compacting);
+}
+
+#[test]
+fn point_overdue_opens_a_window_and_the_second_one_makes_it_full() {
+    let mut m = protected();
+    open_epoch(&mut m, 0, 2);
+    m.handle(ms(20), sealed(2, 1));
+    m.handle(ms(20), Event::Captured { epoch: 2, point: point("stuck") });
+    assert_eq!(m.deadline(), Some(ms(10_020)));
+    assert_eq!(m.handle(ms(10_020), Event::Tick), [compact(Some("base"), 2)]);
+    assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Generation));
+    m.handle(ms(10_020), Event::Compacted { epoch: 2 });
+    assert_eq!(m.handle(ms(12_020), Event::Tick), [seal(3)]);
+    m.handle(ms(12_020), sealed(3, 1));
+    m.handle(ms(12_020), Event::Captured { epoch: 3, point: point("again") });
+    assert_eq!(m.handle(ms(22_020), Event::Tick), [compact(None, 3)]);
+    assert_eq!((m.compaction().map(|window| window.kind), m.e_last()), (Some(Kind::Full), None));
+}
+
+/// Без базовой точки удалять нечего, а срок не крутит вхолостую.
+#[test]
+fn overdue_base_point_of_a_new_protection_is_only_waited_for() {
+    let mut m = arming();
+    m.handle(ms(0), sealed(1, 0));
+    m.handle(ms(0), Event::Captured { epoch: 1, point: point("base") });
+    assert_eq!((m.deadline(), m.handle(ms(60_000), Event::Tick)), (None, vec![]));
+}
+
+#[test]
+fn idle_ends_the_generation_early_but_not_an_empty_one() {
+    let mut m = based(Settings { idle_from: 1, ..Settings::default() });
+    assert_eq!(m.deadline(), None, "кроме базовой, точек нет");
+    open_epoch(&mut m, 0, 2);
+    confirm(&mut m, 2, "p2");
+    m.handle(ms(100), Event::Released { epoch: 2 });
+    assert_eq!(m.deadline(), Some(ms(2100)));
+    assert_eq!(m.handle(ms(2100), Event::Tick), [compact(Some("base"), 2)]);
+    assert_eq!(m.compaction(), Some(Compaction { kind: Kind::Generation, reason: Reason::Idle }));
+}
+
+/// От Sealed базовой эпохи окна до выпуска.
+fn close_window(m: &mut Machine, epoch: u64) {
+    m.handle(ms(0), sealed(epoch, 0));
+    m.handle(ms(0), ready(epoch, &format!("p{epoch}")));
+    assert_eq!(m.handle(ms(0), status(epoch)).last(), Some(&release(epoch)));
+    m.handle(ms(0), Event::Released { epoch });
+}
+
+/// Настоящий размер: 15 поколений по 40 эпох. Двенадцатому над базовой не хватило бы слоя на резерв, и тринадцатое
+/// начинается без базовой точки прежних.
+#[test]
+fn twelfth_window_of_forty_epoch_generations_is_full() {
+    let mut m = protected();
+    let (mut epoch, mut at, mut seen) = (1, 0, Vec::new());
+    let mut epochs = 0;
+    while seen.len() < 15 {
+        epoch += 1;
+        open_epoch(&mut m, at, epoch);
+        confirm(&mut m, epoch, &format!("p{epoch}"));
+        m.handle(ms(at), Event::Released { epoch });
+        epochs += 1;
+        at += 100;
+        let Some(window) = m.compaction() else { continue };
+        seen.push((window.kind, std::mem::take(&mut epochs)));
+        m.handle(ms(at), Event::Compacted { epoch });
+        at += 2000;
+        epoch += 1;
+        assert_eq!(m.handle(ms(at), Event::Tick), [seal(epoch)]);
+        close_window(&mut m, epoch);
+    }
+    for (n, window) in seen.iter().enumerate() {
+        let expected = if n == 11 { (Kind::Full, 39) } else { (Kind::Generation, 40) };
+        assert_eq!(*window, expected, "{n}");
+    }
+    assert_eq!(m.generations(), 3);
+}
+
+#[test]
+fn every_full_every_window_drops_the_base_point() {
+    let mut m = based(Settings { generation: 1, full_every: 3, ..settings() });
+    let mut kinds = Vec::new();
+    let mut epoch = 1;
+    for round in 0..6 {
+        let at = round * 10_000;
+        epoch += 1;
+        open_epoch(&mut m, at, epoch);
+        confirm(&mut m, epoch, &format!("p{epoch}"));
+        m.handle(ms(at), Event::Released { epoch });
+        kinds.push(m.compaction().expect("окно").kind);
+        m.handle(ms(at), Event::Compacted { epoch });
+        epoch += 1;
+        assert_eq!(m.handle(ms(at + 2000), Event::Tick), [seal(epoch)]);
+        close_window(&mut m, epoch);
+    }
+    use Kind::{Full, Generation};
+    assert_eq!(kinds, [Generation, Generation, Full, Generation, Generation, Full]);
+}
+
+#[test]
+fn machine_lost_in_a_window_goes_back_to_the_base_and_without_it_fails() {
+    let mut m = last_epoch_of_generation(settings());
+    m.handle(ms(0), Event::Released { epoch: 3 });
+    let fence = Action::Fence { term: TERM + 1, epoch: 1, point: point("base") };
+    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence]);
+    assert_eq!(m.compaction(), None);
+
+    let mut m = last_epoch_of_generation(Settings { full_every: 1, ..settings() });
+    m.handle(ms(0), Event::Released { epoch: 3 });
+    assert_eq!(m.handle(ms(0), Event::NodeDead), []);
+    assert_eq!(m.state(), State::Failed);
+}
+
+/// Эпоха с выпуском в момент `at`.
+fn epoch_at(m: &mut Machine, at: u64, epoch: u64) {
+    open_epoch(m, at, epoch);
+    confirm(m, epoch, &format!("p{epoch}"));
+    m.handle(ms(at + 20), Event::Released { epoch });
+}
+
+/// Базовая точка и `count` эпох после неё.
+fn epochs_of(settings: Settings, count: u64) -> Machine {
+    let mut m = based(settings);
+    for epoch in 2..2 + count {
+        epoch_at(&mut m, 0, epoch);
+    }
+    m
+}
+
+#[test]
+fn idle_waits_for_half_a_generation() {
+    for settings in [Settings::default(), Settings { full_idle: 1, ..Settings::default() }] {
+        let mut m = epochs_of(settings, 19);
+        assert_eq!((m.deadline(), m.handle(ms(3_600_000), Event::Tick)), (None, vec![]));
+        assert_eq!(m.compaction(), None);
+
+        let mut m = epochs_of(settings, 20);
+        assert_eq!(m.deadline(), Some(ms(2020)));
+        m.handle(ms(2020), Event::Tick);
+        let kind = if settings.full_idle == 1 { Kind::Full } else { Kind::Generation };
+        assert_eq!(m.compaction(), Some(Compaction { kind, reason: Reason::Idle }));
+    }
+}
+
+/// Простой дольше `idle` после каждой эпохи: окно не после каждой, а раз в двадцать.
+#[test]
+fn rare_output_does_not_open_a_window_after_every_epoch() {
+    let mut m = based(Settings::default());
+    let (mut epoch, mut windows) = (1, 0);
+    for n in 0..40 {
+        let at = n * 5000;
+        epoch += 1;
+        epoch_at(&mut m, at, epoch);
+        m.handle(ms(at + 2020), Event::Tick);
+        if m.compaction().is_some() {
+            windows += 1;
+            m.handle(ms(at + 2020), Event::Compacted { epoch });
+            epoch += 1;
+            assert_eq!(m.handle(ms(at + 4020), Event::Tick), [seal(epoch)]);
+            close_window(&mut m, epoch);
+        }
+    }
+    assert_eq!(windows, 2);
+}
+
+#[test]
+fn silence_of_the_heartbeat_is_not_idle() {
+    let mut m = based(Settings { idle_from: 1, ..Settings::default() });
+    epoch_at(&mut m, 0, 2);
+    assert_eq!(m.deadline(), Some(ms(2020)));
+    m.handle(ms(100), Event::HeartbeatLost);
+    // Повторная весть начала молчания не сдвигает.
+    m.handle(ms(2000), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(3100), Event::HeartbeatBack), []);
+    assert_eq!(m.deadline(), Some(ms(5020)));
+    assert_eq!(m.handle(ms(3100), Event::Tick), []);
+    assert_eq!(m.compaction(), None);
+}
+
+#[test]
+fn silence_of_the_heartbeat_does_not_count_against_the_point() {
+    let mut m = waiting_capture();
+    m.handle(ms(0), Event::Captured { epoch: 2, point: point("slow") });
+    m.handle(ms(1000), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(11_000), Event::HeartbeatBack), []);
+    assert_eq!((m.deadline(), m.handle(ms(11_000), Event::Tick)), (Some(ms(20_000)), vec![]));
+    assert_eq!(m.compaction(), None);
+
+    // Внутри окна то же: иначе удалили бы и последнюю базовую.
+    m.handle(ms(20_000), Event::Tick);
+    m.handle(ms(20_000), Event::Compacted { epoch: 2 });
+    assert_eq!(m.handle(ms(22_000), Event::Tick), [seal(3)]);
+    m.handle(ms(22_000), sealed(3, 1));
+    m.handle(ms(22_000), Event::Captured { epoch: 3, point: point("again") });
+    m.handle(ms(23_000), Event::HeartbeatLost);
+    m.handle(ms(33_000), Event::HeartbeatBack);
+    assert_eq!(m.handle(ms(33_000), Event::Tick), []);
+    assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Generation));
+    assert_eq!(m.e_last(), Some((1, &point("base"))));
 }

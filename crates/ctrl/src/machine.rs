@@ -11,18 +11,80 @@ pub struct Settings {
     pub window: Duration,
     /// Пауза перед повтором отказавшего вызова. Значение по умолчанию — догадка, не замер.
     pub retry: Duration,
+    /// Эпох после базовой точки до окна компактификации (ADR-0005).
+    pub generation: u32,
+    /// Предел слоёв памяти у virtax (A-36).
+    pub layers: u32,
+    /// Столько поколений — и следующее окно полное. В простое полное открывают уже с `full_idle`-го.
+    pub full_every: u32,
+    pub full_idle: u32,
+    /// Простой: столько после конца эпохи без `Dirty` — окно раньше срока. Значение — догадка; меньше интервала
+    /// keepalive клиентов его делать незачем (A-43). `Duration::MAX` — по простою окон нет.
+    pub idle: Duration,
+    /// Столько подтверждённых точек после базовой — и простой открывает окно. Раньше ждём: в простое слои не растут и
+    /// отказ ничего не теряет, а окно эту гарантию снимает (поправка к ADR-0005).
+    pub idle_from: u32,
+    /// Выдержка на слияние слоёв после удаления точек. Чем снаружи виден его конец, неизвестно: догадка.
+    pub merge: Duration,
+    /// Срок готовности точки (A-36). Значение — догадка.
+    pub ready: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { window: Duration::from_millis(20), retry: Duration::from_millis(100) }
+        Self {
+            window: Duration::from_millis(20),
+            retry: Duration::from_millis(100),
+            generation: 40,
+            layers: 64,
+            full_every: 12,
+            full_idle: 10,
+            idle: Duration::from_secs(2),
+            idle_from: 20,
+            merge: Duration::from_secs(2),
+            ready: Duration::from_secs(10),
+        }
     }
+}
+
+/// Цепочку не длиннее этой воркер не сливает (`longest` по умолчанию, virtax-0.1.18.md).
+const LONGEST: u32 = 8;
+
+/// Вид окна без гарантии (SPEC §4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Отказ откатывает к базовой точке.
+    Generation,
+    /// Базовой точки нет: отказ теряет память.
+    Full,
+}
+
+/// Почему открыто окно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// Поколение кончилось: по числу эпох, по слоям или по сроку готовности точки.
+    Epochs,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub kind: Kind,
+    pub reason: Reason,
+}
+
+/// Подтверждённая точка и сколько под ней слоёв памяти, по счёту контроллера.
+#[derive(Clone, Debug)]
+struct Kept {
+    epoch: u64,
+    point: PointId,
+    depth: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PointId(pub String);
 
-/// Состояния SPEC §3.5. В Compacting автомат пока не входит.
+/// Состояния SPEC §3.5.
 /// Fencing — только когда есть готовая подтверждённая точка, иначе вместо него Failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -59,6 +121,12 @@ pub enum Action {
         run: String,
     },
     RemovePoint(PointId),
+    /// Окно: удалить все точки машины, кроме `keep`. Снятые после эпохи `upto` не трогать: опоздавший повтор удалил бы
+    /// новую базовую.
+    Compact {
+        keep: Option<PointId>,
+        upto: u64,
+    },
     /// Решение о failover на точке `E_last`, старая машина остановлена, порты на стоянке, машина удалена (ADR-0017).
     Fence {
         term: u64,
@@ -116,6 +184,10 @@ pub enum Event {
     ReleaseRefused {
         epoch: u64,
     },
+    /// [`Action::Compact`] выполнено.
+    Compacted {
+        epoch: u64,
+    },
     /// Отказ или тайм-аут вызова.
     Failed(Action),
     /// Три heartbeat подряд пропущены; считает их приёмник потока Link.
@@ -140,7 +212,9 @@ enum Step {
     Window { until: Duration },
     Seal { epoch: u64 },
     Capture { epoch: u64 },
-    Ready { epoch: u64, point: PointId },
+    Ready { epoch: u64, point: PointId, until: Option<Duration> },
+    Compact { upto: u64 },
+    Merge { until: Duration },
     Confirm { epoch: u64, point: PointId },
     Release { epoch: u64, previous: Option<PointId> },
     Fence,
@@ -158,11 +232,23 @@ pub struct Machine {
     boot_id: Option<String>,
     /// Кто запечатал текущую эпоху.
     run: String,
-    base: Option<PointId>,
-    last: Option<(u64, PointId)>,
+    base: Option<Kept>,
+    last: Option<Kept>,
+    compaction: Option<Compaction>,
+    /// Слоёв памяти у машины, по подтверждённым точкам: virtax глубину не говорит, а failover её не обнуляет.
+    depth: u32,
+    /// Подтверждённых точек после базовой.
+    chain: u32,
+    /// Поколений после полной компактификации.
+    generations: u32,
+    /// Точек подряд не стали готовыми за срок.
+    stuck: u32,
+    /// Когда простой кончит поколение.
+    idle_at: Option<Duration>,
     /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
     dirty: Option<Duration>,
-    silent: bool,
+    /// Когда пропал heartbeat; `None` — он есть.
+    silent: Option<Duration>,
     failed: bool,
     retry_at: Option<Duration>,
     /// Все проваленные точки текущей эпохи: их ответы и отказы могут прийти в любом порядке.
@@ -183,8 +269,14 @@ impl Machine {
             run: String::new(),
             base: None,
             last: None,
+            compaction: None,
+            depth: 0,
+            chain: 0,
+            generations: 0,
+            stuck: 0,
+            idle_at: None,
             dirty: None,
-            silent: false,
+            silent: None,
             failed: false,
             retry_at: Some(Duration::ZERO),
             failed_points: Vec::new(),
@@ -205,8 +297,10 @@ impl Machine {
             _ if self.failed => State::Failed,
             Step::Fence => State::Fencing,
             Step::Restore => State::Restoring,
+            _ if self.compaction.is_some() && self.silent.is_some() => State::Suspect,
+            _ if self.compaction.is_some() => State::Compacting,
             _ if self.base.is_none() => State::Arming,
-            _ if self.silent => State::Suspect,
+            _ if self.silent.is_some() => State::Suspect,
             _ => State::Protected,
         }
     }
@@ -224,7 +318,30 @@ impl Machine {
 
     /// E_last: последняя готовая и подтверждённая эпоха и её точка.
     pub fn e_last(&self) -> Option<(u64, &PointId)> {
-        self.last.as_ref().map(|(epoch, point)| (*epoch, point))
+        self.last.as_ref().map(|kept| (kept.epoch, &kept.point))
+    }
+
+    /// Открытое окно без гарантии.
+    pub fn compaction(&self) -> Option<Compaction> {
+        self.compaction
+    }
+
+    /// Подтверждённых точек после базовой.
+    pub fn chain(&self) -> u32 {
+        self.chain
+    }
+
+    /// Поколений после полной компактификации.
+    pub fn generations(&self) -> u32 {
+        self.generations
+    }
+
+    /// Точка, готовности которой сейчас ждём.
+    pub fn awaited(&self) -> Option<&PointId> {
+        match &self.step {
+            Step::Ready { point, .. } => Some(point),
+            _ => None,
+        }
     }
 
     /// Когда прислать [`Event::Tick`]; `None` — ждать только событий.
@@ -232,11 +349,16 @@ impl Machine {
         if self.failed {
             return None;
         }
-        let window = match self.step {
+        let step = match self.step {
             Step::Window { until } => Some(until),
+            // Без heartbeat окно стоит, и новое не открывается (A-22).
+            _ if self.silent.is_some() => None,
+            Step::Merge { until } => Some(until),
+            Step::Ready { until, .. } if self.may_compact() => until,
+            Step::Idle if self.idle_counts() => self.idle_at,
             _ => None,
         };
-        [window, self.retry_at, self.remove_at].into_iter().flatten().min()
+        [step, self.retry_at, self.remove_at].into_iter().flatten().min()
     }
 
     /// `now` — монотонное время от любой точки отсчёта.
@@ -274,7 +396,7 @@ impl Machine {
                 if matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
                     self.run = run;
                     // Базовая точка нужна и при пустой очереди; пустая эпоха в цикле закрывается без снимка.
-                    return if held == 0 && self.base.is_some() {
+                    return if held == 0 && self.base.is_some() && self.compaction.is_none() {
                         self.next_epoch(now)
                     } else {
                         self.go(Step::Capture { epoch })
@@ -284,7 +406,8 @@ impl Machine {
             Event::Captured { epoch, point } => {
                 if matches!(self.step, Step::Capture { epoch: e } if e == epoch) {
                     if !self.failed_points.contains(&point) {
-                        return self.go(Step::Ready { epoch, point });
+                        let until = now.checked_add(self.settings.ready);
+                        return self.go(Step::Ready { epoch, point, until });
                     }
                     // Названа уже проваленная точка: снимка нет, а этот вызов закончен — нужен следующий.
                     self.retry_at.get_or_insert(now + self.settings.retry);
@@ -319,19 +442,23 @@ impl Machine {
                     && *e == epoch
                 {
                     let point = point.clone();
-                    self.base.get_or_insert_with(|| point.clone());
-                    let previous = self.last.replace((epoch, point)).map(|(_, p)| p);
-                    return self.go(Step::Release { epoch, previous });
+                    return self.confirm(epoch, point);
                 }
             }
             Event::Released { epoch } | Event::ReleaseRefused { epoch } => {
                 if let Step::Release { epoch: e, previous } = &mut self.step
                     && *e == epoch
                 {
-                    let old = previous.take().filter(|p| Some(p) != self.base.as_ref());
+                    let base = self.base.as_ref().map(|kept| &kept.point);
+                    let old = previous.take().filter(|p| Some(p) != base);
                     let mut actions: Vec<_> = old.map(Action::RemovePoint).into_iter().collect();
                     actions.extend(self.next_epoch(now));
                     return actions;
+                }
+            }
+            Event::Compacted { epoch } => {
+                if matches!(self.step, Step::Compact { upto } if upto == epoch) {
+                    return self.go(Step::Merge { until: now + self.settings.merge });
                 }
             }
             Event::Failed(Action::RemovePoint(point)) => {
@@ -345,12 +472,23 @@ impl Machine {
                     self.retry_at = Some(now + self.settings.retry);
                 }
             }
-            Event::HeartbeatLost => self.silent = true,
+            Event::HeartbeatLost => {
+                self.silent.get_or_insert(now);
+            }
             Event::HeartbeatBack => {
-                // Повторяем только придержанный Release: остальные вызовы уже в пути или ждут срока повтора.
-                if std::mem::replace(&mut self.silent, false) && matches!(self.step, Step::Release { .. }) {
+                let Some(since) = self.silent.take() else { return Vec::new() };
+                // Молчание связи — не простой машины и не медленная точка: оба срока отодвигаются на его длину.
+                let quiet = now.saturating_sub(since);
+                self.idle_at = self.idle_at.map(|at| at.saturating_add(quiet));
+                if let Step::Ready { until, .. } = &mut self.step {
+                    *until = until.map(|at| at.saturating_add(quiet));
+                }
+                // Повторяем только придержанное: Release и шаг окна. Остальные вызовы уже в пути или ждут срока повтора.
+                if matches!(self.step, Step::Release { .. }) || self.compaction.is_some() {
                     self.retry_at = None;
                     return self.call().into_iter().collect();
+                } else if matches!(self.step, Step::Idle) && self.due() {
+                    return self.open(Reason::Epochs);
                 }
             }
             Event::NodeDead => return self.lose_machine(),
@@ -360,8 +498,10 @@ impl Machine {
                     return lost;
                 }
                 // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21).
-                (self.base, self.silent) = (None, false);
-                self.epoch = self.last.as_ref().map_or(self.epoch, |(epoch, _)| *epoch);
+                (self.base, self.silent) = (None, None);
+                if let Some(kept) = &self.last {
+                    (self.epoch, self.depth) = (kept.epoch, kept.depth);
+                }
                 return self.seal();
             }
             Event::RestoredLost if matches!(self.step, Step::Restore) => return self.lose_machine(),
@@ -375,7 +515,7 @@ impl Machine {
     fn awaits(&self, epoch: u64, point: &PointId) -> bool {
         match &self.step {
             Step::Capture { epoch: e } => *e == epoch,
-            Step::Ready { epoch: e, point: p } => *e == epoch && p == point,
+            Step::Ready { epoch: e, point: p, .. } => *e == epoch && p == point,
             _ => false,
         }
     }
@@ -394,20 +534,116 @@ impl Machine {
             return Vec::new();
         }
         self.term += 1;
+        (self.compaction, self.chain, self.stuck) = (None, 0, 0);
         self.go(Step::Fence)
     }
 
-    /// Вызов текущего шага. В SUSPECT вызова Release нет.
+    /// Точка этой эпохи готова, и машина та же: она E_last. Первая без базовой — базовая, в окне она закрывает его.
+    fn confirm(&mut self, epoch: u64, point: PointId) -> Vec<Action> {
+        self.depth = self.depth.saturating_add(1);
+        self.stuck = 0;
+        let kept = Kept { epoch, point, depth: self.depth };
+        let closing = self.compaction.take();
+        let mut actions = Vec::new();
+        if let Some(window) = closing {
+            self.generations = if window.kind == Kind::Full { 0 } else { self.generations + 1 };
+            // Удаление старой базовой уходит вместе с Release и его не ждёт: новая уже подтверждена.
+            actions.extend(self.base.take().map(|old| Action::RemovePoint(old.point)));
+            self.last = None;
+        }
+        if self.base.is_none() {
+            (self.base, self.chain) = (Some(kept.clone()), 0);
+        } else {
+            self.chain += 1;
+        }
+        let previous = self.last.replace(kept).map(|old| old.point);
+        actions.extend(self.go(Step::Release { epoch, previous }));
+        actions
+    }
+
+    /// Окно есть из чего открыть. Без базовой точки и вне окна удалять нечего, а E_last старой машины трогать нельзя.
+    fn may_compact(&self) -> bool {
+        self.base.is_some() || self.compaction.is_some()
+    }
+
+    /// Набралось ли в поколении столько точек, чтобы простой его кончил. Пустое не кончает никогда.
+    fn idle_counts(&self) -> bool {
+        self.chain >= self.settings.idle_from.max(1)
+    }
+
+    /// Поколение кончилось: по эпохам или по слоям — после failover на следующей машине нужен ещё один.
+    fn due(&self) -> bool {
+        self.chain >= self.settings.generation || self.depth.saturating_add(2) >= self.settings.layers
+    }
+
+    /// Полное окно — по счёту поколений или когда следующему поколению над новой базовой не хватит слоёв.
+    fn kind(&self, reason: Reason) -> Kind {
+        let Some(base) = &self.base else { return Kind::Full };
+        let worn = match reason {
+            Reason::Epochs => self.settings.full_every,
+            Reason::Idle => self.settings.full_idle,
+        };
+        let next = base.depth.saturating_add(2).saturating_add(self.settings.generation);
+        let full = self.generations + 1 >= worn || next >= self.settings.layers;
+        if full { Kind::Full } else { Kind::Generation }
+    }
+
+    fn open(&mut self, reason: Reason) -> Vec<Action> {
+        let kind = self.kind(reason);
+        self.compaction = Some(Compaction { kind, reason });
+        self.compact()
+    }
+
+    /// Начинает окно с удаления точек. E_last отступает к базовой, а в полном окне её нет.
+    fn compact(&mut self) -> Vec<Action> {
+        if self.compaction.is_some_and(|window| window.kind == Kind::Full) {
+            (self.base, self.last) = (None, None);
+        } else {
+            self.last.clone_from(&self.base);
+        }
+        self.chain = 0;
+        self.go(Step::Compact { upto: self.epoch })
+    }
+
+    /// Точка не готова за срок: окно, а вторая подряд — полное.
+    fn overdue(&mut self) -> Vec<Action> {
+        self.stuck += 1;
+        match &mut self.compaction {
+            Some(window) => {
+                if self.stuck >= 2 {
+                    window.kind = Kind::Full;
+                }
+                self.compact()
+            }
+            None => self.open(Reason::Epochs),
+        }
+    }
+
+    /// Выдержка на слияние вышла: всё выше базовой точки теперь один слой, если воркеру было что сливать.
+    fn merged(&mut self) -> Vec<Action> {
+        if self.depth >= LONGEST {
+            self.depth = self.base.as_ref().map_or(0, |base| base.depth) + 1;
+        }
+        self.seal()
+    }
+
+    /// Вызов текущего шага. В SUSPECT нет вызова Release и новых шагов окна.
     fn call(&self) -> Option<Action> {
         let term = self.term;
         match self.step {
+            _ if self.silent.is_some() && self.compaction.is_some() => None,
+            Step::Compact { upto } => {
+                Some(Action::Compact { keep: self.base.as_ref().map(|base| base.point.clone()), upto })
+            }
             Step::Prepare => Some(Action::Prepare),
             Step::Seal { epoch } => Some(Action::Seal { term, epoch }),
             Step::Capture { epoch } => Some(Action::Capture { term, epoch }),
             Step::Confirm { epoch, .. } => Some(Action::Status { epoch }),
-            Step::Release { epoch, .. } if !self.silent => Some(Action::Release { term, epoch, run: self.run.clone() }),
-            Step::Fence => self.last.clone().map(|(epoch, point)| Action::Fence { term, epoch, point }),
-            Step::Restore => self.last.clone().map(|(epoch, point)| Action::Restore { term, epoch, point }),
+            Step::Release { epoch, .. } if self.silent.is_none() => {
+                Some(Action::Release { term, epoch, run: self.run.clone() })
+            }
+            Step::Fence => self.last.clone().map(|Kept { epoch, point, .. }| Action::Fence { term, epoch, point }),
+            Step::Restore => self.last.clone().map(|Kept { epoch, point, .. }| Action::Restore { term, epoch, point }),
             _ => None,
         }
     }
@@ -426,6 +662,10 @@ impl Machine {
     }
 
     fn next_epoch(&mut self, now: Duration) -> Vec<Action> {
+        if self.silent.is_none() && self.due() {
+            return self.open(Reason::Epochs);
+        }
+        self.idle_at = now.checked_add(self.settings.idle);
         match self.dirty.take().map(|first| first + self.settings.window) {
             Some(until) if until <= now => self.seal(),
             Some(until) => self.go(Step::Window { until }),
@@ -439,8 +679,22 @@ impl Machine {
             self.remove_at = None;
             actions.extend(self.removals.drain(..).map(Action::RemovePoint));
         }
-        if matches!(self.step, Step::Window { until } if until <= now) {
+        let past = |at: Duration| at <= now;
+        if matches!(self.step, Step::Window { until } if past(until)) {
             actions.extend(self.seal());
+        } else if matches!(self.step, Step::Merge { until } if past(until)) && self.silent.is_none() {
+            actions.extend(self.merged());
+        } else if matches!(self.step, Step::Ready { until: Some(until), .. } if past(until))
+            && self.silent.is_none()
+            && self.may_compact()
+        {
+            actions.extend(self.overdue());
+        } else if matches!(self.step, Step::Idle)
+            && self.idle_counts()
+            && self.silent.is_none()
+            && self.idle_at.is_some_and(past)
+        {
+            actions.extend(self.open(Reason::Idle));
         } else if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
             actions.extend(self.call());

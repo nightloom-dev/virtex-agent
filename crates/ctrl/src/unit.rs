@@ -13,12 +13,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tonic::{Code, Status};
-use virtax::{DiskId, Kind, Phase, Point, PointState};
+use virtax::{DiskId, Phase, Point, PointState};
 
 use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Cloud, Failure, Mark};
 use crate::fleet::{Common, Place, lock};
-use crate::machine::{Action, Event, Machine, PointId, State};
+use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State};
 use crate::recover::{Raised, Recovery};
 
 /// Куда ответить на `Protect`.
@@ -148,8 +148,8 @@ struct Runner {
     boot_id: Option<String>,
     worker: String,
     trace: Trace,
-    /// Подтверждённых точек после базовой.
-    chain: u32,
+    /// Вид окна, открытого в журнале: закрывают тем же.
+    opened: Option<proto::WindowKind>,
     polling: bool,
 }
 
@@ -184,7 +184,7 @@ pub(crate) async fn run(
         boot_id: None,
         worker: String::new(),
         trace: Trace::default(),
-        chain: 0,
+        opened: None,
         polling: false,
     };
     runner.changed(proto::State::Unspecified, "protect");
@@ -324,6 +324,7 @@ impl Runner {
                 self.apply(Event::NodeDead, &why);
             }
             Done::Machine(_, Some(now)) => {
+                self.waiting(now.waiting.as_deref());
                 if let Some(worker) = now.on {
                     self.settle(worker.to_string());
                 }
@@ -513,33 +514,38 @@ impl Runner {
         let released = matches!(event, Event::Released { epoch } if epoch == self.trace.epoch);
         let closed = matches!(event, Event::Released { .. } | Event::ReleaseRefused { .. });
         let state = self.state();
+        let status = matches!(event, Event::Status { .. });
         let confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
+        // До события: выпуск последней эпохи поколения открывает окно и обнуляет счёт.
+        let chain = self.machine.chain();
+        let window = self.machine.compaction();
+        let ticked = matches!(event, Event::Tick);
+        let awaited = self.machine.awaited().cloned();
         let actions = self.machine.handle(self.began.elapsed(), event);
+        // `Tick` уводит автомат от ожидаемой точки только по сроку (A-36).
+        if let Some(point) = awaited.filter(|_| ticked && self.machine.awaited().is_none()) {
+            self.point_failed(self.trace.epoch, &point, "не готова за срок".to_owned());
+        }
         let now_confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
-        if now_confirmed != confirmed {
-            // В ARMING подтверждённая точка — базовая, и после failover тоже.
-            self.chain = if state == proto::State::Arming { 0 } else { self.chain + 1 };
-            if let Some((epoch, point)) = self.machine.e_last() {
-                self.common.journal.update(&self.unit, |unit, counters| {
-                    (unit.epoch, unit.chain) = (epoch, self.chain);
-                    unit.point.clone_from(&point.0);
-                    counters.epochs += 1;
-                });
-            }
+        let new_point = status && now_confirmed != confirmed;
+        if new_point {
+            self.confirmed();
         }
         // Второй ответ на повторённый Release эпоху не закрывает: `since` уже снят.
         if released && self.trace.release.since.take().is_some() {
-            self.epoch_done();
+            self.epoch_done(chain);
         }
         // Базовая точка новой машины выпущена.
-        if closed && self.chain == 0 && self.state() != proto::State::Arming {
+        if closed && chain == 0 && self.state() != proto::State::Arming {
             self.clean();
         }
+        self.windows(window, new_point);
         if self.state() != state {
             let why = match why {
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
                 _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
                 _ if self.state() == proto::State::Restoring => "старая машина удалена".to_owned(),
+                _ if self.state() == proto::State::Compacting && why.is_empty() => "окно компактификации".to_owned(),
                 _ if rebooted => "машина перезагрузилась: другой boot_id".to_owned(),
                 "" => "базовая точка подтверждена".to_owned(),
                 why => why.to_owned(),
@@ -551,6 +557,67 @@ impl Runner {
         }
         for action in actions {
             self.act(action);
+        }
+    }
+
+    /// Подтверждена новая E_last.
+    fn confirmed(&self) {
+        let Some((epoch, point)) = self.machine.e_last() else { return };
+        self.alarms.set(Cause::Capture, None);
+        self.alarms.set(Cause::Full, None);
+        self.common.journal.update(&self.unit, |unit, counters| {
+            (unit.epoch, unit.chain) = (epoch, self.machine.chain());
+            unit.point.clone_from(&point.0);
+            counters.epochs += 1;
+        });
+    }
+
+    /// Пишет начало и конец окна (ADR-0014): открытие — до удаления первой точки, закрытие — когда новая базовая
+    /// подтверждена. `before` — окно до события.
+    fn windows(&mut self, before: Option<Compaction>, new_point: bool) {
+        let window = self.machine.compaction();
+        let e_last = self.machine.e_last().map(|(epoch, point)| (epoch, point.0.clone()));
+        let (base_epoch, point) = e_last.unwrap_or_default();
+        match (window, self.opened) {
+            (Some(window), None) => {
+                let kind = wire(window.kind);
+                self.opened = Some(kind);
+                let reason = match window.reason {
+                    Reason::Epochs => proto::WindowReason::Epochs,
+                    Reason::Idle => proto::WindowReason::Idle,
+                };
+                let told = proto::WindowOpened { kind: kind.into(), reason: reason.into(), base_epoch };
+                self.tell(What::WindowOpened(told));
+                self.common.journal.update(&self.unit, |unit, _| {
+                    (unit.chain, unit.epoch, unit.point) = (0, base_epoch, point);
+                });
+            }
+            // Вид в журнале уже не сменить: `WindowClosed` обязан назвать тот же. Правду говорят `Status` и тревога.
+            (Some(now), Some(_)) if before.is_some_and(|before| before.kind != now.kind) => {
+                let text = "окно поколения стало полной компактификацией: отказ теряет память".to_owned();
+                self.alarms.set(Cause::Full, Some(text));
+                self.common.journal.update(&self.unit, |unit, _| {
+                    (unit.epoch, unit.point) = (base_epoch, point);
+                    if let Some(open) = &mut unit.window {
+                        open.kind = wire(now.kind).into();
+                    }
+                });
+            }
+            (None, Some(kind)) if new_point => {
+                self.opened = None;
+                self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
+                let generations = self.machine.generations();
+                self.common.journal.update(&self.unit, |unit, _| unit.generation = generations);
+            }
+            _ => {}
+        }
+    }
+
+    /// Кластер говорит, почему ждёт: текст о нашей точке — в тревогу. Решает всё равно срок (A-36).
+    fn waiting(&self, waiting: Option<&str>) {
+        let Some(point) = self.machine.awaited() else { return };
+        if let Some(why) = waiting.filter(|why| why.contains(&point.0)) {
+            self.alarms.set(Cause::Capture, Some(why.to_owned()));
         }
     }
 
@@ -594,7 +661,7 @@ impl Runner {
         self.tell(What::State(proto::StateChanged { from: from.into(), to: to.into(), why: why.to_owned() }));
     }
 
-    fn epoch_done(&self) {
+    fn epoch_done(&self, chain: u32) {
         let trace = &self.trace;
         self.tell(What::Epoch(proto::EpochDone {
             term: self.term,
@@ -605,8 +672,8 @@ impl Runner {
             ready_us: trace.ready.us(),
             confirm_us: trace.confirm.us(),
             release_us: trace.release.us(),
-            chain: self.chain,
-            base: self.chain == 0,
+            chain,
+            base: chain == 0,
         }));
     }
 
@@ -618,13 +685,18 @@ impl Runner {
             match point.state {
                 PointState::Ready => self.apply(Event::PointReady { epoch, point: id }, ""),
                 PointState::Failed { why } => {
-                    if epoch == self.trace.epoch && self.trace.failed.insert(id.0.clone()) {
-                        self.tell(What::PointFailed(proto::PointFailed { epoch, point: id.0.clone(), why }));
-                    }
+                    self.point_failed(epoch, &id, why);
                     self.apply(Event::PointFailed { epoch, point: id }, "");
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Пишет проваленную точку текущей эпохи — один раз, от кластера она или по сроку.
+    fn point_failed(&mut self, epoch: u64, point: &PointId, why: String) {
+        if epoch == self.trace.epoch && self.trace.failed.insert(point.0.clone()) {
+            self.tell(What::PointFailed(proto::PointFailed { epoch, point: point.0.clone(), why }));
         }
     }
 
@@ -689,7 +761,11 @@ impl Runner {
             Action::Capture { .. } => trace.capture.begin(),
             Action::Status { .. } => trace.confirm.begin(),
             Action::Release { .. } => trace.release.begin(),
-            Action::Prepare | Action::RemovePoint(_) | Action::Fence { .. } | Action::Restore { .. } => {}
+            Action::Prepare
+            | Action::RemovePoint(_)
+            | Action::Compact { .. }
+            | Action::Fence { .. }
+            | Action::Restore { .. } => {}
         }
         let (common, id, worker) = (self.common.clone(), self.id.clone(), self.worker.clone());
         let boot_id = self.boot_id.clone().unwrap_or_default();
@@ -757,12 +833,35 @@ async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, actio
             // Удачное удаление автомату не нужно: `Tick` ничего не меняет раньше срока.
             removed.map(|()| Done::Event(Event::Tick))
         }
+        Action::Compact { keep, upto } => {
+            let removed = remove_all(common, id, keep.as_ref(), *upto).await;
+            removed.map(|()| Done::Event(Event::Compacted { epoch: *upto }))
+        }
         Action::Prepare | Action::Fence { .. } | Action::Restore { .. } => unreachable!("не отдельный вызов"),
     };
     done.unwrap_or_else(|why| {
         tracing::warn!(machine = id, ?action, ?why, "действие не вышло");
         Done::Event(Event::Failed(action))
     })
+}
+
+/// Все точки машины, кроме `keep` и снятых после эпохи `upto`.
+async fn remove_all(common: &Common, id: &str, keep: Option<&PointId>, upto: u64) -> Result<(), Failure> {
+    let limit = common.settings.cloud_timeout;
+    for point in within(limit, common.cloud.points(id)).await? {
+        let kept = keep.is_some_and(|keep| keep.0 == point.id.to_string());
+        if !kept && Mark::read(&point.labels).is_none_or(|mark| mark.epoch <= upto) {
+            within(limit, common.cloud.remove_point(point.id.as_ref())).await?;
+        }
+    }
+    Ok(())
+}
+
+fn wire(kind: Kind) -> proto::WindowKind {
+    match kind {
+        Kind::Generation => proto::WindowKind::Generation,
+        Kind::Full => proto::WindowKind::Full,
+    }
 }
 
 fn said(status: Status) -> Failure {
@@ -801,7 +900,7 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Arme
     let refused = |why: String| Err(Failure::Refused(why));
     let cloud = &common.cloud;
     let Some(machine) = cloud.machine(id).await? else { return Ok(None) };
-    if machine.shape.kind != Kind::Oci {
+    if machine.shape.kind != virtax::Kind::Oci {
         return refused("машина не oci: агенту в ней не жить".to_owned());
     }
     let (Phase::Running, Some(worker)) = (machine.phase, &machine.on) else {

@@ -2,10 +2,11 @@
 //! тайм-аута, повторы и перестановки событий, падения агента, перезагрузка машины, смерть узла. После потери машины мир
 //! становится снимком `E_last`, а старые вызовы ещё в пути. Проверяется обещание целиком: всё, что вышло наружу, есть в
 //! `E_last` той же загрузки, `Release` прошлого поколения не выдаётся, а когда сбои кончились, автомат ничего не держит.
+//! Поколения короткие, чтобы окна компактификации случались часто: внутри окна гарантии нет и `Release` не выдаётся.
 
 use std::time::Duration;
 
-use lazarus_ctrl::machine::{Action, Event, Machine, PointId, Settings, State};
+use lazarus_ctrl::machine::{Action, Event, Kind, Machine, PointId, Settings, State};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kept {
@@ -49,7 +50,7 @@ enum Item {
     Kept(usize),
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Copy)]
 struct Seen {
     releases: u32,
     refused: u32,
@@ -62,6 +63,9 @@ struct Seen {
     /// Поднятая машина до ответа агента перезагрузилась или остановилась.
     rebooted_raised: u32,
     lost_raised: u32,
+    generation_windows: u32,
+    full_windows: u32,
+    lost_in_window: u32,
 }
 
 struct World {
@@ -91,7 +95,20 @@ impl World {
     fn new(seed: u64) -> Self {
         Self {
             rng: fastrand::Rng::with_seed(seed),
-            machine: Machine::new(Settings::default(), 7),
+            machine: Machine::new(
+                Settings {
+                    generation: 3,
+                    layers: 20,
+                    full_every: 4,
+                    full_idle: 3,
+                    idle: Duration::from_millis(60),
+                    idle_from: 2,
+                    merge: Duration::from_millis(10),
+                    ready: Duration::from_millis(200),
+                    ..Settings::default()
+                },
+                7,
+            ),
             now: 0,
             way: Vec::new(),
             faults: true,
@@ -136,8 +153,21 @@ impl World {
     }
 
     /// Событие — автомату, его действия — в путь: часть вызовов не уложится в тайм-аут, но исполнится потом.
-    fn feed(&mut self, event: Event) {
+    fn feed(&mut self, event: Event, seen: &mut Seen) {
+        let before = self.machine.compaction().map(|window| window.kind);
         let actions = self.machine.handle(Duration::from_millis(self.now), event);
+        match (before, self.machine.compaction().map(|window| window.kind)) {
+            (None, Some(Kind::Generation)) => seen.generation_windows += 1,
+            (None | Some(Kind::Generation), Some(Kind::Full)) => seen.full_windows += 1,
+            // Отказ внутри окна поколения: выпущенное после базовой точки теряется вместе с машиной (SPEC §4.4).
+            (Some(_), None) if self.failing() => {
+                seen.lost_in_window += 1;
+                let last = self.machine.e_last().map(|(_, point)| point.clone());
+                let base = self.points.iter().find(|p| Some(&p.id) == last.as_ref()).expect("базовая точка есть");
+                self.out = self.out.map(|(_, upto)| (base.memory.boot, upto.min(base.packets)));
+            }
+            _ => {}
+        }
         self.check();
         let term = self.machine.term();
         for action in actions {
@@ -146,6 +176,7 @@ impl World {
             }
             if let Action::Release { term: asked, .. } = action {
                 assert_eq!(asked, term, "Release со старым term");
+                assert_eq!(self.machine.compaction(), None, "Release внутри окна");
             }
             assert!(!(self.silent && matches!(action, Action::Release { .. })), "Release без heartbeat");
             let late = self.chance(25);
@@ -162,6 +193,10 @@ impl World {
     /// Воркер может умереть в любой момент, поэтому всё, что уже вышло, всегда есть в `E_last`.
     fn check(&self) {
         let Some((boot, upto)) = self.out else { return };
+        // Внутри окна обещания нет.
+        if self.machine.compaction().is_some() {
+            return;
+        }
         let last = self.machine.e_last().map(|(_, point)| point);
         let point = self.points.iter().find(|p| Some(&p.id) == last).expect("наружу вышло, а E_last нет");
         assert!(
@@ -177,7 +212,7 @@ impl World {
         match item {
             Item::Event(term, event) => {
                 if !self.machine.stale(term, &event) {
-                    self.feed(event);
+                    self.feed(event, seen);
                 }
             }
             Item::Call { term, action, answered } => {
@@ -210,6 +245,17 @@ impl World {
         if let Action::RemovePoint(id) = &action {
             self.points.iter_mut().filter(|p| p.id == *id).for_each(|p| p.state = Kept::Removed);
             return None;
+        }
+        if let Action::Compact { keep, upto } = &action {
+            // Исполняется и опоздавший: снятое после окна он не трогает.
+            for point in self.points.iter_mut().filter(|p| p.term <= term && p.epoch <= *upto) {
+                if keep.as_ref() != Some(&point.id) {
+                    point.state = Kept::Removed;
+                }
+            }
+            let last = self.machine.e_last().map(|(_, point)| point);
+            assert!(self.points.iter().all(|p| Some(&p.id) != last || p.state != Kept::Removed), "удалили E_last");
+            return (!past).then_some(Event::Compacted { epoch: *upto });
         }
         if past && !to_agent || to_agent && (self.dead || self.removed) {
             return None;
@@ -327,12 +373,12 @@ impl World {
                 }
                 Event::Restored { boot_id: self.boot_id() }
             }
-            Action::RemovePoint(_) => unreachable!("разобран выше"),
+            Action::RemovePoint(_) | Action::Compact { .. } => unreachable!("разобраны выше"),
         })
     }
 
     /// Сбой или событие, которых автомат не вызывал.
-    fn happen(&mut self) {
+    fn happen(&mut self, seen: &mut Seen) {
         match self.rng.u32(0..2000) {
             0..1000 if !self.dead && !self.removed => {
                 let first = !self.unsealed();
@@ -343,28 +389,28 @@ impl World {
             }
             1000..1200 => {
                 self.silent = !self.failing();
-                self.feed(Event::HeartbeatLost);
+                self.feed(Event::HeartbeatLost, seen);
             }
             1200..1600 => {
                 self.silent = false;
-                self.feed(Event::HeartbeatBack);
+                self.feed(Event::HeartbeatBack, seen);
             }
             1600..1700 if !self.dead && !self.removed => self.restart_agent(),
             1700 if !self.dead && !self.removed => self.reboot(),
             1701..1704 => {
                 // Второй воркер во время failover мир не роняет: автомату это ничего не говорит.
                 self.dead |= !self.failing();
-                self.feed(Event::NodeDead);
+                self.feed(Event::NodeDead, seen);
             }
             _ => {}
         }
     }
 
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self, seen: &mut Seen) -> bool {
         let due = self.machine.deadline();
         if let Some(at) = due {
             self.now = self.now.max(at.as_millis() as u64);
-            self.feed(Event::Tick);
+            self.feed(Event::Tick, seen);
         }
         due.is_some()
     }
@@ -373,9 +419,9 @@ impl World {
         for _ in 0..600 {
             self.now += self.rng.u64(0..10);
             match self.rng.u32(0..10) {
-                0..3 => self.happen(),
-                3 => drop(self.tick()),
-                _ if self.way.is_empty() => drop(self.tick()),
+                0..3 => self.happen(seen),
+                3 => drop(self.tick(seen)),
+                _ if self.way.is_empty() => drop(self.tick(seen)),
                 _ => {
                     let at = self.rng.usize(..self.way.len());
                     let again = matches!(self.way[at], Item::Event(..)) && self.chance(12);
@@ -386,17 +432,17 @@ impl World {
         }
         // Сбоев больше нет: всё доставляется, агент повторяет Dirty, пока есть незапечатанное.
         (self.faults, self.silent) = (false, false);
-        self.feed(Event::HeartbeatBack);
+        self.feed(Event::HeartbeatBack, seen);
         for _ in 0..5000 {
             if !self.way.is_empty() {
                 let at = self.rng.usize(..self.way.len());
                 let item = self.way.swap_remove(at);
                 self.deliver(item, seen);
-            } else if !self.tick() {
+            } else if !self.tick(seen) {
                 if self.machine.state() == State::Failed || !self.unsealed() {
                     break;
                 }
-                self.feed(Event::Dirty { boot_id: self.boot_id() });
+                self.feed(Event::Dirty { boot_id: self.boot_id() }, seen);
             }
         }
         match self.machine.state() {
@@ -417,7 +463,11 @@ fn released_output_is_always_in_the_last_point() {
         let mut world = World::new(seed);
         world.live(&mut seen);
     }
-    let Seen { releases, refused, late_seals, restored, again, promoted, aborted, rebooted_raised, lost_raised } = seen;
+    let Seen {
+        releases, refused, late_seals, restored, again, promoted, aborted, rebooted_raised, lost_raised, ..
+    } = seen;
+    let Seen { generation_windows, full_windows, lost_in_window, .. } = seen;
+    assert!(generation_windows > 500 && full_windows > 100 && lost_in_window > 20, "окна не испытаны: {seen:?}");
     assert!(releases > 20_000 && refused > 500 && late_seals > 100, "тест пустой: {seen:?}");
     assert!(restored > 500 && again > 10 && promoted > 100 && aborted > 20, "failover не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
