@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use lazarus_bench::history::{Op, Outcome, Record};
-use lazarus_bench::summary::{Client, Closed, Group, Summary, percentile};
+use lazarus_bench::summary::{Client, Closed, Group, Refused, Summary, percentile};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -78,6 +78,30 @@ impl History {
         self.file.lock().expect("история").write_all(&line)
     }
 
+    /// Конец операции клиента: строка истории, счёт в сводку и обрыв, если `broken` называет причину. `true` — по этому
+    /// соединению клиенту больше делать нечего.
+    pub fn done(
+        &self,
+        me: &mut Client,
+        op: Op,
+        key: &str,
+        at: At,
+        outcome: Outcome,
+        broken: Option<String>,
+    ) -> io::Result<bool> {
+        let write = matches!(op, Op::Write(_) | Op::Append(_));
+        self.write(me.client, 1, op, key, at.call_us, outcome)?;
+        if outcome == Outcome::Ok {
+            me.acked += u64::from(write);
+            me.latencies.push(at.took_us);
+        }
+        let dropped = broken.is_some();
+        if let Some(why) = broken {
+            self.close(me, why)?;
+        }
+        Ok(dropped || outcome == Outcome::Unknown)
+    }
+
     /// Обрыв — событие в истории и в сводке.
     pub fn close(&self, me: &mut Client, why: String) -> io::Result<()> {
         let at_us = self.now();
@@ -113,6 +137,12 @@ pub async fn pause<T>(broken: impl Future<Output = T>, stop: &watch::Receiver<bo
 pub struct Waited<T> {
     /// `None` — не дождались.
     pub reply: Option<T>,
+    pub at: At,
+}
+
+/// Когда послана команда и сколько ждали ответа.
+#[derive(Clone, Copy)]
+pub struct At {
     pub call_us: i64,
     pub took_us: i64,
 }
@@ -131,7 +161,7 @@ pub async fn wait_reply<T>(
     };
     let took_us = history.now() - call_us;
     me.longest_us = me.longest_us.max(took_us);
-    Waited { reply, call_us, took_us }
+    Waited { reply, at: At { call_us, took_us } }
 }
 
 /// SIGTERM и SIGINT. Заводить до первой операции: bash запускает фоновые команды с игнорируемым SIGINT.
@@ -224,6 +254,14 @@ where
     let (done, seconds) = drive(tasks, stop, live.seconds, signals).await?;
     clients.extend(done);
     Ok(Summary { capped_refused, ..summary(clients, seconds) })
+}
+
+/// Дописывает в сводку то, что известно после сверки, и печатает её.
+pub fn print(mut summary: Summary, unread: usize, refused: &Mutex<Refused>) -> Result<()> {
+    summary.unread = unread;
+    summary.refused = std::mem::take(&mut *refused.lock().expect("отказы сервера"));
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
 }
 
 /// Сводка по клиентам; поля, которые у нагрузки свои, она дописывает сама.

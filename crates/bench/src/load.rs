@@ -91,8 +91,7 @@ impl Load {
             let key = if write { self.new_key(me.client) } else { self.pick_key(me.client) };
             let value = payload(&key, bytes);
             let command: &[&[u8]] = if write { &[b"SET", key.as_bytes(), &value] } else { &[b"GET", key.as_bytes()] };
-            let Waited { reply, call_us: call, took_us: waited } =
-                run::wait_reply(&self.history, &mut me, &stop, conn.call(command)).await;
+            let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, conn.call(command)).await;
             let (op, outcome, broken) = match reply {
                 Some(Ok(Reply::Status)) if write => (Op::Write(key.clone()), Outcome::Ok, None),
                 Some(Ok(Reply::Bulk(data))) if !write => (seen(&key, bytes, data), Outcome::Ok, None),
@@ -109,16 +108,7 @@ impl Load {
                     }
                 }
             };
-            self.history.write(me.client, 1, op, &key, call, outcome)?;
-            if outcome == Outcome::Ok {
-                me.acked += u64::from(write);
-                me.latencies.push(waited);
-            }
-            if let Some(why) = broken {
-                self.history.close(&mut me, why)?;
-                break;
-            }
-            if outcome == Outcome::Unknown {
+            if self.history.done(&mut me, op, &key, at, outcome, broken)? {
                 break;
             }
             // За записью с вероятностью 1/2 идёт чтение.
@@ -184,7 +174,7 @@ pub async fn run(args: Args) -> Result<()> {
     let load = Arc::new(Load { args, history, keys, refused: Mutex::default() });
 
     let live = &load.args.live;
-    let mut summary = run::launch(
+    let summary = run::launch(
         &load.history,
         live,
         signals,
@@ -201,10 +191,8 @@ pub async fn run(args: Args) -> Result<()> {
     .await?;
 
     let keys: Vec<String> = (0..load.keys.len()).flat_map(|w| std::mem::take(&mut *load.keys_of(w))).collect();
-    summary.unread = load.read_back(live.reader(), &keys).await.context("итоговая сверка")?;
-    summary.refused = std::mem::take(&mut *load.refused.lock().expect("отказы сервера"));
-    println!("{}", serde_json::to_string(&summary)?);
-    Ok(())
+    let unread = load.read_back(live.reader(), &keys).await.context("итоговая сверка")?;
+    run::print(summary, unread, &load.refused)
 }
 
 #[cfg(test)]
