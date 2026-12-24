@@ -33,7 +33,7 @@ layout() { cat "$LAB/layout" 2>/dev/null || die "стенда нет: снача
 nodes() { if [[ $(layout) == single ]]; then echo control; else echo control worker1 worker2; fi; }
 known() { [[ " $(nodes) " == *" $1 "* ]] || die "узла '$1' на стенде нет: $(nodes)"; }
 
-# Последнее число адреса. У control ещё два: ingress и публичный, их вешает virtax и up.
+# Последнее число адреса. У control в кластере ещё два: .11 — ingress, .100 — публичный.
 octet() {
     case $1 in
         control) echo 10 ;;
@@ -147,7 +147,7 @@ make_node() {
     [[ $node == control ]] && size=${LAB_DISK:-500G}   # здесь файл пула; место занимает только записанное
     qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$dir/disk.qcow2.part" "$size"
     addresses="$(at "$node")/24"
-    [[ $node == control && $(layout) == cluster ]] && addresses+=", $NET.11/24"   # у ingress на том же сервере свой адрес
+    [[ $node == control && $(layout) == cluster ]] && addresses+=", $NET.11/24, $NET.100/24"
     {
         cat <<X
 #cloud-config
@@ -287,7 +287,7 @@ cmd_env() {
     if [[ $(layout) == single ]]; then
         printf 'export LAZARUS_PUBLIC_ADDRESS=%s LAZARUS_POOL_SIZE=300GiB\n' "$(at control)"
     else
-        printf 'export LAZARUS_INGRESS_AT=%s LAZARUS_PUBLIC_ADDRESS=%s\n' "$NET.11" "$NET.100"
+        printf 'export LAZARUS_INGRESS_AT=%s LAZARUS_INGRESS_IF=lan0 LAZARUS_PUBLIC_ADDRESS=%s\n' "$NET.11" "$NET.100"
         printf 'export LAZARUS_WORKER1_HOST_ID=%s LAZARUS_WORKER2_HOST_ID=%s\n' \
             9927973b-576a-4b2a-a9dc-46476fbd21e1 4b1f0c2e-8d7a-4e95-b3c6-1a2d9e8f7c60
         printf 'export LAZARUS_NVME_PATH=%s:4420 LAZARUS_NVME_SUBSYSTEM=%s LAZARUS_NVME_NGUID=%s\n' "$(at control)" "$NQN" "$NGUID"
