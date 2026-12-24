@@ -138,7 +138,8 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 
 - **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
   dies inside a full compaction (one window in twelve), the whole memory of the machine is lost.
-- **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most.
+- **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits for
+  several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
 - **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
   Inbound connections through a public port survive.
 - **Clients without keepalive** may hang after a failover if they were waiting for a reply that had been released.
