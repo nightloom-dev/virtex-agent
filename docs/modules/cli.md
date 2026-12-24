@@ -12,6 +12,13 @@
 
 - P0: `lazarus protect <машина> --standby <воркер>`, `lazarus status`, `lazarus events` (A-11).
 - Контроллер — из окружения: `LAZARUS_CTRL`, `LAZARUS_TOKEN`, `LAZARUS_CA` (ADR-0014).
+- Флаги `--ctrl`, `--ca`, `--token` перекрывают окружение. `LAZARUS_CTRL` — `адрес:порт` без схемы.
+- `protect` ждёт `PROTECTED` (`--timeout`, по умолчанию 300 с — догадка); отказ — причина в stderr, код 1.
+- `status [машина] [--watch]` — таблица; `--watch` обновляет её на месте каждые 500 мс, при обрыве связи оставляет
+  прошлую с пометкой.
+- Машинный вывод: `status --json` (`UnitsAnswer`), `protect --json` (`ProtectAnswer`), `events [--after N] [--follow]
+  [--run R]` — строка JSON на событие. Имена и порядок полей — как в proto, нули и пустые строки на месте,
+  `window` без окна — `null`, вариант `what` — ключ по имени поля, перечисления без приставки типа.
 - Если останется время: `lazarus chaos kill-worker`, `lazarus bench` — обёртки над `just chaos` и `just bench`.
 - P1: дашборд, терминальный или простой web.
 
