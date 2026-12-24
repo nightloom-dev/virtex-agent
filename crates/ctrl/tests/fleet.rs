@@ -2,6 +2,7 @@
 //! передаёт команды агенту через `Inside/Call`.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ const HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
 struct Wrapped {
     real: Virtax,
     hangs: Arc<Mutex<Option<String>>>,
+    /// Следующий `Capture` ответит проваленной точкой.
+    breaks: Arc<AtomicBool>,
     inject: Arc<Mutex<Option<mpsc::Sender<CloudEvent>>>>,
 }
 
@@ -57,7 +60,11 @@ impl Cloud for Wrapped {
         if self.hangs.lock().unwrap().as_deref() == Some(machine) {
             std::future::pending::<()>().await;
         }
-        self.real.capture(machine, mark).await
+        let mut point = self.real.capture(machine, mark).await?;
+        if self.breaks.swap(false, Ordering::SeqCst) {
+            point.state = PointState::Failed { why: "пул полон".into() };
+        }
+        Ok(point)
     }
 
     async fn remove_point(&self, point: &str) -> Result<(), Failure> {
@@ -127,7 +134,12 @@ async fn rig(settings: Settings) -> Rig {
     let fake = Fake::start_free().await.expect("свободный адрес");
     let key = "secret".parse::<virtax::ApiKey>().expect("ключ");
     let client = Client::connect(&fake.ip().to_string().parse().expect("адрес API"), key).await.expect("клиент");
-    let cloud = Wrapped { real: Virtax::new(client.clone()), hangs: Arc::default(), inject: Arc::default() };
+    let cloud = Wrapped {
+        real: Virtax::new(client.clone()),
+        hangs: Arc::default(),
+        breaks: Arc::default(),
+        inject: Arc::default(),
+    };
     let (link, fleet, seen) = fleet_of(&cloud, settings);
     let (releases, fault, past) = Default::default();
     Rig { fake: Arc::new(fake), client, cloud, link, fleet, seen, past, releases, fault }
@@ -358,6 +370,21 @@ async fn hanging_capture_holds_neither_events_nor_the_neighbour() {
     rig.client.machine(stuck.as_str()).stop().force().await.expect("остановка");
     let why = rig.state(&stuck, State::Fencing).await;
     assert_eq!(why, format!("машина остановилась на {}", WORKERS[0]));
+}
+
+#[tokio::test]
+async fn failed_point_is_told_and_the_epoch_is_captured_again() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.cloud.breaks.store(true, Ordering::SeqCst);
+    rig.dirty(&host, &machine, "p").await;
+    let failed = loop {
+        if let What::PointFailed(failed) = rig.next().await.what {
+            break failed;
+        }
+    };
+    assert_eq!(failed.why, "пул полон");
+    assert_eq!(rig.released(&machine).await.epoch, failed.epoch);
+    assert_eq!(rig.fake.sent(&machine), ["p"]);
 }
 
 #[tokio::test]
