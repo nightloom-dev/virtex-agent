@@ -6,7 +6,7 @@ use std::time::Duration;
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
 use tokio::sync::mpsc::Receiver;
-use virtax::{Client, Net, PointState, Size, UsesService};
+use virtax::{Client, Net, Point, PointState, Size, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -57,6 +57,19 @@ async fn next_ready(events: &mut Receiver<CloudEvent>) -> String {
     }
 }
 
+/// Подписка на события: первым приходит `Reread`.
+async fn subscribed(cloud: &Virtax) -> Receiver<CloudEvent> {
+    let mut events = cloud.events();
+    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    events
+}
+
+/// Точка первой эпохи, которая час не станет готовой.
+async fn never_ready(fake: &Fake, cloud: &Virtax, machine: &str) -> Point {
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    cloud.capture(machine, &mark(1)).await.expect("снимок")
+}
+
 #[tokio::test]
 async fn repeated_capture_gives_the_same_point_with_its_marks() {
     let (_fake, client, cloud) = start().await;
@@ -78,10 +91,9 @@ async fn repeated_capture_gives_the_same_point_with_its_marks() {
 async fn failed_point_is_not_taken_for_a_capture() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок");
+    let point = never_ready(&fake, &cloud, &machine).await;
     client.machine(machine.as_str()).stop().force().await.expect("остановка");
-    let failed = tokio::time::timeout(WITHIN, client.point(&point.id).ready()).await.expect("вовремя");
+    let failed = tokio::time::timeout(WITHIN, client.point(point.id.as_str()).ready()).await.expect("вовремя");
     assert!(matches!(failed.map(|p| p.state), Ok(PointState::Failed { .. })));
     // Проваленная не годится, а с остановленной машины новую не снять.
     assert!(matches!(cloud.capture(&machine, &mark(1)).await, Err(Failure::Refused(_))));
@@ -129,8 +141,7 @@ async fn missing_machine_and_missing_api_are_told_apart() {
 async fn cut_stream_does_not_lose_point_ready() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    let mut events = cloud.events();
-    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    let mut events = subscribed(&cloud).await;
     let first = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
     assert_eq!(next_ready(&mut events).await, first);
 
@@ -147,8 +158,7 @@ async fn cut_stream_does_not_lose_point_ready() {
 async fn restarted_node_without_history_asks_to_reread() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    let mut events = cloud.events();
-    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    let mut events = subscribed(&cloud).await;
     let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
     assert_eq!(next_ready(&mut events).await, point);
 
@@ -163,14 +173,12 @@ async fn restarted_node_without_history_asks_to_reread() {
 async fn failed_point_comes_from_the_stream() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    let mut events = cloud.events();
-    assert_eq!(next(&mut events).await, CloudEvent::Reread);
-    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
+    let mut events = subscribed(&cloud).await;
+    let point = never_ready(&fake, &cloud, &machine).await;
     client.machine(machine.as_str()).stop().force().await.expect("остановка");
     loop {
         if let CloudEvent::PointFailed { machine: of, point: failed, why } = next(&mut events).await {
-            assert_eq!((of, failed), (machine, point));
+            assert_eq!((of, failed), (machine, point.id.to_string()));
             assert!(!why.is_empty());
             return;
         }
@@ -181,8 +189,7 @@ async fn failed_point_comes_from_the_stream() {
 async fn ready_point_is_chosen_among_those_with_the_same_marks() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    let first = cloud.capture(&machine, &mark(1)).await.expect("снимок");
+    let first = never_ready(&fake, &cloud, &machine).await;
     fake.set_delays(Delays::default());
     let capture = client.machine(machine.as_str()).capture();
     let second = first.labels.iter().fold(capture, |c, (key, value)| c.label(key, value)).await.expect("вторая");
@@ -193,8 +200,7 @@ async fn ready_point_is_chosen_among_those_with_the_same_marks() {
 #[tokio::test]
 async fn cut_before_any_event_asks_to_reread() {
     let (fake, _client, cloud) = start().await;
-    let mut events = cloud.events();
-    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    let mut events = subscribed(&cloud).await;
     fake.cut();
     // Позиции ещё нет: что случилось за обрыв, по потоку не узнать.
     assert_eq!(next(&mut events).await, CloudEvent::Reread);
