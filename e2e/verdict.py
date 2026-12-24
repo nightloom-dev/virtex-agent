@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Вердикты сценариев приёмки: чистые функции от файлов прогона.
 
-Вход — то, что собрал скрипт сценария: журнал контроллера (`lazarus events`, строка JSON на событие), состояние
-(`lazarus status --json`) и пакеты машины снаружи (`tcpdump -n -tt`, его stderr — отдельным файлом). Выход — числа из
+Вход — то, что собрал скрипт сценария: журнал контроллера с первого события (`lazarus events`, строка JSON на событие),
+состояние (`lazarus status --json`) и пакеты машины снаружи (tcpdump, его stderr — отдельным файлом). Выход — числа из
 ACCEPTANCE.md, код 0 только при выполненном «Тогда». Нет данных — это провал, а не «нарушений нет».
 Проверка самих вердиктов на целых и сломанных прогонах — e2e/test_verdict.py.
 """
@@ -11,9 +11,10 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
+LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд без компактификации прожить нельзя
 
 
 class Broken(Exception):
@@ -23,8 +24,8 @@ class Broken(Exception):
 # --- чтение -----------------------------------------------------------------------------------------------------------
 
 
-def events(lines, runs=1):
-    """События по порядку. Дыра в номерах, Missed и лишний запуск контроллера — отказ: журнал неполон."""
+def events(lines, runs=1, unit=None):
+    """События одной машины по порядку. Дыра в номерах, Missed и лишний запуск контроллера — отказ: журнал неполон."""
     out, last, seen = [], 0, []
     for n, line in enumerate(lines, 1):
         if not line.strip():
@@ -42,33 +43,58 @@ def events(lines, runs=1):
         if e.get("missed"):
             raise Broken(f"контроллер уже вытеснил события до {e['missed']['first']}")
         out.append(e)
-    if not out:
-        raise Broken("журнал пуст")
     if len(seen) > runs:
         raise Broken(f"контроллер перезапускался: запусков в журнале {len(seen)}")
-    return out
+    units = sorted({e["unit"] for e in out if e["unit"]})
+    if unit is None and len(units) > 1:
+        raise Broken(f"в журнале несколько машин ({', '.join(units)}): нужен --unit")
+    if not units or unit not in (None, *units):
+        raise Broken(f"в журнале нет событий машины {unit or ''}".rstrip())
+    return [e for e in out if e["unit"] in ("", unit or units[0])]
+
+
+def protection(answer, log, unit=None):
+    """Единица защиты из `lazarus status --json`, от того же запуска контроллера, что и журнал."""
+    if answer["run"] not in {e["run"] for e in log}:
+        raise Broken("состояние и журнал — от разных запусков контроллера")
+    units = [u for u in answer["units"] if unit in (None, u["unit"])]
+    if len(units) != 1:
+        raise Broken(f"в состоянии подходящих машин {len(units)}, нужна одна")
+    return units[0]
+
+
+def wire_filter(machine, door):
+    """Что ловить на воркере: всё, что машина отдаёт по IPv4, кроме вызовов Door — они идут мимо очереди (ADR-0013)."""
+    return f"ip and src host {machine} and not (dst host {door} and tcp dst port 7601)"
 
 
 def packets(lines, log):
     """Времена пакетов, которые машина отдала воркеру, в микросекундах.
 
-    Вход — `tcpdump -n -tt -i any "src host <машина>"` на воркере. virtax 0.1.18 показывает такой пакет дважды: на
-    tap-интерфейсе машины (`virtax-x…`, In) и дальше на общем; считаем только первый. log — stderr tcpdump: потерянный
-    им пакет мог быть утечкой.
+    Вход — `tcpdump --immediate-mode -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере. virtax 0.1.18
+    показывает такой пакет дважды: на tap машины (`virtax-x…`) и дальше на общем интерфейсе; считаем только первый.
+    log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой.
     """
-    dropped = re.search(r"(\d+) packets? dropped by kernel", log)
-    if not dropped:
-        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
-    if int(dropped[1]):
-        raise Broken(f"tcpdump потерял {dropped[1]} пакетов")
+    total = {}
+    for what in ("captured", "received by filter", "dropped by kernel"):
+        found = re.search(rf"(\d+) packets? {what}", log)
+        if not found:
+            raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
+        total[what] = int(found[1])
+    lines = [line for line in lines if line.strip()]
+    if total["dropped by kernel"]:
+        raise Broken(f"tcpdump потерял пакетов: {total['dropped by kernel']}")
+    if not len(lines) == total["captured"] == total["received by filter"]:
+        raise Broken(
+            f"tcpdump напечатал пакетов {len(lines)}, взял {total['captured']}, увидел {total['received by filter']}:"
+            " без --immediate-mode последние теряются"
+        )
     out = []
-    for n, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
+    for line in lines:
         packet = re.match(r"(\d+)\.(\d{6}) (\S+)\s+(In|Out|B|M|P)\s+IP ", line)
         if not packet:
-            raise Broken(f"строка {n} tcpdump не разобрана: {line.strip()[:80]}")
-        if packet[3].startswith("virtax-x") and packet[4] == "In":
+            raise Broken(f"строка tcpdump не разобрана: {line.strip()[:80]}")
+        if packet[3].startswith("virtax-x") and packet[4] != "Out":
             out.append(int(packet[1]) * 1_000_000 + int(packet[2]))
     return sorted(out)
 
@@ -78,11 +104,9 @@ def packets(lines, log):
 
 @dataclass
 class Epoch:
-    term: int
     epoch: int
     packets: int
     ready_at: int  # точка готова, контроллер это увидел
-    done_at: int
     base: bool
 
 
@@ -90,37 +114,49 @@ class Epoch:
 class Window:
     kind: str
     opened: int
-    base_epoch: int
     closed: int | None = None
 
 
 def epochs(log):
     return [
-        Epoch(
-            d["term"],
-            d["epoch"],
-            d["packets"],
-            e["time_us"] - d["release_us"] - d["confirm_us"],
-            e["time_us"],
-            d["base"],
-        )
+        Epoch(d["epoch"], d["packets"], e["time_us"] - d["release_us"] - d["confirm_us"], d["base"])
         for e in log
         if (d := e.get("epoch"))
     ]
 
 
 def windows(log):
-    out = []
+    """Окна без гарантии. Закрывает окно новая базовая точка, подтверждённая внутри него, или конец failover."""
+    out, fresh = [], set()
     for e in log:
         if o := e.get("window_opened"):
             if out and out[-1].closed is None:
                 raise Broken(f"окно открыто дважды, событие {e['at']}")
-            out.append(Window(o["kind"], e["time_us"], o["base_epoch"]))
-        elif e.get("window_closed"):
+            out.append(Window(o["kind"], e["time_us"]))
+            fresh = set()
+        elif c := e.get("window_closed"):
             if not out or out[-1].closed is not None:
                 raise Broken(f"закрыто окно, которого не открывали, событие {e['at']}")
+            if c["kind"] != out[-1].kind:
+                raise Broken(f"открыто окно {out[-1].kind}, а закрыто {c['kind']}, событие {e['at']}")
+            if c["base_epoch"] not in fresh:
+                raise Broken(f"окно закрыто, а новой базовой точки в нём не было, событие {e['at']}")
             out[-1].closed = e["time_us"]
+        elif (d := e.get("epoch")) and d["base"]:
+            fresh.add(d["epoch"])
+        elif (s := e.get("failover")) and s["step"] == "PROMOTED":
+            fresh.add(s["epoch"])
     return out
+
+
+def covered(log, span, what):
+    """Отрезок обязан лежать внутри журнала между эпохами, иначе «событий в нём нет» ничего не значит."""
+    begin, end = span
+    if begin >= end:
+        raise Broken(f"{what}: отрезок пуст")
+    done = [e["time_us"] for e in log if e.get("epoch")]
+    if not done or not done[0] <= begin or not end <= done[-1]:
+        raise Broken(f"{what}: журнал его не накрывает, нужны эпохи и до начала, и после конца (время — микросекунды)")
 
 
 def early(done, wire):
@@ -142,21 +178,27 @@ def early(done, wire):
 
 
 def longest_generation(log):
-    """Самая длинная череда эпох без пропусков и окон."""
-    best, row, last = 0, 0, None
+    """Самая длинная череда подтверждённых эпох. Рвут её окно, новый term и проваленная точка, а пропуск номера — нет:
+    эпоха с пустой очередью номер забирает, но снимка в ней не было."""
+    best, row, term = 0, 0, None
     for e in log:
-        if e.get("window_opened"):
-            row, last = 0, None
+        if e.get("window_opened") or e.get("point_failed"):
+            row = 0
         elif d := e.get("epoch"):
-            row = row + 1 if last == (d["term"], d["epoch"] - 1) else 1
-            last = (d["term"], d["epoch"])
+            row = row + 1 if d["term"] == term else 1
+            term = d["term"]
             best = max(best, row)
     return best
 
 
+def states(log):
+    """Переходы состояния: время и новое состояние."""
+    return [(e["time_us"], e["state"]["to"]) for e in log if e.get("state")]
+
+
 def protected_share(log, wins):
     """Доля времени под защитой между первым PROTECTED и концом журнала."""
-    begin = next((e["time_us"] for e in log if (e.get("state") or {}).get("to") == "PROTECTED"), None)
+    begin = next((at for at, to in states(log) if to == "PROTECTED"), None)
     if begin is None:
         raise Broken("машина ни разу не была под защитой")
     end = log[-1]["time_us"]
@@ -169,47 +211,56 @@ def protected_share(log, wins):
 @dataclass
 class Failover:
     term: int
-    epoch: int
-    at: dict  # шаг → время
-    lost: int  # выпущенных эпох новее E_last
+    epoch: int  # E_last: из её точки подняли машину
     in_window: bool
-    why: str | None  # что не так в самой цепочке
+    lost: int  # выпущенных до приговора эпох новее E_last
+    at: dict = field(default_factory=dict)  # шаг → время
+    why: str | None = None  # что не так
+
+    def blame(self, why):
+        self.why = self.why or why
 
 
 def failovers(log):
-    """Каждый failover: шаги по порядку, без пропусков, и всё выпущенное есть в точке, из которой подняли машину."""
-    out, by_term, top, released, window = [], {}, 0, [], False
+    """Каждый failover: шаги по порядку и без повторов, всё выпущенное есть в точке, из которой подняли машину, а старое
+    поколение после приговора нового не выпускает (ADR-0006)."""
+    out, top, released, window, seen = [], 0, [], None, set()
     for e in log:
-        if e.get("window_opened"):
-            window = True
+        if o := e.get("window_opened"):
+            window = o["base_epoch"]
         elif e.get("window_closed"):
-            window = False
+            window = None
         elif d := e.get("epoch"):
-            released.append(d["epoch"])
-            top = max(top, d["term"])
+            f = out[-1] if out else None
+            if f is None or d["term"] >= f.term:
+                released.append(d["epoch"])
+                top = max(top, d["term"])
+            elif d["epoch"] > f.epoch or "PROMOTED" in f.at:
+                f.blame(f"старый term {d['term']} выпустил эпоху {d['epoch']} после приговора")
         elif s := e.get("failover"):
-            f = by_term.get(s["term"])
-            if f is None:
-                f = Failover(s["term"], s["epoch"], {}, 0, window, None)
-                f.lost = sum(1 for r in released if r > s["epoch"])
+            if not out or s["term"] != out[-1].term:
+                lost = sum(1 for r in released if r > s["epoch"])
+                out.append(Failover(s["term"], s["epoch"], window is not None, lost))
                 if s["term"] <= top:
-                    f.why = f"term {s['term']} не вырос: был {top}"
-                by_term[s["term"]] = f
-                out.append(f)
-                top = max(top, s["term"])
+                    out[-1].blame(f"term {s['term']} не вырос: был {top}")
+                if window is not None and s["epoch"] < window:
+                    out[-1].blame(f"поднята из эпохи {s['epoch']}, а окно обещало базовую точку {window}")
+                top, released = max(top, s["term"]), [r for r in released if r <= s["epoch"]]
+            f = out[-1]
             want = STEPS[len(f.at)] if len(f.at) < len(STEPS) else "конец"
-            if s["step"] != want and s["step"] not in f.at:
-                f.why = f.why or f"шаг {s['step']} вместо {want}"
+            # Перезапущенный контроллер вправе повторить шаг, один и тот же запуск — нет.
+            if (e["run"], s["term"], s["step"]) in seen:
+                f.blame(f"шаг {s['step']} дважды")
+            elif s["step"] != want and s["step"] not in f.at:
+                f.blame(f"шаг {s['step']} вместо {want}")
+            seen.add((e["run"], s["term"], s["step"]))
             if s["epoch"] != f.epoch:
-                f.why = f.why or f"E_last сменилась: {f.epoch} → {s['epoch']}"
+                f.blame(f"E_last сменилась: {f.epoch} → {s['epoch']}")
             f.at.setdefault(s["step"], e["time_us"])
-            if s["step"] == "PROMOTED":
-                released = [r for r in released if r <= f.epoch]
-                window = False
     for f in out:
         missing = [s for s in STEPS if s not in f.at]
         if missing:
-            f.why = f.why or f"нет шагов: {', '.join(missing)}"
+            f.blame(f"нет шагов: {', '.join(missing)}")
     return out
 
 
@@ -247,22 +298,29 @@ def held(log, wire, report):
 
 
 def ac1(log, wire, idle):
+    """idle — простой: начало, когда нагрузка остановлена и последняя эпоха выпущена, и конец, до новой нагрузки."""
     r = Report()
+    covered(log, idle, "простой")
     done = held(log, wire, r)
     row = longest_generation(log)
     r.say("эпох подряд без окна", row)
     r.need(row >= 40, f"подряд только {row} эпох, нужно 40")
     begin, end = idle
+    # Новая базовая точка в простое законна: её снимает окно компактификации.
     extra = [e.epoch for e in done if begin <= e.ready_at <= end and not e.base]
+    extra += [e["point_failed"]["epoch"] for e in log if e.get("point_failed") and begin <= e["time_us"] <= end]
+    empty = [e.epoch for e in done if not e.packets and not e.base]
     r.say("простой, с", round((end - begin) / 1e6, 1))
-    r.say("эпох в простое", len(extra))
-    r.need(end > begin, "простоя не было")
+    r.say("снимков в простое", len(extra))
     r.need(not extra, f"в простое сняты эпохи {extra[:5]}")
+    r.need(not empty, f"Capture при пустой очереди: эпохи {empty[:5]}")
     return r
 
 
 def ac2(log, wire, before, after, gone, same_connection):
+    """gone — агента нет: начало, сразу после kill -9, и конец, когда он снова ответил."""
     r = Report()
+    covered(log, gone, "время без агента")
     held(log, wire, r)
     begin, end = gone
     dropped = after["counters"]["packets_dropped"] - before["counters"]["packets_dropped"]
@@ -270,7 +328,6 @@ def ac2(log, wire, before, after, gone, same_connection):
     r.say("агента не было, с", round((end - begin) / 1e6, 1))
     r.say("пакетов выпущено после перезапуска", later)
     r.say("потеряно переполненной очередью", dropped)
-    r.need(end > begin, "агент не перезапускался")
     r.need(later > 0, "после перезапуска агента ничего не выпущено")
     r.need(same_connection, "соединение клиента не пережило перезапуск агента")
     r.need(dropped > 0, "переполнения в Status.dropped не видно")
@@ -282,15 +339,25 @@ def ac5(log, unit):
     wins, refused = windows(log), unit["counters"]["captures_refused"]
     share = protected_share(log, wins)
     closed = sorted((w.closed - w.opened) / 1e6 for w in wins if w.closed is not None)
+    # На 0.1.18 предел слоёв отказа не даёт: точка просто не становится готовой за срок (A-36).
+    failed = max(unit["counters"]["points_failed"], sum(1 for e in log if e.get("point_failed")))
+    begin = next(at for at, to in states(log) if to == "PROTECTED")
+    lost = [to for at, to in states(log) if at > begin and to in ("ARMING", "FENCING", "RESTORING", "FAILED")]
+    lost += [f"failover, term {f.term}" for f in failovers(log)]
+    r.say("эпох", len(epochs(log)))
     r.say("поколений подряд", len(closed))
     r.say("из них с полной компактификацией", sum(w.kind == "FULL" for w in wins if w.closed is not None))
     r.say("отклонённых Capture", refused)
+    r.say("точек, не ставших готовыми", failed)
     r.say("доля защищённого времени, %", round(100 * share, 1))
     if closed:
         r.say("окно, с: середина и худшее", f"{closed[len(closed) // 2]:.2f} и {closed[-1]:.2f}")
+    r.need(len(epochs(log)) > LAYERS, f"эпох только {len(epochs(log))}: до предела в {LAYERS} слоя прогон не дошёл")
     r.need(len(closed) >= 15, f"поколений только {len(closed)}, нужно 15")
-    r.need(any(w.kind == "FULL" and w.closed for w in wins), "полной компактификации не было")
+    r.need(any(w.kind == "FULL" for w in wins), "полной компактификации не было")
     r.need(refused == 0, f"отклонённых Capture: {refused}")
+    r.need(failed == 0, f"точек, не ставших готовыми: {failed}")
+    r.need(not lost, f"серия прервана: {', '.join(lost)}")
     r.need(share >= 0.9, f"под защитой {100 * share:.1f}% времени, нужно 90%")
     r.need(all(w.closed for w in wins), "у последнего окна нет конца")
     return r
@@ -303,13 +370,13 @@ def chain(log, count):
     r.say("failover", f"{sum(not f.why for f in done)} из {count}")
     for f in done:
         r.need(not f.why, f"term {f.term}: {f.why}")
-        whole = f.at.get("PROMOTED", 0) - f.at.get("VERDICT", 0)
         if not f.why:
-            r.say(f"term {f.term}, с от приговора до выпуска", round(whole / 1e6, 2))
+            r.say(f"term {f.term}, с от приговора до выпуска", round((f.at["PROMOTED"] - f.at["VERDICT"]) / 1e6, 2))
         if f.lost and f.in_window:
             r.say(f"term {f.term}, в окне потеряно эпох", f.lost)
         r.need(not f.lost or f.in_window, f"term {f.term}: выпущено {f.lost} эпох новее точки {f.epoch}")
     r.need(len(done) == count, f"failover {len(done)}, а отказов {count}")
+    r.need("FAILED" not in [to for _, to in states(log)], "машина осталась без защиты: FAILED")
     return r
 
 
@@ -324,38 +391,40 @@ def span(text):
 def main(argv):
     p = argparse.ArgumentParser(description="Вердикт сценария приёмки по файлам прогона")
     sub = p.add_subparsers(dest="what", required=True)
-    for name in ("ac1", "ac2"):
+    f = sub.add_parser("filter", help="фильтр tcpdump для ac1 и ac2")
+    f.add_argument("machine", help="адрес машины")
+    f.add_argument("door", help="адрес host-сервиса lazarus-host")
+    for name in ("ac1", "ac2", "ac5", "chain"):
         s = sub.add_parser(name)
         s.add_argument("events")
-        s.add_argument("packets")
-        s.add_argument("log", help="stderr tcpdump")
+        s.add_argument("--unit", help="id защищённой машины, если в журнале их несколько")
+    for name in ("ac1", "ac2"):
+        sub.choices[name].add_argument("packets")
+        sub.choices[name].add_argument("log", help="stderr tcpdump")
     sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец в микросекундах")
     a2 = sub.choices["ac2"]
     a2.add_argument("before", help="lazarus status --json до отказов")
     a2.add_argument("after", help="то же после")
     a2.add_argument("--gone", type=span, required=True, help="агента не было: начало,конец в микросекундах")
     a2.add_argument("--same-connection", action="store_true", help="клиент дочитал ответы в том же соединении")
-    a5 = sub.add_parser("ac5")
-    a5.add_argument("events")
-    a5.add_argument("status")
-    c = sub.add_parser("chain")
-    c.add_argument("events")
+    sub.choices["ac5"].add_argument("status")
+    c = sub.choices["chain"]
     c.add_argument("--count", type=int, required=True, help="сколько отказов устроили")
     c.add_argument("--runs", type=int, default=1, help="сколько запусков контроллера допустимо")
     a = p.parse_args(argv)
+    if a.what == "filter":
+        print(wire_filter(a.machine, a.door))
+        return 0
 
     def text(path):
         with open(path, encoding="utf-8") as f:
             return f.read()
 
     def unit(path):
-        units = json.loads(text(path))["units"]
-        if len(units) != 1:
-            raise Broken(f"в состоянии {len(units)} единиц защиты, нужна одна")
-        return units[0]
+        return protection(json.loads(text(path)), log, a.unit)
 
     try:
-        log = events(text(a.events).splitlines(), getattr(a, "runs", 1))
+        log = events(text(a.events).splitlines(), getattr(a, "runs", 1), a.unit)
         if a.what == "ac1":
             r = ac1(log, packets(text(a.packets).splitlines(), text(a.log)), a.idle)
         elif a.what == "ac2":
