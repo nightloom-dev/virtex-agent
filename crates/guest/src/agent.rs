@@ -66,11 +66,9 @@ fn kernel_id(name: &str) -> io::Result<String> {
 
 /// Поднимает очередь, потом правило, и только после этого начинает отвечать на `socket`.
 pub async fn serve(socket: &Path) -> io::Result<()> {
-    // ADR-0016: читаются один раз и до первого ответа. `uuid` каждый раз новый — это и есть запуск агента.
-    let (boot_id, run) = (kernel_id("boot_id")?, kernel_id("uuid")?);
     let mut ledger = Ledger::new();
     let queue = Queue::bind(QUEUE, MAXLEN, RCVBUF);
-    rules::cap_tcp_retries();
+    rules::tune_tcp();
     // Правило ставится и без очереди: без слушателя ядро отбрасывает всё, что в неё идёт.
     let rule = rules::install(DOOR);
     let queue = match (queue, rule) {
@@ -86,6 +84,9 @@ pub async fn serve(socket: &Path) -> io::Result<()> {
             None
         }
     };
+    // ADR-0016: читаются один раз и до первого ответа. `uuid` каждый раз новый — это и есть запуск агента. Только после
+    // правила: ошибка чтения завершает агента, и без правила вывод остался бы открыт.
+    let (boot_id, run) = (kernel_id("boot_id")?, kernel_id("uuid")?);
     let watch = queue.as_ref().map(Queue::watch).transpose()?;
     let state = Mutex::new(State { ledger, queue, door: DOOR });
     let agent = Arc::new(Agent { state, boot_id, run, dirty: Notify::new() });
@@ -157,7 +158,8 @@ impl Agent {
                     Some(kept) => client.insert(kept),
                     None => {
                         let endpoint = Endpoint::from_shared(format!("http://{door}")).expect("адрес из SocketAddrV4");
-                        client.insert((door, DoorClient::new(endpoint.connect_lazy())))
+                        // Без срока соединение с молчащим хостом живёт в фоне секунды после брошенного вызова.
+                        client.insert((door, DoorClient::new(endpoint.connect_timeout(DIRTY_EVERY).connect_lazy())))
                     }
                 };
                 let ask = DirtyRequest { held: status.held_packets, boot_id: self.boot_id.clone() };
@@ -233,7 +235,7 @@ impl Guard for Agent {
     }
 }
 
-/// Конфиг сервиса. Пустой — всё по умолчанию.
+/// Конфиг сервиса. Пустой или `null` (так init virtax 0.1.18 передаёт отсутствующий) — всё по умолчанию.
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
@@ -246,7 +248,9 @@ impl Guest for Agent {
         let text = request.into_inner().config;
         let config: Config = match text.trim() {
             "" => Config::default(),
-            json => serde_json::from_str(json).map_err(|e| Status::invalid_argument(format!("конфиг: {e}")))?,
+            json => serde_json::from_str::<Option<Config>>(json)
+                .map_err(|e| Status::invalid_argument(format!("конфиг: {e}")))?
+                .unwrap_or_default(),
         };
         let door = config.door.unwrap_or(DOOR);
         let mut state = self.state();

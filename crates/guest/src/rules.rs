@@ -1,4 +1,4 @@
-//! Что агент меняет в ядре гостя: правила `iptables` (ADR-0004, ADR-0013) и предел повторов TCP (ADR-0018).
+//! Что агент меняет в ядре гостя: правила `iptables` (ADR-0004, ADR-0013) и настройки TCP (ADR-0018, ADR-0020).
 //!
 //! Правила только добавляются: агент их не снимает ни при ошибке, ни при выходе. Есть правило — второй раз не ставится.
 
@@ -9,9 +9,9 @@ use std::process::{Command, Output};
 
 use contracts::QUEUE;
 
-/// ADR-0018. Не записалось — только строка в журнал: на защиту вывода предел не влияет.
-pub fn cap_tcp_retries() {
-    for (name, value) in [("tcp_rto_max_ms", "1000"), ("tcp_retries2", "255")] {
+/// ADR-0018 и ADR-0020. Не записалось — только строка в журнал: на защиту вывода эти настройки не влияют.
+pub fn tune_tcp() {
+    for (name, value) in [("tcp_rto_max_ms", "1000"), ("tcp_retries2", "255"), ("tcp_min_tso_segs", "64")] {
         if let Err(e) = std::fs::write(format!("/proc/sys/net/ipv4/{name}"), value) {
             eprintln!("lazarus-guest: net.ipv4.{name} = {value} не записалось: {e}");
         }
