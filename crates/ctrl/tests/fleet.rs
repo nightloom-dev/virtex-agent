@@ -40,6 +40,9 @@ const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
 const HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
 
+/// Машина и сигнал, которого ждёт её чтение.
+type Holds = Arc<Mutex<Option<(String, Arc<Notify>)>>>;
+
 /// Настоящий `Virtax`, у которого тест может подвесить `Capture` одной машины и добавить событие кластера.
 #[derive(Clone)]
 struct Wrapped {
@@ -59,7 +62,7 @@ struct Wrapped {
     /// Следующее чтение узлов столько ждёт.
     slow_nodes: Arc<Mutex<Option<Duration>>>,
     /// Следующее чтение этой машины ждёт сигнала.
-    holds: Arc<Mutex<Option<(String, Arc<Notify>)>>>,
+    holds: Holds,
 }
 
 #[tonic::async_trait]
@@ -1218,7 +1221,7 @@ async fn new_machine_whose_vmm_is_killed_before_the_agent_answers_is_raised_agai
     let short = Duration::from_millis(300);
     let mut case = doomed(Settings { arm_within: short, start_within: short, ..Settings::default() }).await;
     let lost = case.stuck().await;
-    case.rig.fake.kill_vmm(&lost.id.to_string()).expect("VMM новой убит");
+    case.rig.fake.kill_vmm(lost.id.as_ref()).expect("VMM новой убит");
     case.rig.fake.set_delays(Delays::default());
     case.raised_again(&lost, WORKERS[0]).await;
 }
