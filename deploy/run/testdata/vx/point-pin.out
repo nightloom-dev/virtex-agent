@@ -1,0 +1,69 @@
+{
+  "disks": [
+    {
+      "disk": "dsk_2b739d8d81a88042ce66",
+      "name": "boot"
+    }
+  ],
+  "id": "pnt_c783fb0190a95811fca7",
+  "inside": {
+    "args": [
+      "-c",
+      "redis-server --save '' --appendonly no --protected-mode no --daemonize yes --maxmemory 128mb --maxmemory-policy allkeys-lru\nuntil redis-cli ping >/dev/null 2>&1; do sleep 0.1; done\nexec redis-benchmark -q -t set -r 16384 -d 4096 -n 2000000000 -c 4 >/dev/null"
+    ],
+    "command": [
+      "sh"
+    ],
+    "env": {
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    },
+    "envFrom": [],
+    "files": [],
+    "services": [],
+    "workdir": "/data"
+  },
+  "labels": {
+    "lazarus-run": "20261224074825-28982",
+    "lazarus-try": "1798098700883-20422"
+  },
+  "made": "2026-12-24T07:51:40.766564264Z",
+  "name": "",
+  "needs": {
+    "architecture": "x86-64"
+  },
+  "of": "mch_21e5100605b02bc1adb5",
+  "pinned": {
+    "on": [],
+    "to": [
+      "worker-2"
+    ],
+    "waiting": "worker-2 is fetching it",
+    "workers": 1
+  },
+  "ready": true,
+  "shape": {
+    "cpus": 1,
+    "devices": [
+      {
+        "disk": "dsk_695d4c80013f27130b0d",
+        "kind": "block",
+        "name": "boot"
+      },
+      {
+        "address": "10.128.0.2",
+        "egress": true,
+        "kind": "net",
+        "name": "eth0",
+        "names": [],
+        "network": "net_32081c4f81abfedd11ef"
+      }
+    ],
+    "kind": "oci",
+    "memory": 268435456,
+    "most": {
+      "cpus": 1,
+      "memory": 268435456
+    }
+  },
+  "tags": []
+}

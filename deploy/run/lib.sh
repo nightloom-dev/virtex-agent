@@ -16,8 +16,16 @@ VIRTAX_BUILD=b987270b0e13a273 # поле cluster в manifest.json этого р�
 RUN_ARGS=("$@")             # аргументы подключившего скрипта — для строки «команда»
 CLEANUPS=()
 OWN_NAMES=()                # как узлы зовут себя сами: в их журналах и в ошибках sudo
+RESULT=''                   # файл результата, после result_start
+WHY=''                      # на чём прерван прогон — для строки «итог»
+VX_ERROR=''                 # файл с последней ошибкой vx; заводит machine_init
 
-die() { printf 'ошибка: %s\n' "$*" >&2; exit 1; }
+# Причина нужна и в файле результата, даже если die случился внутри $(…). У уборки stderr — уже этот файл.
+die() {
+    printf 'ошибка: %s\n' "$*" >&2
+    [[ -z $RESULT || /dev/stderr -ef $RESULT ]] || printf '\nошибка: %s\n' "$*" >>"$RESULT"
+    exit 1
+}
 
 # need ИМЯ… — все переменные заданы; иначе называет все пропущенные. Звать до первого действия.
 need() {
@@ -109,6 +117,8 @@ result_start() {
     printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
         "$name" "$now" "$commit" "$version" "$hw" "${0#"$ROOT"/}${RUN_ARGS[*]:+ ${RUN_ARGS[*]}}" >"$RESULT"
     trap result_finish EXIT
+    set -E # ERR слышен и в функциях; срабатывает там же, где set -e прерывает скрипт
+    trap 'WHY=$(why)' ERR
     # Без этих trap прерванный прогон попал бы в EXIT с кодом последней удачной команды. Первым делом обработчик
     # заглушает остальные: второй сигнал, пришедший вместе с первым, оборвал бы result_finish на входе.
     trap 'trap : INT TERM HUP PIPE; exit 130' INT
@@ -117,11 +127,21 @@ result_start() {
     trap 'trap : INT TERM HUP PIPE; exit 141' PIPE # читатель вывода ушёл раньше: deploy/run/<опыт>.sh | head
 }
 
+# why — где прервано, снаружи внутрь, и последняя ошибка vx.
+why() {
+    local i
+    for ((i = ${#FUNCNAME[@]} - 1; i > 0; i--)); do
+        printf '%s:%s ' "${BASH_SOURCE[i]##*/}" "${BASH_LINENO[i - 1]}"
+    done
+    [[ ! -s $VX_ERROR ]] || tr -s '\n ' ' ' <"$VX_ERROR"
+}
+
 # result_cleanup ФУНКЦИЯ — вызвать при выходе, до итога (убрать машины опыта и т. п.).
 result_cleanup() { CLEANUPS+=("$1"); }
 
 result_finish() {
     local code=$? cleanup rc failed
+    trap - ERR
     trap : INT TERM HUP PIPE # второй сигнал прерывает уборку, но не запись итога и не вычистку адресов
     for cleanup in "${CLEANUPS[@]}"; do
         # В подоболочке: die внутри уборки не должен отменить итог. Без «||» после неё: иначе set -e внутри не действует.
@@ -141,7 +161,7 @@ result_finish() {
     if ((code == 0)); then
         printf '\nитог: успех\n' >>"$RESULT"
     else
-        printf '\nитог: ПРОВАЛ, код %s\n' "$code" >>"$RESULT"
+        printf '\nитог: ПРОВАЛ, код %s%s\n' "$code" "${WHY:+ — $WHY}" >>"$RESULT"
     fi
     scrub "$RESULT"
     exit "$code"

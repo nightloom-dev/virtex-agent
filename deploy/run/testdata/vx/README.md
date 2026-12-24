@@ -32,6 +32,7 @@
 | `node-list-dead` | 0 | `vx node list --json` | один воркер `dead` |
 | `node-list-single` | 0 | `vx node list --json` | один сервер: control и один воркер |
 | `point-list` | 0 | `vx point list --json` |  |
+| `point-pin` | 0 | `vx point pin pnt_c783fb0190a95811fca7 --on worker-2 --json` | `pinned`: ещё едет; потом `on` — `["worker-2"]`, а `waiting` нет |
 | `point-remove` | 0 | `vx point remove pnt_1ad306f9754b8906186d --json` |  |
 | `point-wait` | 0 | `vx point wait pnt_1ad306f9754b8906186d --json` | готовая точка |
 | `port-allocate` | 0 | `vx port allocate ports tcp --name lab-t --to mch_d3330b59bee9a8d00cdd:eth0:6379 --json` | сразу с целью |
@@ -39,3 +40,5 @@
 | `port-release` | 0 | `vx port release prt_f9f2f6dfccdff71be789 --json` |  |
 | `port-route` | 0 | `vx port route prt_bb6339621126b4097064 --to mch_d3330b59bee9a8d00cdd:eth0:6379 --json` | новая цель |
 | `events-failover` | — | `vx cluster events --after 139 --json` | снимок, смерть воркера и подъём на другом: по строке JSON на событие |
+| `vmm-captures` | — | `grep -h "state is taken" /run/virtax/vmm/*.log` | не `vx`: пять снимков одной машины в журнале VMM, цветные, как в файле |
+| `guest-gaps` | — | `cat /tmp/gaps` в машине | не `vx`: десять строк подряд от `gaps.pl 20`, пока шли `Capture`; короткие — очередь к процессору |
