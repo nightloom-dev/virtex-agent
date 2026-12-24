@@ -22,7 +22,7 @@ use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::link::{Inside, Link};
 use lazarus_ctrl::operator::Operator;
-use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
+use lazarus_fake_virtax::{Delays, Fake, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
