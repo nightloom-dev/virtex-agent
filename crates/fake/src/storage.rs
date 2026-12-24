@@ -1,5 +1,7 @@
 //! `Disk` и `Point`.
 
+use std::collections::BTreeSet;
+
 use tonic::{Request, Response, Status};
 use virtax_cluster_proto::Placed;
 use virtax_control_api::cluster::{self as events, event::What};
@@ -12,7 +14,16 @@ use crate::{Api, CONTROL, State, WORKERS, describe, matches, now, refusal};
 /// `PATH` образа, увиденный на virtax 0.1.18 в эмуляции.
 const IMAGE_PATH: &str = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Меньше слой диска в пуле не бывает: один сегмент.
+const SEGMENT: u64 = 64 << 20;
+
 impl State {
+    /// Сколько пула держат слои дисков: общий у копий слой считается раз, уходит он с последним из своих дисков.
+    pub(crate) fn pool_used(&self) -> u64 {
+        let layers: BTreeSet<u64> = self.layers.values().flatten().copied().collect();
+        layers.len() as u64 * SEGMENT
+    }
+
     fn disk(&self, id: &str) -> Result<&Disk, Status> {
         self.disks.get(id).ok_or_else(|| refusal::no_disk(id))
     }
@@ -47,7 +58,11 @@ impl State {
         }
         // Имя копии не переходит, метки и теги переходят. Готова она сразу, события `DiskReady` о ней нет.
         let copy = Disk { name: String::new(), frozen: false, ..source.clone() };
-        Ok(self.new_disk(copy, request.described))
+        let copy = self.new_disk(copy, request.described);
+        if let Some(layers) = self.layers.get(&request.disk) {
+            self.layers.insert(copy.id.clone(), layers.clone());
+        }
+        Ok(copy)
     }
 
     fn remove_disk(&mut self, id: &str) -> Result<disks::RemoveAnswer, Status> {
@@ -59,6 +74,7 @@ impl State {
             return Err(refusal::disk_held(id, &point.id));
         }
         self.disks.remove(id);
+        self.layers.remove(id);
         self.happen(What::DiskRemoved(events::DiskRemoved { disk: id.to_owned() }));
         Ok(disks::RemoveAnswer { removed: id.to_owned() })
     }
@@ -81,6 +97,12 @@ impl State {
             let Some(model::device::Kind::Block(block)) = &device.kind else { continue };
             let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
             let frozen = Disk { id: self.new_id("dsk"), frozen: true, ready: false, made: now(), ..source };
+            // Слой замораживается, даже если на диск не писали.
+            self.ids += 1;
+            let layers = self.layers.entry(block.disk.clone()).or_default();
+            layers.push(self.ids);
+            let layers = layers.clone();
+            self.layers.insert(frozen.id.clone(), layers);
             point.disks.push(model::PointDisk { name: block.name.clone(), disk: frozen.id.clone() });
             happened.push(What::DiskCreated(events::DiskCreated { disk: frozen.id.clone() }));
             self.disks.insert(frozen.id.clone(), frozen);
@@ -92,13 +114,11 @@ impl State {
         point
     }
 
-    /// Точка записана в пул. Проваленная или удалённая остаётся как есть.
-    pub(crate) fn keep(&mut self, id: &str) {
-        let Some(point) = self.points.get_mut(id).filter(|p| p.failed.is_none()) else { return };
+    /// Всё готово: точка и её диски.
+    pub(crate) fn ready_point(&mut self, id: &str) {
+        let Some(point) = self.points.get_mut(id) else { return };
         point.ready = true;
         let (of, held) = (point.of.clone(), point.disks.clone());
-        // При равных сроках этот таймер может опередить таймер снимка.
-        self.snapshot(id);
         for held in held {
             self.ready_disk(&held.disk);
         }
@@ -144,9 +164,11 @@ impl State {
     fn remove_point(&mut self, id: &str) -> Result<points::RemoveAnswer, Status> {
         let point = self.points.remove(id).ok_or_else(|| refusal::no_point(id))?;
         self.snapshots.remove(id);
+        self.faults.kept.remove(id);
         let mut happened = Vec::new();
         for held in point.disks {
             self.disks.remove(&held.disk);
+            self.layers.remove(&held.disk);
             happened.push(What::DiskRemoved(events::DiskRemoved { disk: held.disk }));
         }
         happened.push(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));
@@ -199,6 +221,17 @@ impl Disks for Api {
     async fn get(&self, request: Request<disks::GetRequest>) -> Result<Response<Disk>, Status> {
         let disk = self.0.lock().disk(&request.into_inner().disk)?.clone();
         Ok(Response::new(disk))
+    }
+
+    async fn list(&self, request: Request<disks::ListRequest>) -> Result<Response<disks::ListAnswer>, Status> {
+        let asked = request.into_inner();
+        let state = self.0.lock();
+        let disks = state.disks.values().filter(|d| {
+            asked.frozen.is_none_or(|frozen| d.frozen == frozen)
+                && (asked.unused != Some(true) || state.user(&d.id).is_none())
+                && matches(asked.matching.as_ref(), &d.name, &d.labels, &d.tags)
+        });
+        Ok(Response::new(disks::ListAnswer { disks: disks.cloned().collect() }))
     }
 
     async fn ready(&self, request: Request<disks::ReadyRequest>) -> Result<Response<Disk>, Status> {
@@ -264,6 +297,11 @@ impl Points for Api {
     }
 
     async fn remove(&self, request: Request<points::RemoveRequest>) -> Result<Response<points::RemoveAnswer>, Status> {
-        self.0.change(|state| state.remove_point(&request.into_inner().point)).map(Response::new)
+        let removed = self.0.change(|state| {
+            let removed = state.remove_point(&request.into_inner().point)?;
+            self.0.merge(state);
+            Ok::<_, Status>(removed)
+        })?;
+        Ok(Response::new(removed))
     }
 }

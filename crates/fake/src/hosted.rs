@@ -49,6 +49,10 @@ impl Worker {
     /// Машина этого воркера, подходящая под `is`; `asked` — о чём спрашивали, для отказа.
     fn placed(&self, asked: &str, is: impl Fn(&Placed) -> bool) -> Result<Placed, Status> {
         let state = self.world.lock();
+        // Host-сервис обесточенного воркера не работает.
+        if state.powered_off(&self.name) {
+            return Err(Status::unavailable("воркер без питания"));
+        }
         let mut own = state.machines.values().filter(|machine| machine.on.as_deref() == Some(&self.name));
         own.find(|machine| is(machine)).cloned().ok_or_else(|| refusal::no_caller(asked))
     }
@@ -115,6 +119,9 @@ pub(crate) async fn inside_call(
         _ => None,
     })
     .await?;
+    if world.lock().cut_off(&start.machine) {
+        return Err(Status::unavailable("воркер машины без связи"));
+    }
     let bytes = world.call(&start.machine, &start.service, &start.method, said).await?;
     Ok(answered(inside::Chunk { bytes }))
 }

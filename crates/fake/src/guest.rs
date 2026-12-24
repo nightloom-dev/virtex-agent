@@ -180,6 +180,13 @@ impl State {
     /// Машина запустилась: из памяти точки или с нуля. `Some`, если есть агент; `true` — init зовёт у него хук:
     /// он из точки и уже слушал. Иначе — `Configure`.
     pub(crate) fn boot(&mut self, id: &str) -> Option<bool> {
+        // Запустившаяся из точки больше не из неё: дальше она живёт своей памятью.
+        if let Some(machine) = self.machines.get_mut(id) {
+            machine.from = None;
+        }
+        if let Some(memory) = self.unstarted.remove(id) {
+            self.memory.insert(id.to_owned(), memory);
+        }
         let restored = self.memory.contains_key(id);
         self.memory.entry(id.to_owned()).or_default();
         let fresh = self.run_agent(id);
@@ -191,15 +198,7 @@ impl State {
         self.memory.get(id).is_some_and(|memory| memory.listens)
     }
 
-    /// Снимает память машины в точку, если этого ещё не сделано.
-    pub(crate) fn snapshot(&mut self, point: &str) {
-        let Some(of) = self.points.get(point).map(|point| point.of.clone()) else { return };
-        if let Some(memory) = self.memory.get(&of) {
-            self.snapshots.entry(point.to_owned()).or_insert_with(|| memory.clone());
-        }
-    }
-
-    fn running(&self, id: &str) -> Result<(), Status> {
+    pub(crate) fn running(&self, id: &str) -> Result<(), Status> {
         let machine = self.machines.get(id).ok_or_else(|| refusal::no_machine(id))?;
         match machine.phase() {
             Phase::Running => Ok(()),
@@ -213,10 +212,13 @@ impl State {
         if self.agent_socket.is_some() && self.guest_service(id).is_some() {
             return Err(Status::failed_precondition("пакеты настоящего агента идут через его ядро"));
         }
-        let memory = self.memory.get_mut(id).ok_or_else(|| refusal::no_machine(id))?;
+        let cut = self.cut_off(id);
+        let memory = self.memory.get_mut(id).ok_or_else(refusal::nothing_listens)?;
         memory.written.push(packet.clone());
         match &mut memory.agent {
             Some(agent) => agent.held.push_back((packet, None)),
+            // С воркера без сети не уходит ничего.
+            None if cut => {}
             None => self.sent.entry(id.to_owned()).or_default().push(packet),
         }
         Ok(())
@@ -243,10 +245,13 @@ impl World {
             match state.agent_socket.clone() {
                 Some(socket) => socket,
                 None => {
+                    let cut = state.cut_off(id);
                     let State { memory, sent, .. } = &mut *state;
                     let agent = memory.get_mut(id).and_then(|memory| memory.agent.as_mut());
                     let agent = agent.ok_or_else(refusal::nothing_listens)?;
-                    return agent.answer(method, &said, sent.entry(id.to_owned()).or_default());
+                    let mut lost = Vec::new();
+                    let out = if cut { &mut lost } else { sent.entry(id.to_owned()).or_default() };
+                    return agent.answer(method, &said, out);
                 }
             }
         };
