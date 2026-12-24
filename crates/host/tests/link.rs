@@ -219,8 +219,9 @@ struct Stand {
 impl Stand {
     async fn new() -> Self {
         let fake = Fake::start_free().await.expect("свободный адрес");
-        let api = fake.ip().to_string().parse().expect("адрес API");
-        let client = Client::connect(&api, "secret".parse::<virtax::ApiKey>().expect("ключ")).await.expect("клиент");
+        // Подделка принимает любой ключ.
+        let key: virtax::ApiKey = "любой".parse().expect("ключ");
+        let client = Client::connect(&fake.ip().to_string().parse().expect("адрес API"), key).await.expect("клиент");
         let dir = Dir::new(&fake);
         fake.serve_worker("worker-1", &dir.0.join("worker.sock")).expect("сокет воркера");
         let cert = Cert::new();
