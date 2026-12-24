@@ -476,7 +476,7 @@ fn overdue_base_point_of_a_new_protection_is_only_waited_for() {
 
 #[test]
 fn idle_ends_the_generation_early_but_not_an_empty_one() {
-    let mut m = based(Settings::default());
+    let mut m = based(Settings { idle_from: 1, ..Settings::default() });
     assert_eq!(m.deadline(), None, "кроме базовой, точек нет");
     open_epoch(&mut m, 0, 2);
     confirm(&mut m, 2, "p2");
@@ -556,4 +556,92 @@ fn machine_lost_in_a_window_goes_back_to_the_base_and_without_it_fails() {
     m.handle(ms(0), Event::Released { epoch: 3 });
     assert_eq!(m.handle(ms(0), Event::NodeDead), []);
     assert_eq!(m.state(), State::Failed);
+}
+
+/// Эпоха с выпуском в момент `at`.
+fn epoch_at(m: &mut Machine, at: u64, epoch: u64) {
+    open_epoch(m, at, epoch);
+    confirm(m, epoch, &format!("p{epoch}"));
+    m.handle(ms(at + 20), Event::Released { epoch });
+}
+
+/// Базовая точка и `count` эпох после неё.
+fn epochs_of(settings: Settings, count: u64) -> Machine {
+    let mut m = based(settings);
+    for epoch in 2..2 + count {
+        epoch_at(&mut m, 0, epoch);
+    }
+    m
+}
+
+#[test]
+fn idle_waits_for_half_a_generation() {
+    for settings in [Settings::default(), Settings { full_idle: 1, ..Settings::default() }] {
+        let mut m = epochs_of(settings, 19);
+        assert_eq!((m.deadline(), m.handle(ms(3_600_000), Event::Tick)), (None, vec![]));
+        assert_eq!(m.compaction(), None);
+
+        let mut m = epochs_of(settings, 20);
+        assert_eq!(m.deadline(), Some(ms(2020)));
+        m.handle(ms(2020), Event::Tick);
+        let kind = if settings.full_idle == 1 { Kind::Full } else { Kind::Generation };
+        assert_eq!(m.compaction(), Some(Compaction { kind, reason: Reason::Idle }));
+    }
+}
+
+/// Простой дольше `idle` после каждой эпохи: окно не после каждой, а раз в двадцать.
+#[test]
+fn rare_output_does_not_open_a_window_after_every_epoch() {
+    let mut m = based(Settings::default());
+    let (mut epoch, mut windows) = (1, 0);
+    for n in 0..40 {
+        let at = n * 5000;
+        epoch += 1;
+        epoch_at(&mut m, at, epoch);
+        m.handle(ms(at + 2020), Event::Tick);
+        if m.compaction().is_some() {
+            windows += 1;
+            m.handle(ms(at + 2020), Event::Compacted { epoch });
+            epoch += 1;
+            assert_eq!(m.handle(ms(at + 4020), Event::Tick), [seal(epoch)]);
+            close_window(&mut m, epoch);
+        }
+    }
+    assert_eq!(windows, 2);
+}
+
+#[test]
+fn silence_of_the_heartbeat_is_not_idle() {
+    let mut m = based(Settings { idle_from: 1, ..Settings::default() });
+    epoch_at(&mut m, 0, 2);
+    assert_eq!(m.deadline(), Some(ms(2020)));
+    m.handle(ms(100), Event::HeartbeatLost);
+    // Повторная весть начала молчания не сдвигает.
+    m.handle(ms(2000), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(3100), Event::HeartbeatBack), []);
+    assert_eq!(m.deadline(), Some(ms(5020)));
+    assert_eq!(m.handle(ms(3100), Event::Tick), []);
+    assert_eq!(m.compaction(), None);
+}
+
+#[test]
+fn silence_of_the_heartbeat_does_not_count_against_the_point() {
+    let mut m = waiting_capture();
+    m.handle(ms(0), Event::Captured { epoch: 2, point: point("slow") });
+    m.handle(ms(1000), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(11_000), Event::HeartbeatBack), []);
+    assert_eq!((m.deadline(), m.handle(ms(11_000), Event::Tick)), (Some(ms(20_000)), vec![]));
+    assert_eq!(m.compaction(), None);
+
+    // Внутри окна то же: иначе удалили бы и последнюю базовую.
+    m.handle(ms(20_000), Event::Tick);
+    m.handle(ms(20_000), Event::Compacted { epoch: 2 });
+    assert_eq!(m.handle(ms(22_000), Event::Tick), [seal(3)]);
+    m.handle(ms(22_000), sealed(3, 1));
+    m.handle(ms(22_000), Event::Captured { epoch: 3, point: point("again") });
+    m.handle(ms(23_000), Event::HeartbeatLost);
+    m.handle(ms(33_000), Event::HeartbeatBack);
+    assert_eq!(m.handle(ms(33_000), Event::Tick), []);
+    assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Generation));
+    assert_eq!(m.e_last(), Some((1, &point("base"))));
 }

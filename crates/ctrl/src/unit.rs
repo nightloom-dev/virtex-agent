@@ -519,7 +519,13 @@ impl Runner {
         // До события: выпуск последней эпохи поколения открывает окно и обнуляет счёт.
         let chain = self.machine.chain();
         let window = self.machine.compaction();
+        let ticked = matches!(event, Event::Tick);
+        let awaited = self.machine.awaited().cloned();
         let actions = self.machine.handle(self.began.elapsed(), event);
+        // `Tick` уводит автомат от ожидаемой точки только по сроку (A-36).
+        if let Some(point) = awaited.filter(|_| ticked && self.machine.awaited().is_none()) {
+            self.point_failed(self.trace.epoch, &point, "не готова за срок".to_owned());
+        }
         let now_confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
         let new_point = status && now_confirmed != confirmed;
         if new_point {
@@ -558,6 +564,7 @@ impl Runner {
     fn confirmed(&self) {
         let Some((epoch, point)) = self.machine.e_last() else { return };
         self.alarms.set(Cause::Capture, None);
+        self.alarms.set(Cause::Full, None);
         self.common.journal.update(&self.unit, |unit, counters| {
             (unit.epoch, unit.chain) = (epoch, self.machine.chain());
             unit.point.clone_from(&point.0);
@@ -581,14 +588,16 @@ impl Runner {
                 };
                 let told = proto::WindowOpened { kind: kind.into(), reason: reason.into(), base_epoch };
                 self.tell(What::WindowOpened(told));
-                self.common.journal.update(&self.unit, |unit, _| (unit.chain, unit.point) = (0, point));
+                self.common.journal.update(&self.unit, |unit, _| {
+                    (unit.chain, unit.epoch, unit.point) = (0, base_epoch, point);
+                });
             }
             // Вид в журнале уже не сменить: `WindowClosed` обязан назвать тот же. Правду говорят `Status` и тревога.
             (Some(now), Some(_)) if before.is_some_and(|before| before.kind != now.kind) => {
                 let text = "окно поколения стало полной компактификацией: отказ теряет память".to_owned();
-                self.alarms.set(Cause::Capture, Some(text));
+                self.alarms.set(Cause::Full, Some(text));
                 self.common.journal.update(&self.unit, |unit, _| {
-                    unit.point = point;
+                    (unit.epoch, unit.point) = (base_epoch, point);
                     if let Some(open) = &mut unit.window {
                         open.kind = wire(now.kind).into();
                     }
@@ -676,13 +685,18 @@ impl Runner {
             match point.state {
                 PointState::Ready => self.apply(Event::PointReady { epoch, point: id }, ""),
                 PointState::Failed { why } => {
-                    if epoch == self.trace.epoch && self.trace.failed.insert(id.0.clone()) {
-                        self.tell(What::PointFailed(proto::PointFailed { epoch, point: id.0.clone(), why }));
-                    }
+                    self.point_failed(epoch, &id, why);
                     self.apply(Event::PointFailed { epoch, point: id }, "");
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Пишет проваленную точку текущей эпохи — один раз, от кластера она или по сроку.
+    fn point_failed(&mut self, epoch: u64, point: &PointId, why: String) {
+        if epoch == self.trace.epoch && self.trace.failed.insert(point.0.clone()) {
+            self.tell(What::PointFailed(proto::PointFailed { epoch, point: point.0.clone(), why }));
         }
     }
 
