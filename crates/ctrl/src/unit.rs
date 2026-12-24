@@ -167,7 +167,9 @@ pub(crate) async fn run(
             },
             Some(done) = runner.jobs.join_next() => match done {
                 Ok(done) => runner.done(done),
-                Err(error) => std::panic::resume_unwind(error.into_panic()),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                // Задачу отменяет только остановка рантайма.
+                Err(_) => return,
             },
             () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 runner.apply(Event::Tick, "");
@@ -216,6 +218,10 @@ impl Runner {
                 self.boot_id = Some(armed.boot_id.clone());
                 self.dropped = armed.dropped;
                 self.common.journal.add(&self.id, &armed.name, armed.term);
+                // Тревога о прошлой неудачной подготовке больше не о чем.
+                if let Some(old) = self.common.journal.unit(&self.id).filter(|unit| !unit.alarm.is_empty()) {
+                    self.tell(What::Alarm(proto::Alarm { text: old.alarm, raised: false }));
+                }
                 self.common.journal.update(&self.id, |unit, _| unit.standby.clone_from(&self.standby));
                 self.settle(armed.worker);
                 self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
@@ -287,6 +293,11 @@ impl Runner {
     fn refuse(&mut self, refusal: &Status) {
         self.inbox.close();
         self.apply(Event::Rejected, refusal.message());
+        // Машину, уже показанную в `Status`, причина отказа должна быть видна там же.
+        if self.common.journal.unit(&self.id).is_some() {
+            let text = format!("защита не начата: {}", refusal.message());
+            self.tell(What::Alarm(proto::Alarm { text, raised: true }));
+        }
         while let Ok(input) = self.inbox.try_recv() {
             if let Input::Protect { standby, reply } = input {
                 self.waiting.push_back((standby, reply));
@@ -307,12 +318,16 @@ impl Runner {
                 continue;
             }
             self.checking = true;
-            let common = self.common.clone();
+            let (common, id) = (self.common.clone(), self.id.clone());
             self.jobs.spawn(async move {
                 let limit = common.settings.cloud_timeout;
-                let fit = within(limit, known_worker(&*common.cloud, &standby)).await.map_err(|why| match why {
+                let marked = async {
+                    known_worker(&*common.cloud, &standby).await?;
+                    common.cloud.set_standby(&id, &standby).await
+                };
+                let fit = within(limit, marked).await.map_err(|why| match why {
                     Failure::Refused(why) => Status::failed_precondition(why),
-                    Failure::Retry(why) => Status::unavailable(format!("узлы не прочитаны: {why}")),
+                    Failure::Retry(why) => Status::unavailable(format!("резервный воркер не записан: {why}")),
                 });
                 Done::Standby(standby, reply, fit)
             });
@@ -626,6 +641,7 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Arme
     if !status.fault.is_empty() {
         return refused(format!("агент не держит вывод: {}", status.fault));
     }
+    cloud.set_standby(id, standby).await?;
     let points = cloud.points(id).await?;
     let taken = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|mark| mark.epoch).max();
     let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);

@@ -16,6 +16,8 @@ use crate::link::Inside;
 pub(crate) const TERM: &str = "lazarus.term";
 const EPOCH: &str = "lazarus.epoch";
 const BOOT_ID: &str = "lazarus.boot_id";
+/// Метка защищаемой машины: по ней новый запуск находит, что защищать и где поднимать.
+pub(crate) const STANDBY: &str = "lazarus.standby";
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.
 const QUEUED: usize = 64;
 
@@ -88,6 +90,10 @@ pub trait Cloud: Inside {
     async fn remove_point(&self, point: &str) -> Result<(), Failure>;
     /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
     async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
+    /// Машины под защитой: те, что помечены [`Cloud::set_standby`].
+    async fn protected(&self) -> Result<Vec<Machine>, Failure>;
+    /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются.
+    async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure>;
     async fn nodes(&self) -> Result<Vec<Node>, Failure>;
     /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
     fn events(&self) -> mpsc::Receiver<CloudEvent>;
@@ -157,6 +163,25 @@ impl Cloud for Virtax {
         if !has {
             self.client.machine(machine).add_service(UsesService::new(GUEST_SERVICE)).await?;
         }
+        Ok(())
+    }
+
+    async fn protected(&self) -> Result<Vec<Machine>, Failure> {
+        let mut machines = self.client.machines().list().await?;
+        machines.retain(|machine| machine.labels.contains_key(STANDBY));
+        Ok(machines)
+    }
+
+    async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure> {
+        let Some(now) = self.machine(machine).await? else {
+            return Err(Failure::Refused(format!("машины {machine} нет")));
+        };
+        if now.labels.get(STANDBY).is_some_and(|marked| marked == standby) {
+            return Ok(());
+        }
+        let mut labels = now.labels;
+        labels.insert(STANDBY.to_owned(), standby.to_owned());
+        self.client.machine(machine).update().labels(labels).await?;
         Ok(())
     }
 

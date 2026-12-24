@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{Cloud, CloudEvent, Node};
+use crate::cloud::{Cloud, CloudEvent, Node, STANDBY, TERM};
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
@@ -83,7 +83,8 @@ pub struct Fleet {
 }
 
 impl Fleet {
-    /// `heard` — канал того же `link`; `table` — `LAZARUS_WORKER_ADDRS` для [`Workers::new`].
+    /// `heard` — канал того же `link`; `table` — `LAZARUS_WORKER_ADDRS` для [`Workers::new`]. Машины, защищённые прошлым
+    /// запуском, берутся под защиту снова и видны в журнале при любом исходе.
     pub fn start(
         cloud: Arc<dyn Cloud>,
         link: Link,
@@ -99,6 +100,7 @@ impl Fleet {
         routing.spawn(route_link(common.clone(), units.clone(), heard));
         routing.spawn(route_cloud(common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
+        routing.spawn(restore(common.clone(), units.clone()));
         Self { common, units, _routing: routing }
     }
 
@@ -121,11 +123,7 @@ impl Fleet {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
         } else {
-            let (inbox, received) = mpsc::unbounded_channel();
-            let worker = Place::default();
-            units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
-            let id = machine.to_owned();
-            tokio::spawn(unit::run(self.common.clone(), id, (standby, reply), worker, received));
+            begin(&self.common, &mut units, machine, standby, reply);
         }
         answered
     }
@@ -144,6 +142,39 @@ impl Fleet {
             Worker { name: node.name, alive: node.alive, linked, silent_ms }
         };
         nodes.into_iter().map(worker).collect()
+    }
+}
+
+/// Заводит исполнителя машины на место прежнего.
+fn begin(common: &Arc<Common>, units: &mut HashMap<String, Unit>, machine: &str, standby: String, reply: Reply) {
+    let (inbox, received) = mpsc::unbounded_channel();
+    let worker = Place::default();
+    units.insert(machine.to_owned(), Unit { inbox, worker: worker.clone() });
+    tokio::spawn(unit::run(common.clone(), machine.to_owned(), (standby, reply), worker, received));
+}
+
+/// Защищает помеченные машины. Успевший раньше `protect` оператора главнее метки.
+async fn restore(common: Arc<Common>, units: Units) {
+    let machines = loop {
+        match tokio::time::timeout(common.settings.cloud_timeout, common.cloud.protected()).await {
+            Ok(Ok(machines)) => break machines,
+            failed => tracing::warn!(?failed, "защищаемые машины не прочитаны"),
+        }
+        tokio::time::sleep(common.settings.machine.retry).await;
+    };
+    for machine in machines {
+        let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
+        let id = machine.id.to_string();
+        let mut units = lock(&units);
+        if units.get(&id).is_some_and(|unit| !unit.inbox.is_closed()) {
+            continue;
+        }
+        let term = machine.labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1);
+        common.journal.add(&id, &machine.name, term);
+        common.journal.update(&id, |unit, _| unit.standby.clone_from(&standby));
+        // Ответа никто не ждёт: исход виден в журнале.
+        let (reply, _) = mpsc::channel(1);
+        begin(&common, &mut units, &id, standby, reply);
     }
 }
 

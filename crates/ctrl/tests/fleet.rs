@@ -99,6 +99,14 @@ impl Cloud for Wrapped {
         self.real.add_guest(machine).await
     }
 
+    async fn protected(&self) -> Result<Vec<virtax::Machine>, Failure> {
+        self.real.protected().await
+    }
+
+    async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure> {
+        self.real.set_standby(machine, standby).await
+    }
+
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {
         let slow = self.slow_nodes.lock().unwrap().take();
         if let Some(slow) = slow {
