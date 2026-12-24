@@ -15,7 +15,7 @@ use contracts::lazarus::{
     SealRequest, StatusAnswer, StatusRequest,
 };
 use contracts::{CTRL_NAME, GUEST_SERVICE, GuardCall};
-use lazarus_fake_virtax::{Fake, NETWORK};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use prost::Message;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
@@ -251,6 +251,14 @@ impl Stand {
         };
         machine.id.to_string()
     }
+
+    /// Машина создана на воркере, но так и не запускается.
+    async fn starting_machine(&self, worker: &str) -> String {
+        let boot = self.client.disks().from_image("library/redis:8").wait().await.expect("диск");
+        self.fake.set_delays(Delays { start: Duration::from_secs(3600), ..Delays::default() });
+        let creating = self.client.machines().create_oci(&boot.id, Size::default());
+        creating.net(Net::new("net0", NETWORK)).on(worker).await.expect("машина").id.to_string()
+    }
 }
 
 /// Агент, у которого `Seal` не отвечает никогда: так выглядит зависший гость.
@@ -331,10 +339,10 @@ async fn commands_reach_the_guest_and_answers_come_back() {
     link.command(104, &machine, StatusRequest {}, AMPLE_MS);
     let deaf = link.answer().await;
     assert_eq!((deaf.call, deaf.code), (104, 14), "агент не слушает: {}", deaf.error);
-    stand.client.machine(&*machine).stop().force().wait().await.expect("остановка");
-    link.command(105, &machine, StatusRequest {}, AMPLE_MS);
-    let stopped = link.answer().await;
-    assert_eq!((stopped.call, stopped.code), (105, 14), "машина остановлена: {}", stopped.error);
+    let starting = stand.starting_machine("worker-1").await;
+    link.command(105, &starting, StatusRequest {}, AMPLE_MS);
+    let early = link.answer().await;
+    assert_eq!((early.call, early.code), (105, 14), "машина ещё не запущена: {}", early.error);
 
     assert!(!stand.host.log().contains(TOKEN), "токен в журнале");
 }

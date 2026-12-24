@@ -182,15 +182,15 @@ async fn ask(
     Ok(answer)
 }
 
-/// Отказ `Hosted.Call` кодами контракта `Link`. У своих отказов virtax есть подробности в статусе; без них это ответ
-/// агента или обрыв, и код остаётся.
+/// Отказ `Hosted.Call` кодами контракта `Link`. Догадка, проверена только на подделке: у своих отказов virtax есть
+/// подробности в статусе; без них это ответ агента или обрыв, и код остаётся.
 fn relayed(status: Status) -> Status {
     if status.details().is_empty() {
         return status;
     }
     let message = status.message().to_owned();
     match Error::from(status) {
-        // 5 — только «машины на этом воркере нет».
+        // 5 — только «машины на этом воркере нет»; SDK узнаёт такой отказ, если он пришёл с кодом `NOT_FOUND`.
         Error::Missing(Missing::Other { name, .. }) if name == "virtax.cluster.NoSuchCaller" => {
             Status::not_found(message)
         }
