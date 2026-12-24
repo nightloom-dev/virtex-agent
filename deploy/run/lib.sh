@@ -15,6 +15,7 @@ VIRTAX_VERSION=0.1.18
 VIRTAX_BUILD=b987270b0e13a273 # поле cluster в manifest.json этого релиза
 RUN_ARGS=("$@")             # аргументы подключившего скрипта — для строки «команда»
 CLEANUPS=()
+OWN_NAMES=()                # как узлы зовут себя сами: в их журналах и в ошибках sudo
 
 die() { printf 'ошибка: %s\n' "$*" >&2; exit 1; }
 
@@ -91,12 +92,17 @@ hardware() {
 # result_start ИМЯ — results/<время>-<имя>.md с шапкой; путь — в $RESULT. Итог (и провал, и прерывание)
 # дописывается при выходе, адреса и имена серверов из файла вычищаются (ADR-0010). Не собралась шапка — файла нет.
 result_start() {
-    local name=$1 version commit hw now changes
+    local name=$1 version commit hw now changes list node own
     version=$(cluster_version)
     commit=$(git -C "$ROOT" rev-parse --short HEAD)
     changes=$(git -C "$ROOT" status --porcelain -- . ':(exclude)results')
     [[ -z $changes ]] || commit+=" (есть незакоммиченные правки)"
     hw=$(hardware)
+    list=$(nodes)
+    for node in $list; do
+        own=$(ssh_node "$node" 'uname -n; timeout 5 hostname -f 2>/dev/null || true') || die "$node: узел не назвал своё имя"
+        mapfile -t -O "${#OWN_NAMES[@]}" OWN_NAMES <<<"$own"
+    done
     now=$(date -u +%Y-%m-%dT%H%M%SZ)
     mkdir -p "$ROOT/results"
     RESULT=$ROOT/results/$now-$name.md
@@ -141,33 +147,60 @@ result_finish() {
     exit "$code"
 }
 
-# scrub ФАЙЛ — заменяет на <адрес> известные адреса и имена серверов из окружения и всё похожее на IPv4 и IPv6.
-scrub() {
-    local file=$1 var value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
-    local -a known=() hide=()
+# ssh_names ЦЕЛЬ — под какими именами ssh пишет о ней в своих ошибках: там не псевдоним из ~/.ssh/config, а логин и
+# настоящее имя, и не только самого узла, но и промежуточных. Их тоже записывают псевдонимами. -G к узлам не ходит.
+ssh_names() {
+    local i key value login jump
+    local -a ask=("$1")
+    for ((i = 0; i < ${#ask[@]} && i < 16; i++)); do # предел — на случай промежуточных по кругу
+        while read -r key value; do
+            case $key in
+                user) login=$value ;; # в ответе идёт раньше имён
+                hostname | hostkeyalias) echo "$login@$value" ;;
+                proxyjump)
+                    for jump in ${value//,/ }; do
+                        echo "$jump"
+                        ask+=("ssh://${jump#ssh://}") # без ssh:// порт сочтут частью имени
+                    done
+                    ;;
+            esac
+        done < <(ssh -G -- "${ask[i]}" 2>/dev/null)
+    done
+}
+
+# Всё, что выдаёт стенд, по одному в строке: адреса и имена из окружения, от ssh и от самих узлов.
+stand_names() {
+    local var
+    printf '%s\n' "${OWN_NAMES[@]}"
     for var in "${!LAZARUS_@}" VIRTAX_API; do
         case $var in
             VIRTAX_API | LAZARUS_*_SSH | LAZARUS_*_AT | LAZARUS_PUBLIC_ADDRESS | LAZARUS_CTRL | LAZARUS_NVME_PATH) ;;
             *) continue ;;
         esac
-        known+=("${!var:-}")
-        # В своих ошибках ssh пишет не псевдоним из ~/.ssh/config, а настоящие имена узла и промежуточных. -G к узлу не ходит.
-        [[ $var != LAZARUS_*_SSH || -z ${!var:-} ]] || mapfile -t -O "${#known[@]}" known < <(
-            ssh -G -- "${!var}" 2>/dev/null | awk '$1 == "hostname" || $1 == "proxyjump" { gsub(",", "\n", $2); print $2 }')
+        printf '%s\n' "${!var:-}"
+        [[ $var != LAZARUS_*_SSH || -z ${!var:-} ]] || ssh_names "${!var}"
     done
-    for value in "${known[@]}"; do
+}
+
+# scrub ФАЙЛ — заменяет на <адрес> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6.
+scrub() {
+    local file=$1 value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
+    local -a hide=()
+    while read -r value; do
         host=${value#*://}
-        host=${host#*@}
         host=${host%%/*}
+        [[ $host != *@* ]] || hide+=("${host%@*}") # логин встречается и сам по себе: /home/<логин>
+        host=${host##*@}
         hide+=("$value" "$host")
         if [[ $host =~ ^([^:]+|\[.*\]):[0-9]+$ ]]; then hide+=("${BASH_REMATCH[1]}"); fi
-    done
+    done < <(stand_names)
     # Длинные раньше коротких: иначе от ctl.example.net при коротком имени ctl останется домен.
     mapfile -t hide < <(printf '%s\n' "${hide[@]}" | awk '{ print length "\t" $0 }' | sort -rn | cut -f 2-)
     text=$(<"$file")
     for value in "${hide[@]}"; do
         case $value in
-            ?? | ? | '' | control | worker1 | worker2) ;; # короткое и имя роли ничего не выдают, а текст портят
+            # Короткое, имя роли и общие слова ничего не выдают, а текст портят.
+            ?? | ? | '' | control | worker1 | worker2 | root | ubuntu | debian | admin | localhost | lazarus | virtax) ;;
             *) text=${text//"$value"/<адрес>} ;;
         esac
     done

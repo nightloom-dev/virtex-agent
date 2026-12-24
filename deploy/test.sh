@@ -42,9 +42,26 @@ echo "{\"build\":\"${STUB_BUILD:-b987270b0e13a273}\",\"differing\":[${STUB_DIFFE
 EOF
 cat >"$copy/stub/ssh" <<'EOF'
 #!/bin/sh
-for last; do :; done
-[ "$1" != -G ] || { printf 'user u\nhostname real-name.example.net\nproxyjump op@jump.example.org:2222,b2.example.org\n'; exit; }
+for last; do target=$prev prev=$last; done
+# Ответ -G — как у настоящего ssh, только короче. Имя промежуточного он понимает лишь после ssh://, а перебирающий их
+# по кругу здесь не остановится сам: outer ведёт обратно к bastion.
+[ "$1" != -G ] || {
+    case $last in
+        ssh://op@bastion:2222 | ssh://bastion) printf 'user op\nhostname jump.example.org\nproxyjump outer\n' ;;
+        ssh://outer) printf 'user op\nhostname outer-gate.example.org\nproxyjump bastion\n' ;;
+        ssh://*) printf 'user op\nhostname %s\n' "${last#ssh://}" ;;
+        *) printf 'user ops-login\nhostname real-name.example.net\nhostkeyalias key-alias\n'
+            printf 'proxyjump op@bastion:2222,b2.example.org\n' ;;
+    esac
+    exit
+}
 case $last in
+    *'uname -n'*)
+        case $target in
+            u@w1) echo own-first ;;
+            u@w2) echo own-second ;;
+            *) printf 'own-name\nown-name.internal.example\n' ;;
+        esac ;;
     *installed-server-version-control*) echo "${STUB_RELEASE:-0.1.18}" ;;
     *'tar -x'*) cat >"$HOME/stage.tar" ;;
     *'uname -r && '* | *'sudo -n true'*) echo 6.17.0 ;;
@@ -64,6 +81,8 @@ git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
 # Имя узла — начало имени API: вычистить надо оба целиком.
 stubbed=(PATH="$copy/stub:$PATH" VIRTAX_API=https://stand-host.lab.example/ VIRTAX_API_KEY=x LAZARUS_LAYOUT=single
     LAZARUS_CONTROL_SSH=u@stand-host LAZARUS_CONTROL_AT=192.0.2.10)
+cluster=(LAZARUS_LAYOUT=cluster LAZARUS_WORKER1_SSH=u@w1 LAZARUS_WORKER2_SSH=u@w2 LAZARUS_INGRESS_AT=192.0.2.11
+    LAZARUS_PUBLIC_ADDRESS=192.0.2.12)
 
 cat >"$copy/deploy/run/probe.sh" <<'EOF'
 # shellcheck shell=bash
@@ -71,8 +90,10 @@ cat >"$copy/deploy/run/probe.sh" <<'EOF'
 mode=$1
 result_start probe
 tidy() {
-    # Так ssh называет узел, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
-    echo "ssh: connect to host real-name.example.net port 22: через jump.example.org и b2.example.org не вышло" >&2
+    # Так ssh называет узел и промежуточных, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
+    echo "ssh: connect to host real-name.example.net port 22: через outer-gate.example.org, jump.example.org, bastion" >&2
+    echo "ops-login@real-name.example.net: Permission denied (key-alias), /home/ops-login" >&2
+    echo "Dec 24 00:12:01 own-first lazarus-host[812]: own-second, own-name.internal.example, at-name.example.net"
     case $mode in
         tidy-fails) false ;;
         *-again) kill -INT 0; sleep 30 ;; # ещё один Ctrl-C: терминал шлёт его всей группе процессов
@@ -99,10 +120,15 @@ chmod +x "$copy/late/sed"
 
 # probe АРГУМЕНТ КОД ИТОГ [ЧТО СКАЗАНО ОБ УБОРКЕ]. Читатель вывода уходит после первой строки; setsid — своя группа процессов.
 probe() {
-    local code=0 report tidied=${4:-$'connect to host <адрес> port 22: через <адрес> и <адрес> не вышло\nуборка выполнена'}
+    local code=0 report tidied=${4:-$'connect to host <адрес> port 22: через <адрес>, <адрес>, <адрес>
+<адрес>: Permission denied (<адрес>), /home/<адрес>
+Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <адрес>
+уборка выполнена'}
     rm -rf "$copy/results"
     mkdir "$copy/results" && touch "$copy/results/earlier.md"
-    clean "${stubbed[@]}" PATH="$copy/late:$copy/stub:$PATH" setsid -w bash "$copy/deploy/run/probe.sh" "$1" 2>"$copy/err" | head -n 1 >/dev/null || code=$?
+    # LAZARUS_CONTROL_AT здесь — имя, которое больше ниоткуда не известно.
+    clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_CONTROL_AT=at-name.example.net PATH="$copy/late:$copy/stub:$PATH" \
+        setsid -w bash "$copy/deploy/run/probe.sh" "$1" 2>"$copy/err" | head -n 1 >/dev/null || code=$?
     ((code == $2)) || die "прогон $1: код $code вместо $2"
     [[ -z ${4:-} || $(<"$copy/err") == *"$4"* ]] || die "прогон $1: в stderr нет '$4': $(<"$copy/err")"
     report=$(cat "$copy"/results/*-probe.md)
@@ -110,7 +136,8 @@ probe() {
         "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
-    for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example." "lab.example" "192.0.2" "fd00" "db8"; do
+    for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
+        "192.0.2" "fd00" "db8"; do
         [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
     done
 }
@@ -120,7 +147,7 @@ probe INT 130 "ПРОВАЛ, код 130"
 probe TERM 143 "ПРОВАЛ, код 143"
 probe HUP 129 "ПРОВАЛ, код 129"
 probe PIPE 141 "ПРОВАЛ, код 141"
-probe TERM-storm 143 "ПРОВАЛ, код 143"
+for _ in 1 2 3; do probe TERM-storm 143 "ПРОВАЛ, код 143"; done # второй сигнал попадает в опасный миг не каждый раз
 probe tidy-fails 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 1"
 probe HUP-again 129 "ПРОВАЛ, код 129" "уборка tidy не удалась, код 130"
 probe ok-again 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 130"
@@ -140,8 +167,6 @@ refuses "а не 0.1.18" STUB_RELEASE=0.1.17
 refuses "control: нет /dev/kvm" STUB_NO_KVM=1
 
 clean "${stubbed[@]}" "$copy/deploy/run/first-day.sh" >/dev/null || die "first-day не прошёл на годных узлах"
-cluster=(LAZARUS_LAYOUT=cluster LAZARUS_WORKER1_SSH=u@w1 LAZARUS_WORKER2_SSH=u@w2 LAZARUS_INGRESS_AT=192.0.2.11
-    LAZARUS_PUBLIC_ADDRESS=192.0.2.12)
 clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth1 "$copy/deploy/run/first-day.sh" >/dev/null ||
     die "first-day не прошёл на годном кластере"
 fails_naming LAZARUS_INGRESS_IF "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth0 "$copy/deploy/run/first-day.sh"
