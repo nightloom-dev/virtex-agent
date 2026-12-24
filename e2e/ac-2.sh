@@ -14,9 +14,10 @@ echo f >/proc/sysrq-trigger; sleep 0.2; dmesg | grep "Killed process" | grep -q 
 agent_answers() {
     printf '\x78\x00' | vx machine call "$MACHINE" lazarus-guest /lazarus.v1.Guard/Status >/dev/null 2>&1
 }
-# Адрес — из той же сети, но ничей: пакеты уходят в очередь и дальше воркера не нужны.
+# Адрес — из той же сети, но ничей: пакеты уходят в очередь и дальше воркера не нужны. nice — чтобы поток не отнимал
+# процессор у init: на медленной машине virtax иначе теряет с ней связь.
 flood() {
-    guest "$MACHINE" "bash -c 'for i in \$(seq $AC2_SOCKETS); do
+    guest "$MACHINE" "nice -n 19 bash -c 'for i in \$(seq $AC2_SOCKETS); do
 dd if=/dev/zero bs=1 count=200 2>/dev/null >/dev/udp/${ADDRESS%.*}.250/9; done'"
 }
 
