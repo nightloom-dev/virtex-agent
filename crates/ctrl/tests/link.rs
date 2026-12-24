@@ -65,8 +65,12 @@ struct Host {
 
 impl Host {
     fn open(link: &Link) -> Self {
+        Self::open_from(link, LOCAL)
+    }
+
+    fn open_from(link: &Link, address: &str) -> Self {
         let (say, said) = mpsc::unbounded_channel();
-        let peer: IpAddr = LOCAL.parse().unwrap();
+        let peer: IpAddr = address.parse().unwrap();
         let heard = link.open(peer, UnboundedReceiverStream::new(said)).unwrap();
         Self { say, heard }
     }
@@ -76,13 +80,20 @@ impl Host {
     }
 
     async fn command(&mut self) -> CtrlSaid {
-        self.heard.next().await.expect("команда").expect("без отказа")
+        let heard = tokio::time::timeout(SOON, self.heard.next()).await;
+        heard.expect("команда в этот поток").expect("поток открыт").expect("без отказа")
     }
 }
 
-fn status(link: &Link, timeout: Duration) -> tokio::task::JoinHandle<Result<StatusAnswer, Status>> {
+type Call = tokio::task::JoinHandle<Result<StatusAnswer, Status>>;
+
+fn status(link: &Link, timeout: Duration) -> Call {
+    status_of(link, "worker-0", timeout)
+}
+
+fn status_of(link: &Link, worker: &'static str, timeout: Duration) -> Call {
     let link = link.clone();
-    tokio::spawn(async move { link.call("worker-0", "mch_1", &StatusRequest {}, timeout).await })
+    tokio::spawn(async move { link.call(worker, "mch_1", &StatusRequest {}, timeout).await })
 }
 
 #[tokio::test(start_paused = true)]
@@ -103,6 +114,69 @@ async fn call_gets_its_answer_or_error() {
     assert_eq!(first.await.unwrap().unwrap().sealed, 4);
     let refused = second.await.unwrap().unwrap_err();
     assert_eq!((refused.code(), refused.message()), (Code::NotFound, "отказ агента"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_answer_to_the_previous_run_does_not_finish_a_new_call() {
+    let (before, _events, _) = link(LOCAL);
+    let mut host = Host::open(&before);
+    let _unanswered = status(&before, Duration::ZERO);
+    let old = host.command().await;
+
+    // Номера идут от настоящих часов, фейковое время их не двигает; перезапуск занимает не меньше миллисекунды.
+    std::thread::sleep(Duration::from_millis(1));
+    let (after, _events, _) = link(LOCAL);
+    let mut host = Host::open(&after);
+    let call = status(&after, Duration::ZERO);
+    let new = host.command().await;
+    assert!(new.call > old.call, "{} после {}", new.call, old.call);
+    host.say(answered(old.call, 0, 1));
+    host.say(answered(new.call, 0, 2));
+    assert_eq!(call.await.unwrap().unwrap().sealed, 2);
+}
+
+/// Пока `first` бьётся полсекунды, пропажа приходит одна — о `worker-1`.
+async fn only_second_is_lost(first: &Host, events: &mut mpsc::UnboundedReceiver<LinkEvent>) {
+    for _ in 0..5 {
+        first.say(heartbeat());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(events.try_recv(), Ok(LinkEvent::HeartbeatLost { worker: "worker-1".into() }));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_workers_do_not_mix_up() {
+    let (link, mut events, _) = link(LOCAL);
+    let cluster = nodes(&[("worker-0", LOCAL), ("worker-1", "127.0.0.2")]);
+    link.set_workers(Workers::new("", &cluster).unwrap());
+    let mut first = Host::open(&link);
+    let mut second = Host::open_from(&link, "127.0.0.2");
+
+    // Команда приходит в поток названного воркера.
+    let to_first = status_of(&link, "worker-0", Duration::from_secs(60));
+    let asked_first = first.command().await;
+    let to_second = status_of(&link, "worker-1", Duration::from_secs(60));
+    second.command().await;
+
+    // Сосед отвечает чужим номером.
+    second.say(answered(asked_first.call, 0, 7));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!to_first.is_finished());
+
+    // Сосед замолчал: пропажа только о нём.
+    second.say(heartbeat());
+    only_second_is_lost(&first, &mut events).await;
+    second.say(heartbeat());
+    assert_eq!(events.recv().await, Some(LinkEvent::HeartbeatBack { worker: "worker-1".into() }));
+
+    // Сосед оборвался: его вызов завершён, вызов первого ждёт дальше.
+    drop(second);
+    assert_eq!(to_second.await.unwrap().unwrap_err().code(), Code::Unavailable);
+    only_second_is_lost(&first, &mut events).await;
+    assert!(!to_first.is_finished());
+    first.say(answered(asked_first.call, 0, 4));
+    assert_eq!(to_first.await.unwrap().unwrap().sealed, 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -270,6 +344,7 @@ fn table_replaces_the_node_address() {
         ("worker-0=10.0.0.20:7600", "не IP-адрес"),
         ("worker-0", "имя=адрес"),
         ("worker-0=10.0.0.21", "чей поток"),
+        ("worker-0=10.0.0.20,worker-0=10.0.0.22", "worker-0 записан дважды"),
     ] {
         let refused = Workers::new(table, &cluster).unwrap_err();
         assert!(refused.contains(why), "{table}: {refused}");

@@ -60,6 +60,9 @@ impl Workers {
             if !nodes.iter().any(|(node, _)| node == name) {
                 return Err(format!("«{entry}»: такого воркера в кластере нет"));
             }
+            if listed.iter().any(|&(other, _)| other == name) {
+                return Err(format!("«{entry}»: воркер {name} записан дважды"));
+            }
             listed.push((name, address.trim()));
         }
         let rest: Vec<_> = nodes

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contracts::GuardCall;
 use contracts::lazarus::host_said::Said;
@@ -67,7 +67,7 @@ struct State {
     /// С какого момента у воркера нет потока; не было ни одного — с запуска.
     gone: HashMap<String, Instant>,
     beats: HashMap<String, watch::Sender<()>>,
-    /// Номера потоков и вызовов.
+    /// Номера потоков и вызовов; начинаются с времени запуска в микросекундах.
     last: u64,
 }
 
@@ -86,8 +86,12 @@ pub struct Link(Arc<Shared>);
 impl Link {
     pub fn new(token: Token, inside: impl Inside) -> (Self, mpsc::UnboundedReceiver<LinkEvent>) {
         let (events, received) = mpsc::unbounded_channel();
+        // Следующий запуск начинает выше прошлого, пока часы не переведены назад: опоздавший ответ на вызов прошлого
+        // запуска не совпадёт с номером нового.
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).expect("часы раньше 1970 года");
+        let state = State { last: since_epoch.as_micros() as u64, ..State::default() };
         let shared =
-            Shared { token, inside: Box::new(inside), events, started: Instant::now(), state: Mutex::default() };
+            Shared { token, inside: Box::new(inside), events, started: Instant::now(), state: Mutex::new(state) };
         (Self(Arc::new(shared)), received)
     }
 
