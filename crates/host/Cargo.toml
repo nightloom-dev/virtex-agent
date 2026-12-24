@@ -14,10 +14,10 @@ tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+virtax.workspace = true
 virtax-cluster-proto.workspace = true
 
 [dev-dependencies]
 lazarus-fake-virtax.workspace = true
 prost.workspace = true
 rcgen.workspace = true
-virtax.workspace = true

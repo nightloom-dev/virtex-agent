@@ -16,6 +16,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
+use virtax::{Error, Missing};
 use virtax_cluster_proto::hosted_client::HostedClient;
 use virtax_cluster_proto::{HostedCallRequest, HostedCallStart, HostedChunk, hosted_call_request as hosted};
 
@@ -23,7 +24,7 @@ const HEARTBEAT: Duration = Duration::from_millis(100);
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 /// Больше не ждём: пока потока нет, контроллер ходит к машинам запасным путём.
 const MAX_PAUSE: Duration = Duration::from_secs(2);
-/// Сколько ждём соединения, а потом — ответа на `Attach`.
+/// Срок каждого шага: соединение TCP, TLS-рукопожатие, ответ на `Attach`.
 const CONNECT: Duration = Duration::from_secs(3);
 /// Тайм-аут вызова, если команда его не назвала.
 const CALL: Duration = Duration::from_secs(1);
@@ -42,7 +43,11 @@ impl Host {
     pub fn new(ctrl: &str, ca: &str, token: &str, worker: &Path) -> anyhow::Result<Self> {
         // Без TLS токен ушёл бы открытым текстом.
         anyhow::ensure!(ctrl.starts_with("https://"), "ctrl в конфиге должен начинаться с https://");
-        let tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)).domain_name(CTRL_NAME);
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca))
+            .domain_name(CTRL_NAME)
+            // `connect_timeout` ниже рукопожатия не касается.
+            .timeout(CONNECT);
         let ctrl = Endpoint::from_shared(ctrl.to_owned())
             .and_then(|endpoint| endpoint.tls_config(tls))
             .context("ctrl и ca из конфига")?
@@ -64,13 +69,13 @@ impl Host {
         let mut sequence = 0;
         let mut pause = FIRST_PAUSE;
         loop {
-            let began = Instant::now();
-            match self.session(&mut sequence).await {
+            let mut opened = None;
+            match self.session(&mut sequence, &mut opened).await {
                 Ok(()) => tracing::warn!("контроллер закрыл поток"),
                 Err(error) => tracing::warn!("нет потока к контроллеру: {error:#}"),
             }
             // Поток, проживший недолго (вытеснен, отказ), паузу не сбрасывает.
-            if began.elapsed() > MAX_PAUSE {
+            if opened.is_some_and(|at: Instant| at.elapsed() > MAX_PAUSE) {
                 pause = FIRST_PAUSE;
             }
             sleep(pause).await;
@@ -85,8 +90,8 @@ impl Host {
     }
 
     /// Один поток от открытия до обрыва. Всё начатое по его командам умирает вместе с ним: номера вызовов чужому потоку
-    /// ничего не значат.
-    async fn session(&self, sequence: &mut u64) -> anyhow::Result<()> {
+    /// ничего не значат. В `opened` — когда контроллер принял `Attach`.
+    async fn session(&self, sequence: &mut u64, opened: &mut Option<Instant>) -> anyhow::Result<()> {
         let (say, said) = mpsc::channel(QUEUED);
         say.try_send(self.heartbeat(sequence)).context("первый heartbeat")?;
         let channel = self.ctrl.connect().await?;
@@ -94,6 +99,7 @@ impl Host {
         request.metadata_mut().insert("authorization", self.authorization.clone());
         let attached = timeout(CONNECT, LinkClient::new(channel).attach(request)).await;
         let mut commands = attached.context("Attach без ответа")??.into_inner();
+        *opened = Some(Instant::now());
         tracing::info!("поток к контроллеру открыт");
 
         let mut beat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -146,7 +152,6 @@ async fn carry(
     let answered = match answer {
         Ok(answer) => Answered { call, answer, error: String::new(), code: Code::Ok as u32 },
         Err(status) => {
-            tracing::debug!(machine, method, code = ?status.code(), "{}", status.message());
             let error = status.message().to_owned();
             Answered { call, answer: Vec::new(), error, code: status.code() as u32 }
         }
@@ -169,10 +174,27 @@ async fn ask(
         HostedCallStart { machine: machine.to_owned(), service: GUEST_SERVICE.to_owned(), method: method.to_owned() };
     let parts = [hosted::Request::Start(start), hosted::Request::Chunk(HostedChunk { bytes: request })];
     let parts = parts.map(|part| HostedCallRequest { request: Some(part) });
-    let mut chunks = hosted.call(tokio_stream::iter(parts)).await?.into_inner();
+    let mut chunks = hosted.call(tokio_stream::iter(parts)).await.map_err(relayed)?.into_inner();
     let mut answer = Vec::new();
-    while let Some(chunk) = chunks.message().await? {
+    while let Some(chunk) = chunks.message().await.map_err(relayed)? {
         answer.extend(chunk.bytes);
     }
     Ok(answer)
+}
+
+/// Отказ `Hosted.Call` кодами контракта `Link`. У своих отказов virtax есть подробности в статусе; без них это ответ
+/// агента или обрыв, и код остаётся.
+fn relayed(status: Status) -> Status {
+    if status.details().is_empty() {
+        return status;
+    }
+    let message = status.message().to_owned();
+    match Error::from(status) {
+        // 5 — только «машины на этом воркере нет».
+        Error::Missing(Missing::Other { name, .. }) if name == "virtax.cluster.NoSuchCaller" => {
+            Status::not_found(message)
+        }
+        // Свой `FAILED_PRECONDITION` или `NOT_FOUND` virtax нельзя отдать как отказ агента или пропажу машины.
+        _ => Status::unavailable(message),
+    }
 }

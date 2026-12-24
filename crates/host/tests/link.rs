@@ -235,14 +235,20 @@ impl Stand {
 
     /// Машина с агентом на этом воркере.
     async fn machine(&self, worker: &str) -> String {
+        let machine = self.bare_machine(worker).await;
+        let added = self.client.machine(&*machine).add_service(UsesService::new(GUEST_SERVICE)).await;
+        added.expect("сервис");
+        machine
+    }
+
+    /// Машина без гостевого сервиса.
+    async fn bare_machine(&self, worker: &str) -> String {
         let boot = self.client.disks().from_image("library/redis:8").wait().await.expect("диск");
         let net = Net::new("net0", NETWORK);
         let arriving = self.client.machines().create_oci(&boot.id, Size::default()).net(net).on(worker).wait();
         let Arrival::Arrived(machine) = arriving.await.expect("машина") else {
             panic!("машина не дошла")
         };
-        let added = self.client.machine(&machine.id).add_service(UsesService::new(GUEST_SERVICE)).await;
-        added.expect("сервис");
         machine.id.to_string()
     }
 }
@@ -287,16 +293,18 @@ async fn commands_reach_the_guest_and_answers_come_back() {
     let elsewhere = stand.machine("worker-2").await;
     let mut link = stand.controller.attached().await;
 
-    // Первым — heartbeat, дальше подряд и не чаще раза в 100 мс.
+    // Первым — heartbeat, дальше подряд, раз в 100 мс: не чаще и без больших пропусков.
+    let reading = Instant::now();
     let mut sequences = Vec::new();
-    while sequences.len() < 5 {
+    while sequences.len() < 20 {
         match link.said().await {
             Said::Heartbeat(beat) => sequences.push(beat.sequence),
             other => panic!("до команд пришло {other:?}"),
         }
     }
-    assert_eq!(sequences, [1, 2, 3, 4, 5]);
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(sequences, (1..=20).collect::<Vec<u64>>());
+    assert!(started.elapsed() >= Duration::from_millis(1900));
+    assert!(reading.elapsed() <= Duration::from_secs(5), "heartbeat реже: {:?}", reading.elapsed());
 
     let mut call = 0;
     link.status(&mut call, &machine).await;
@@ -313,6 +321,20 @@ async fn commands_reach_the_guest_and_answers_come_back() {
     link.command(102, &elsewhere, StatusRequest {}, AMPLE_MS);
     let foreign = link.answer().await;
     assert_eq!((foreign.call, foreign.code), (102, 5), "машина другого воркера: {}", foreign.error);
+
+    // Свои отказы virtax: 9 и 5 остаются за агентом и пропажей машины.
+    let bare = stand.bare_machine("worker-1").await;
+    link.command(103, &bare, StatusRequest {}, AMPLE_MS);
+    let unserved = link.answer().await;
+    assert_eq!((unserved.call, unserved.code), (103, 14), "нет сервиса: {}", unserved.error);
+    stand.fake.guest_socket(stand.dir.0.join("nobody.sock"));
+    link.command(104, &machine, StatusRequest {}, AMPLE_MS);
+    let deaf = link.answer().await;
+    assert_eq!((deaf.call, deaf.code), (104, 14), "агент не слушает: {}", deaf.error);
+    stand.client.machine(&*machine).stop().force().wait().await.expect("остановка");
+    link.command(105, &machine, StatusRequest {}, AMPLE_MS);
+    let stopped = link.answer().await;
+    assert_eq!((stopped.call, stopped.code), (105, 14), "машина остановлена: {}", stopped.error);
 
     assert!(!stand.host.log().contains(TOKEN), "токен в журнале");
 }
@@ -391,15 +413,44 @@ async fn a_controller_with_a_foreign_certificate_is_refused() {
     let fake = Fake::start_free().await.expect("свободный адрес");
     let dir = Dir::new(&fake);
     let mut controller = Controller::start(any_port(), &Cert::new());
+    let started = Instant::now();
     let host = HostService::start(&dir.0, controller.at, &Cert::new().pem);
 
     let refused = async {
-        while host.log().matches("нет потока к контроллеру").count() < 3 {
+        while host.log().matches("нет потока к контроллеру").count() < 5 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     tokio::time::timeout(SOON, refused).await.expect("отказы в журнале");
+    // Паузы растут: 0,1 + 0,2 + 0,4 + 0,8 с до пятого отказа.
+    assert!(started.elapsed() >= Duration::from_millis(1400), "пауза не растёт: {:?}", started.elapsed());
     assert!(controller.attached.try_recv().is_err(), "поток открылся");
     assert!(host.log().contains("invalid peer certificate"), "{}", host.log());
     assert!(!host.log().contains(TOKEN), "токен в журнале");
+}
+
+#[tokio::test]
+async fn a_controller_silent_in_the_tls_handshake_is_dropped_and_the_pause_keeps_growing() {
+    let fake = Fake::start_free().await.expect("свободный адрес");
+    let dir = Dir::new(&fake);
+    let cert = Cert::new();
+    let listener = tokio::net::TcpListener::bind(any_port()).await.expect("порт");
+    let at = listener.local_addr().expect("адрес");
+    let _host = HostService::start(&dir.0, at, &cert.pem);
+
+    // TCP принят, а `ServerHello` не будет: хост обязан бросить попытку сам.
+    let (mut held, mut accepted) = (Vec::new(), Vec::new());
+    while held.len() < 5 {
+        let next = tokio::time::timeout(SOON, listener.accept()).await.expect("новая попытка");
+        held.push(next.expect("соединение").0);
+        accepted.push(Instant::now());
+    }
+    // Попытка длиннее наибольшей паузы, но потока не было: пауза растёт. Срок 3 с и пауза 0,8 с.
+    let last = accepted[4] - accepted[3];
+    assert!(last >= Duration::from_millis(3500), "пауза не растёт: {last:?}");
+
+    drop(listener);
+    let mut controller = Controller::start(at, &cert);
+    let mut link = controller.attached().await;
+    assert!(matches!(link.said().await, Said::Heartbeat(_)));
 }
