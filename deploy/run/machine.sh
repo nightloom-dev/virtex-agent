@@ -40,7 +40,8 @@ vx() {
     done
 }
 
-# vx_wait СРОК_С СЛОВА… — «vx … wait» со сроком; ошибка — в $VX_ERROR. Код 124 — срок вышел; нет связи (7) — ждём дальше.
+# vx_wait СРОК_С СЛОВА… — «vx … wait» со сроком; ошибка — в $VX_ERROR. Код 124 — срок вышел. Связь пропала: machine wait
+# выходит с кодом 7, и мы зовём его снова; point wait и disk wait не выходят, а ждут её до срока.
 vx_wait() {
     local limit=$1 rc end=$((SECONDS + $1))
     shift
@@ -199,9 +200,28 @@ capture_wait() {
     case $rc in
         0) CAPTURE_STATE=ready READY_MS=$(($(now_ms) - $3)) ;;
         7) CAPTURE_STATE=lost CAPTURE_ERROR=$(<"$VX_ERROR") ;;
-        124) CAPTURE_STATE=not-ready CAPTURE_ERROR="не готова за $2 с" ;;
+        124) capture_late "$1" "$2" ;;
         *) CAPTURE_STATE=failed CAPTURE_ERROR=$(<"$VX_ERROR") ;;
     esac
+}
+
+# capture_late ТОЧКА СРОК_С — срок вышел: точка не готова или связь пропадала? Отказ — только если связь была и кластер
+# сам говорит «не готова». Почему, virtax пишет лишь в waiting машины.
+capture_late() {
+    local point why
+    CAPTURE_STATE=lost
+    if grep -q 'Waiting for the API' "$VX_ERROR"; then
+        CAPTURE_ERROR="связь пропадала, пока ждали готовности"
+    elif ! point=$(timeout --foreground "$2" vx point get "$1" --json 2>"$VX_ERROR"); then
+        CAPTURE_ERROR="за $2 с ответа о точке нет"
+        [[ ! -s $VX_ERROR ]] || CAPTURE_ERROR+=": $(<"$VX_ERROR")"
+    elif jq -e .ready <<<"$point" >/dev/null; then
+        CAPTURE_ERROR="точка готова, но за $2 с ответ об этом не дошёл"
+    else
+        CAPTURE_STATE=not-ready
+        why=$(vx machine get "$(jq -r .of <<<"$point")" --json | jq -r '.waiting // empty') || true
+        CAPTURE_ERROR="не готова за $2 с: ${why:-причины virtax не назвал}"
+    fi
 }
 
 point_drop() { vx point remove "$1" --json >/dev/null; }
