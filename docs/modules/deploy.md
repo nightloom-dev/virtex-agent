@@ -29,24 +29,8 @@
 сейчас не отвечает) чтение и удаление повторяются, создание — нет; последняя ошибка — в файле `$VX_ERROR` и в строке
 «итог» прерванного прогона.
 
-| Функция | Что делает и печатает |
-| --- | --- |
-| `place` | воркер, на котором живут машины прогона |
-| `pool_has ЭПОХ ВОРКЕР [СРОК_С]` | воркеру доступно не меньше ЭПОХ × 64 МиБ пула (A-37), иначе `die` с обоими числами; срок — на возврат места удалённых дисков |
-| `worker_node ВОРКЕР` | узел из списка стенда для `ssh_node` |
-| `net_create` | сеть; id |
-| `disk_template` | диск из образа Redis (`LAZARUS_REDIS_IMAGE`), один на прогон; id |
-| `redis_up ПАМЯТЬ СЕТЬ [ВОРКЕР] [IP]` | машина с Redis под записью в RAM; JSON `vx machine create` |
-| `redis_from_point ТОЧКА [ВОРКЕР] [IP]` | машина из точки с копиями всех её дисков; JSON `vx machine create` |
-| `guest МАШИНА КОМАНДА` | `sh -c` внутри; вывод команды. Не дольше `GUEST_LIMIT` (60 с): без срока `vx` ждёт пропавший воркер вечно |
-| `capture МАШИНА СРОК_С` | не в `$(…)`: `CAPTURE_STATE` (`ready`, `refused`, `failed`, `not-ready`, `lost` — нет связи с кластером), `CAPTURE_ID`, `CALL_MS`, `READY_MS`, `CAPTURE_ERROR` |
-| `capture_start МАШИНА`, `capture_wait ТОЧКА СРОК_С НАЧАЛО_МС` | то же по частям, для нескольких точек сразу |
-| `point_drop ТОЧКА`, `machine_drop МАШИНА` | удалить точку; пометить `lazarus.protect=off` (ADR-0021), остановить и удалить машину |
-| `labelled ВИД` | id объектов `port`, `machine`, `point`, `disk`, `network` с меткой прогона |
-| `port_open МАШИНА ПОРТ` | публичный порт из диапазона `ports` на `eth0`; JSON `vx port allocate`. Пускает только `LAZARUS_CLIENTS` (`адрес/32`), по умолчанию — адрес, с которого `control` видит эту машину |
-
-Отказы (`fault_reboot`, `fault_cut`, `fault_vmm`, `fault_host`, `fault_pool`, `node_back`) и `vmm_at` —
-`deploy/run/faults.sh`, описаны в `deploy/run/README.md`. Роняют только воркеры из `LAZARUS_FAULT_NODES` (ADR-0007).
+Функции `machine.sh`, `agent.sh` (машина с агентом), `faults.sh` (отказы узла, сервиса, пула и машины; роняют только
+воркеры из `LAZARUS_FAULT_NODES`, ADR-0007) и эксперимент 3 описаны в `deploy/run/README.md`.
 
 ## Эксперимент 1: `deploy/run/exp-1.sh`
 

@@ -1,12 +1,12 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # TARGET, SHELL_AT, KEY, AHEAD читают ac-*.sh
 # Общее для e2e/ac-*.sh: машина с Redis и агентом, её пакеты на воркере, нагрузка, отказы, журнал контроллера, вердикт.
-# Машины, метка прогона и уборка — deploy/run/machine.sh, файл результата — deploy/run/lib.sh. Порядок — e2e/README.md.
-# shellcheck source=deploy/run/machine.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../deploy/run/machine.sh"
+# Машина с агентом — deploy/run/agent.sh, метка прогона и уборка — machine.sh, файл результата — lib.sh там же. Порядок —
+# e2e/README.md.
+: "${AGENT_MEMORY:=512M}"
+# shellcheck source=deploy/run/agent.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../deploy/run/agent.sh"
 PATH=$PATH:$ROOT/target/release # lazarus и lazarus-bench: cargo build --release
-DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml
-: "${E2E_MEMORY:=512M}"
 : "${E2E_WAIT_S:=300}"  # срок любого ожидания
 : "${E2E_QUIET_S:=5}"   # столько без новых эпох — машина замолчала
 : "${E2E_SETTLE_S:=2}"  # столько даём уже начатому Release, прежде чем трогать агента
@@ -27,19 +27,12 @@ e2e_start() {
     printf 'сырые файлы: .lazarus-state/runs/%s\n\n' "${RUN##*/}" >>"$RESULT"
 }
 
-# machine_up [ФЛАГИ vx machine create…] — машина под агентом; без флагов — голый Redis без записи на диск. Задаёт
-# MACHINE, NODE (узел ssh её воркера), ADDRESS, TARGET (куда подключаться клиенту Redis).
+# machine_up [ФЛАГИ vx machine create…] — машина с агентом в своей сети (agent_create). Задаёт MACHINE, ADDRESS, NODE
+# (узел ssh её воркера) и TARGET (куда подключаться клиенту Redis).
 machine_up() {
-    local net template disk out
-    (($#)) || set -- --command redis-server -- --save '' --appendonly no --protected-mode no
+    local net
     net=$(net_create)
-    template=$(disk_template)
-    disk=$(disk_copy "$template")
-    out=$(make machine create "$disk" --name lazarus-e2e --on "$PLACE" --cpus 1 --memory "$E2E_MEMORY" \
-        --net "eth0=$net" --egress eth0=none \
-        --service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}" --wait "${MADE[@]}" "$@")
-    MACHINE=$(jq -er .id <<<"$out")
-    ADDRESS=$(jq -er '.shape.devices[] | select(.kind == "net") | .address' <<<"$out")
+    agent_create "$net" "$PLACE" "$@"
     NODE=$(worker_node "$PLACE")
     machine_log
     TARGET=$(public 6379)
@@ -66,17 +59,6 @@ public() {
 machine_log() {
     (exec vx machine logs "$MACHINE" --follow) >>"$RUN/machine.log" 2>&1 &
     LOGS=$!
-}
-redis_answers() { [[ $(guest "$MACHINE" 'redis-cli ping' 2>/dev/null) == PONG* ]]; }
-
-# within СРОК_С ЧЕГО_ЖДЁМ КОМАНДА… — раз в секунду, пока команда не удастся.
-within() {
-    local end=$((SECONDS + $1)) what=$2
-    shift 2
-    until "$@"; do
-        ((SECONDS < end)) || die "не дождались: $what"
-        sleep 1
-    done
 }
 
 # --- контроллер -------------------------------------------------------------------------------------------------------
