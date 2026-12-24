@@ -1,0 +1,517 @@
+{
+  "header": {
+    "date": [
+      "2026-12-28T120000Z"
+    ],
+    "commit": [
+      "0123abc"
+    ],
+    "virtax": [
+      "0.1.18, сборка b987270b0e13a273"
+    ],
+    "hardware": [
+      "worker1: ядро 6.17.0, CPU 8, MemTotal: 32000000 kB, виртуализация none",
+      "worker2: ядро 6.17.0, CPU 8, MemTotal: 32000000 kB, виртуализация none"
+    ],
+    "dead_after_s": [
+      "5"
+    ],
+    "layout": [
+      "cluster"
+    ],
+    "protected": true
+  },
+  "losses": {
+    "outside": 0,
+    "unclear": 0,
+    "in_window": 0,
+    "unverified": 0,
+    "unread": 0
+  },
+  "violations": [],
+  "faults": [
+    {
+      "folder": 1,
+      "kind": "reboot",
+      "from_us": 1800000100000000,
+      "to_us": 1800000101000000,
+      "class": "Outside",
+      "failover": 2
+    },
+    {
+      "folder": 1,
+      "kind": "vmm",
+      "from_us": 1800000200000000,
+      "to_us": 1800000201000000,
+      "class": "Outside",
+      "failover": 3
+    },
+    {
+      "folder": 1,
+      "kind": "cut",
+      "from_us": 1800000300000000,
+      "to_us": 1800000301000000,
+      "class": "Outside",
+      "failover": 4
+    },
+    {
+      "folder": 2,
+      "kind": "cut",
+      "from_us": 1800010100000000,
+      "to_us": 1800010101000000,
+      "class": "Outside",
+      "failover": 2
+    },
+    {
+      "folder": 2,
+      "kind": "reboot",
+      "from_us": 1800010200000000,
+      "to_us": 1800010201000000,
+      "class": "Outside",
+      "failover": 3
+    },
+    {
+      "folder": 2,
+      "kind": "vmm",
+      "from_us": 1800010300000000,
+      "to_us": 1800010301000000,
+      "class": "Outside",
+      "failover": 4
+    }
+  ],
+  "spontaneous": [],
+  "unfinished": 0,
+  "connections": {
+    "pg/plain": {
+      "total": 2,
+      "judged": 2,
+      "never_connected": 0,
+      "closed": {}
+    },
+    "redis/capped": {
+      "total": 2,
+      "judged": 2,
+      "never_connected": 0,
+      "closed": {}
+    },
+    "redis/no-keepalive": {
+      "total": 2,
+      "judged": 2,
+      "never_connected": 0,
+      "closed": {}
+    },
+    "redis/plain": {
+      "total": 2,
+      "judged": 2,
+      "never_connected": 0,
+      "closed": {
+        "vmm": 2
+      }
+    },
+    "ssh/plain": {
+      "total": 2,
+      "judged": 2,
+      "never_connected": 0,
+      "closed": {}
+    }
+  },
+  "rto": [
+    {
+      "fault": "cut",
+      "stage": "обнаружение",
+      "clients": null,
+      "n": 2,
+      "p50_us": 6201000,
+      "p95_us": 6201000,
+      "p99_us": 6201000
+    },
+    {
+      "fault": "cut",
+      "stage": "fencing",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "cut",
+      "stage": "диски",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "cut",
+      "stage": "старт",
+      "clients": null,
+      "n": 2,
+      "p50_us": 450000,
+      "p95_us": 450000,
+      "p99_us": 450000
+    },
+    {
+      "fault": "cut",
+      "stage": "выпуск",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "cut",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 911000,
+      "p95_us": 931000,
+      "p99_us": 931000
+    },
+    {
+      "fault": "cut",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 211000,
+      "p95_us": 231000,
+      "p99_us": 231000
+    },
+    {
+      "fault": "cut",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 1511000,
+      "p95_us": 1531000,
+      "p99_us": 1531000
+    },
+    {
+      "fault": "cut",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/plain",
+      "n": 1,
+      "p50_us": 911000,
+      "p95_us": 911000,
+      "p99_us": 911000
+    },
+    {
+      "fault": "cut",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 911000,
+      "p95_us": 931000,
+      "p99_us": 931000
+    },
+    {
+      "fault": "cut",
+      "stage": "всего",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 8010000,
+      "p95_us": 8030000,
+      "p99_us": 8030000
+    },
+    {
+      "fault": "cut",
+      "stage": "всего",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 7310000,
+      "p95_us": 7330000,
+      "p99_us": 7330000
+    },
+    {
+      "fault": "cut",
+      "stage": "всего",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 8610000,
+      "p95_us": 8630000,
+      "p99_us": 8630000
+    },
+    {
+      "fault": "cut",
+      "stage": "всего",
+      "clients": "redis/plain",
+      "n": 1,
+      "p50_us": 8010000,
+      "p95_us": 8010000,
+      "p99_us": 8010000
+    },
+    {
+      "fault": "cut",
+      "stage": "всего",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 8010000,
+      "p95_us": 8030000,
+      "p99_us": 8030000
+    },
+    {
+      "fault": "reboot",
+      "stage": "обнаружение",
+      "clients": null,
+      "n": 2,
+      "p50_us": 6001000,
+      "p95_us": 6001000,
+      "p99_us": 6001000
+    },
+    {
+      "fault": "reboot",
+      "stage": "fencing",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "reboot",
+      "stage": "диски",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "reboot",
+      "stage": "старт",
+      "clients": null,
+      "n": 2,
+      "p50_us": 450000,
+      "p95_us": 450000,
+      "p99_us": 450000
+    },
+    {
+      "fault": "reboot",
+      "stage": "выпуск",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "reboot",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 911000,
+      "p95_us": 921000,
+      "p99_us": 921000
+    },
+    {
+      "fault": "reboot",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 211000,
+      "p95_us": 221000,
+      "p99_us": 221000
+    },
+    {
+      "fault": "reboot",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 1511000,
+      "p95_us": 1521000,
+      "p99_us": 1521000
+    },
+    {
+      "fault": "reboot",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/plain",
+      "n": 2,
+      "p50_us": 911000,
+      "p95_us": 921000,
+      "p99_us": 921000
+    },
+    {
+      "fault": "reboot",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 911000,
+      "p95_us": 921000,
+      "p99_us": 921000
+    },
+    {
+      "fault": "reboot",
+      "stage": "всего",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 7810000,
+      "p95_us": 7820000,
+      "p99_us": 7820000
+    },
+    {
+      "fault": "reboot",
+      "stage": "всего",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 7110000,
+      "p95_us": 7120000,
+      "p99_us": 7120000
+    },
+    {
+      "fault": "reboot",
+      "stage": "всего",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 8410000,
+      "p95_us": 8420000,
+      "p99_us": 8420000
+    },
+    {
+      "fault": "reboot",
+      "stage": "всего",
+      "clients": "redis/plain",
+      "n": 2,
+      "p50_us": 7810000,
+      "p95_us": 7820000,
+      "p99_us": 7820000
+    },
+    {
+      "fault": "reboot",
+      "stage": "всего",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 7810000,
+      "p95_us": 7820000,
+      "p99_us": 7820000
+    },
+    {
+      "fault": "vmm",
+      "stage": "обнаружение",
+      "clients": null,
+      "n": 2,
+      "p50_us": 301000,
+      "p95_us": 301000,
+      "p99_us": 301000
+    },
+    {
+      "fault": "vmm",
+      "stage": "fencing",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "vmm",
+      "stage": "диски",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "vmm",
+      "stage": "старт",
+      "clients": null,
+      "n": 2,
+      "p50_us": 450000,
+      "p95_us": 450000,
+      "p99_us": 450000
+    },
+    {
+      "fault": "vmm",
+      "stage": "выпуск",
+      "clients": null,
+      "n": 2,
+      "p50_us": 150000,
+      "p95_us": 150000,
+      "p99_us": 150000
+    },
+    {
+      "fault": "vmm",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 921000,
+      "p95_us": 931000,
+      "p99_us": 931000
+    },
+    {
+      "fault": "vmm",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 221000,
+      "p95_us": 231000,
+      "p99_us": 231000
+    },
+    {
+      "fault": "vmm",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 1521000,
+      "p95_us": 1531000,
+      "p99_us": 1531000
+    },
+    {
+      "fault": "vmm",
+      "stage": "первый ответ после PROMOTED",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 921000,
+      "p95_us": 931000,
+      "p99_us": 931000
+    },
+    {
+      "fault": "vmm",
+      "stage": "всего",
+      "clients": "pg/plain",
+      "n": 2,
+      "p50_us": 2120000,
+      "p95_us": 2130000,
+      "p99_us": 2130000
+    },
+    {
+      "fault": "vmm",
+      "stage": "всего",
+      "clients": "redis/capped",
+      "n": 2,
+      "p50_us": 1420000,
+      "p95_us": 1430000,
+      "p99_us": 1430000
+    },
+    {
+      "fault": "vmm",
+      "stage": "всего",
+      "clients": "redis/no-keepalive",
+      "n": 2,
+      "p50_us": 2720000,
+      "p95_us": 2730000,
+      "p99_us": 2730000
+    },
+    {
+      "fault": "vmm",
+      "stage": "всего",
+      "clients": "ssh/plain",
+      "n": 2,
+      "p50_us": 2120000,
+      "p95_us": 2130000,
+      "p99_us": 2130000
+    }
+  ],
+  "unanswered": {
+    "redis/plain": {
+      "vmm": 2
+    }
+  },
+  "excluded": [],
+  "clock_error_us": 2000,
+  "protected_share": 1.0,
+  "recreated": 1,
+  "notes": []
+}
