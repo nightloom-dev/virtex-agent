@@ -249,3 +249,4 @@ out=$(up_stubbed)
 
 "$ROOT/deploy/test-faults.sh"
 "$ROOT/deploy/test-exp-1.sh"
+"$ROOT/deploy/test-exp-3.sh"

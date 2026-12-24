@@ -21,15 +21,6 @@ export LC_ALL=C # дробные числа у awk и sort — с точкой �
 : "${EXP1_WATCH_MS:=1}"         # как часто машина смотрит на часы, чтобы увидеть паузу; без KVM — 20, иначе захлебнётся
 : "${EXP1_LAYERS_CMD:=sudo -n virtax-control --config /etc/virtax/control.toml layers}"
 
-say() { printf '%s\n' "$*" >>"$RESULT"; }
-row() {
-    local cell line='|'
-    for cell; do line+=" ${cell//$'\n'/ } |"; done
-    say "$line"
-}
-head_row() { say ""; row "$@"; row "${@//*/---}"; }
-block() { say '```'; say "$1"; say '```'; }
-
 # Занято в пуле и число слоёв диска: USED, HANDED, LAYERS.
 snap() {
     local out
@@ -244,8 +235,7 @@ pin() {
     local other out start t state on=''
     say ""
     say "### Pin точки (A-23)"
-    other=$(vx node list --json |
-        jq -r --arg on "$ON" '[.members[] | select(.kind == "worker" and .name != $on)][0].name // ""')
+    other=$(other_worker "$ON")
     [[ -n $other ]] || { say "Не измерено: нужен второй воркер."; return; }
     capture "$MACHINE" "$EXP1_READY_TIMEOUT"
     [[ $CAPTURE_STATE == ready ]] || { say "Не измерено: точка не готова. $CAPTURE_ERROR"; settle; return; }
