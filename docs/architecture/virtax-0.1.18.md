@@ -107,6 +107,10 @@ docs.virtax.dev, файлы релиза 0.1.18. Пометки: без поме
   Выпущенное раньше пропадает, дальше ждут таймеры TCP (ADR-0018).
 - **Отрезанный воркер** (выключили только сеть) вернулся и сам завершил машину, удалённую без него: VMM закончился, tap
   убран. Её пакетов на ingress после возврата не было. Воркер после потери питания тоже забыл удалённую машину.
+- **Одна проба, клиенты по ADR-0018, порт на стоянке (ADR-0017).** Клиент Redis прошёл потерю питания воркера в одном
+  TCP-соединении: 200 запросов, 200 ответов, ни одной ошибки; удержанный ответ до выпуска не пришёл. Сессия `ssh` с
+  `ServerAliveInterval 1` и большим `ServerAliveCountMax` выжила. С обычным `ServerAliveCountMax` (3) клиент вышел сам раньше,
+  чем кластер объявил воркер мёртвым.
 - События по порядку: `NodeHealth dead` → `Changed` машины → `MachineRemoved` и `Changed` порта (один `at`) → `DiskCreated` →
   `MachineCreated` → `MachinePhase running` → `Changed` порта.
 
@@ -116,12 +120,19 @@ docs.virtax.dev, файлы релиза 0.1.18. Пометки: без поме
   `after = 0` отдаёт историю сначала. **[узел]** У нескольких событий может быть один `at` **[эмуляция]**: снимок — это
   `DiskCreated` и `PointCaptured`, удаление точки — `DiskRemoved` и `PointRemoved`. Продолжать с `after = at` можно, только
   когда разобраны все события с этим `at`.
+- **[узел]** История — последние 50 000 событий и только в памяти узла. Перезапуск узла (`TERM` и `KILL`) её стирает, `at` при
+  этом продолжается: это номер записи журнала Raft, первым приходит `LeaderElected`. Подписка с любым `after` — старше
+  хранимого, до перезапуска, из будущего — принимается без отказа: что пропало, узнать нельзя, а новые события приходят.
+  Поэтому после каждой подписки состояние перечитывают через `Get` и `List`.
 - `PointCaptured` значит «принято», а не «снято»: в ответе `Capture` точка ещё не готова.
 - `what`: `MachineCreated/Removed{machine}`, `MachinePhase{machine, from, to}`, `MachineMoved`, `MachineCalledOff`,
   `DiskCreated/Ready/Removed`, `PointCaptured{point, of}`, `PointReady{point, of}`, `PointFailed{point, of, why}`,
   `PointRemoved`, `NetworkCreated/Removed`, `NodeJoined/Left`, `NodeMembership`, `NodeHealth{node, to}` (`ALIVE = 0`,
   `DEAD = 1`), `NodePlacement`, `LeaderElected`, `Changed`.
-- Воркер `dead`, когда молчит `dead_after` секунд (`[cluster]`, по умолчанию 30).
+- Воркер `dead`, когда молчит `dead_after` секунд (`[cluster]`, по умолчанию 30). **[узел]** После перезапуска узла управления
+  молчащие воркеры снова `alive`, а `dead` — только через новый `dead_after`.
+- **[эмуляция]** Гостевое ядро, которое перезагрузилось само, в событиях не видно, фаза остаётся `running`: выдаёт его только
+  новый `boot_id`.
 - `Cluster/Nodes` → `controls`, `members` (`Worker` или `Ingress`), `leader`. У воркера `name`, `at`, `membership`, `placement`,
   `health`, память.
 - **[узел]** Список узлов с одним control-узлом: `members` пуст, у узла `applies {from: 5, to: 9}`.
