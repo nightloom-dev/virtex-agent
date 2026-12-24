@@ -59,6 +59,12 @@ name = "shell"
 run = "files=$(git ls-files 'deploy/*.sh' 'e2e/*.sh'); [ -n \"$files\" ] || exit 0; if command -v shellcheck >/dev/null; then shellcheck -x $files; else echo 'longhaul:skip shellcheck не установлен'; fi"
 fast = true
 
+# Вердикты приёмки судят живые прогоны, поэтому сами проверены на целых и сломанных данных.
+[[step]]
+name = "e2e-verdict"
+run = "[ ! -f e2e/test_verdict.py ] || python3 -B -m unittest discover -q -s e2e -p 'test_*.py'"
+fast = true
+
 [test_count]
 # База считается во временной worktree со своим target/ в $LONGHAUL_CACHE: общий с основным checkout
 # target/ даёт cargo устаревшие бинарники (свежесть по mtime, путь не учитывается).
