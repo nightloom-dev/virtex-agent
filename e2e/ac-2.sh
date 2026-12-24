@@ -4,16 +4,6 @@
 . "$(dirname "$0")/lib.sh"
 : "${AC2_SOCKETS:=350}" # по 200 пакетов: больше ~220 однобайтовых датаграмм один сокет в очереди не держит
 
-# Командой из машины агента не убить: у неё своё пространство процессов. Убивает нехватка памяти, init и себя заслоняем.
-agent_kill() {
-    # shellcheck disable=SC2016 # подставляет оболочка машины
-    guest "$MACHINE" 'for p in 1 self; do echo -1000 >/proc/$p/oom_score_adj; done
-echo f >/proc/sysrq-trigger; sleep 0.2; dmesg | grep "Killed process" | grep -q lazarus-guest' || die "агент не убит"
-}
-# Пустой Guard/Status; без байтов в stdin vx запроса не шлёт.
-agent_answers() {
-    printf '\x78\x00' | vx machine call "$MACHINE" lazarus-guest /lazarus.v1.Guard/Status >/dev/null 2>&1
-}
 # Адрес — из той же сети, но ничей: пакеты уходят в очередь и дальше воркера не нужны. nice — чтобы поток не отнимал
 # процессор у init: на медленной машине virtax иначе теряет с ней связь.
 flood() {
@@ -32,10 +22,10 @@ lazarus status --json >"$RUN/before.json"
 # Контроллер на паузе: застань смерть агента Release на середине, пакеты уже ушли бы, а EpochDone о них не было бы.
 ctrl_pause
 sleep "$E2E_SETTLE_S"
-agent_kill
+agent_kill "$MACHINE" || die "агент не убит: $(<"$VX_ERROR")"
 gone=$(ctrl_clock)
 ctrl_resume
-within "$E2E_WAIT_S" "агент снова отвечает" agent_answers
+within "$E2E_WAIT_S" "агент снова отвечает" guard "$MACHINE" Status
 back=$(ctrl_clock)
 more_epochs 5
 

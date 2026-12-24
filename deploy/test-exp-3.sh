@@ -145,12 +145,16 @@ case $what in
     "machine exec")
         in_agent "$@"
         case $last in
-            *'-1000 >/proc/1/oom_score_adj && '*'-1000 >/proc/self/oom_score_adj && echo f >/proc/sysrq-trigger')
+            *'-1000 >/proc/1/oom_score_adj && '*'-1000 >/proc/self/oom_score_adj && echo f >/proc/sysrq-trigger &&'*lazarus-guest)
                 # Саму команду не выполнять: ядро здесь общее, оно убило бы кого-нибудь на этой машине. Поломка — раньше
                 # смерти: ответ ядро повторит, как только очереди не станет.
                 touch "$STUB/killed"
                 act kill
-                [[ ${STUB_DO:-} == kill:miss ]] || agent -9 ;;
+                case ${STUB_DO:-} in
+                    kill:miss) exit 1 ;; # ядро убило другой процесс
+                    kill:vanish) ;; # init его больше не поднимет
+                    *) agent -9 ;;
+                esac ;;
             'redis-cli ping') inside sh -c "$last" ;;
             'redis-cli get lazarus')
                 [[ ${STUB_DO:-} != incr:lost ]] || exit 0
@@ -339,6 +343,11 @@ try нечего-терять 1 STUB_DO=last-seal:empty <<EOF &
 - $death$no_proof 0 из 3
 EOF
 try агент-не-убит 1 STUB_DO=kill:miss <<EOF &
+ошибка: агент не убит
+- $held$no_proof 1 из 3
+- $death$no_proof 0 из 3
+EOF
+try агент-не-вернулся 1 STUB_DO=kill:vanish <<EOF &
 ошибка: не дождались: агент после SIGKILL
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3

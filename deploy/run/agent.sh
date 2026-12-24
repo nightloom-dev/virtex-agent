@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # ADDRESS, HELD, SOCKET, QUEUED читают те, кто подключает
-# Машина с агентом lazarus-guest без контроллера, для экспериментов 3 и 4: эпохи ведёт сам скрипт, вызовы Guard — через vx
-# machine call. Функции — в deploy/run/README.md.
+# Машина с агентом lazarus-guest. В экспериментах 3 и 4 контроллера нет: эпохи ведёт сам скрипт, вызовы Guard — через vx
+# machine call. В e2e ту же машину защищает контроллер. Функции — в deploy/run/README.md.
 # shellcheck source=deploy/run/machine.sh
 . "$(dirname "${BASH_SOURCE[0]}")/machine.sh"
 DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml: к нему агент пропускает без удержания
@@ -112,10 +112,11 @@ queue() {
     QUEUED=${QUEUED:-0}
 }
 
-# agent_kill МАШИНА — SIGKILL агенту. Команде изнутри он не виден, поэтому убивает ядро, как при нехватке памяти:
-# остальным процессам умирать запрещено (docs/architecture/virtax-0.1.18.md, «Guest-сервис»).
+# agent_kill МАШИНА — SIGKILL агенту. Команде изнутри он не виден, поэтому убивает ядро, как при нехватке памяти: init и
+# себя заслоняем (docs/architecture/virtax-0.1.18.md, «Guest-сервис»). Ядро убило другой процесс — ненулевой код.
 agent_kill() {
-    guest "$1" 'echo -1000 >/proc/1/oom_score_adj && echo -1000 >/proc/self/oom_score_adj && echo f >/proc/sysrq-trigger'
+    guest "$1" 'echo -1000 >/proc/1/oom_score_adj && echo -1000 >/proc/self/oom_score_adj && echo f >/proc/sysrq-trigger &&
+sleep 0.2 && dmesg | grep "Killed process" | grep -q lazarus-guest'
 }
 
 # --- клиент -----------------------------------------------------------------------------------------------------------
