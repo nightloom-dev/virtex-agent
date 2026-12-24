@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use virtax::{
-    Bytes, Conflict, Device, DiskId, DiskState, Egress, Error, Machine, Net, Phase, Point, PublicPort, Size, Target,
+    Bytes, Conflict, Device, DiskId, DiskState, Doing, Egress, Error, Machine, Net, Phase, Point, PublicPort, Size,
+    Target,
 };
 
 use crate::cloud::{Failure, TERM, Virtax, found};
@@ -21,7 +22,7 @@ const FROM: &str = "lazarus.point";
 const BLOCK: &str = "lazarus.block";
 /// Метка машины-стоянки, её диска и сети.
 const PARKING: (&str, &str) = ("lazarus", "parking");
-/// Имя стоянки и её сети.
+/// Имя машин-стоянок и их сети.
 const PARKING_NAME: &str = "lazarus-parking";
 
 /// Поколение, с которым на точке записано решение о failover; `None` — решения нет.
@@ -41,8 +42,8 @@ pub trait Failover {
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
     /// Готовые копии всех дисков точки по именам блоков.
     async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure>;
-    /// Id новой машины из точки и копий её дисков на воркере `on`, с прежними адресами и закрытым выходом. Ответ не
-    /// значит, что она работает.
+    /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
+    /// выходом. Ответ не значит, что она работает.
     async fn raise(
         &self,
         point: &str,
@@ -51,13 +52,13 @@ pub trait Failover {
         term: u64,
         e_last: u64,
     ) -> Result<String, Failure>;
-    /// Ждёт фазу `running` не дольше `within`.
+    /// Ждёт фазу `running` не дольше `within`. Кластер отменил старт — сразу `Refused` с его причиной.
     async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure>;
     /// Публичные порты, ведущие на машину.
     async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure>;
     /// Ведёт порт на `machine` с картой и номером порта из `port.to` — того, что вернул [`Failover::ports`] до переводов.
     async fn move_port(&self, port: &PublicPort, machine: &str) -> Result<(), Failure>;
-    /// Id остановленной машины-стоянки; нет — заводит с картами под этими именами.
+    /// Id остановленной машины-стоянки с картами под всеми этими именами; такой нет — заводит ещё одну.
     async fn parking(&self, nets: &[String]) -> Result<String, Failure>;
 }
 
@@ -168,20 +169,35 @@ impl Failover for Virtax {
         labels.remove(DECIDED);
         let ours = [(TERM, term.to_string()), (E_LAST, e_last.to_string()), (FROM, point.to_owned())];
         labels.extend(ours.map(|(key, value)| (key.to_owned(), value)));
-        let create = labels.into_iter().fold(create, |create, (key, value)| create.label(key, value));
+        let mut create = labels.into_iter().fold(create, |create, (key, value)| create.label(key, value));
+        if !kept.name.is_empty() {
+            create = create.name(kept.name);
+        }
         Ok(create.await?.id.to_string())
     }
 
     async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure> {
         let handle = self.client.machine(machine);
-        if let Ok(arrived) = tokio::time::timeout(within, handle.until(Phase::Running)).await {
-            arrived?;
-            return Ok(());
+        let watched = async {
+            let mut changes = handle.watch();
+            while let Some(now) = changes.next().await {
+                let now = now?;
+                if now.phase == Phase::Running {
+                    return Ok(());
+                }
+                if let Some(off) = now.called_off.filter(|off| off.doing == Doing::Start) {
+                    return Err(Failure::Refused(format!("кластер отменил старт новой машины: {}", off.why)));
+                }
+            }
+            Err(Failure::Refused(format!("машины {machine} нет")))
+        };
+        if let Ok(answer) = tokio::time::timeout(within, watched).await {
+            return answer;
         }
         let now: Machine = handle.get().await?;
-        let on = now.on.map_or_else(|| "без воркера".to_owned(), |on| on.to_string());
+        let on = now.on.map_or_else(String::new, |on| format!(" на {on}"));
         let waiting = now.waiting.map_or_else(String::new, |why| format!(": {why}"));
-        Err(Failure::Retry(format!("новая машина не стартует на {on}{waiting}")))
+        Err(Failure::Retry(format!("новая машина не стартует{on}{waiting}")))
     }
 
     async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure> {
@@ -201,11 +217,12 @@ impl Failover for Virtax {
     }
 
     async fn parking(&self, nets: &[String]) -> Result<String, Failure> {
-        // Две защищаемые машины разом не должны завести две стоянки.
+        // Две защищаемые машины разом не должны завести две одинаковые стоянки.
         let _one = self.parking.lock().await;
         let (key, value) = PARKING;
         let listed = self.client.machines().list().label(key, value).await?;
-        if let Some(parked) = listed.into_iter().next() {
+        let fits = |parked: &&Machine| nets.iter().all(|name| parked.shape.nets().any(|net| net.name == *name));
+        if let Some(parked) = listed.iter().find(fits) {
             let id = parked.id.to_string();
             self.stop(&id).await?;
             return Ok(id);
@@ -215,7 +232,9 @@ impl Failover for Virtax {
             None => self.client.networks().create().name(PARKING_NAME).label(key, value).await?.id,
         };
         // Диск мог остаться от попытки, не дошедшей до машины.
-        let disk = match self.client.disks().list().label(key, value).await?.into_iter().find(|d| !d.frozen) {
+        let taken: Vec<_> = listed.iter().flat_map(|parked| parked.shape.blocks().map(|block| &block.disk)).collect();
+        let disks = self.client.disks().list().label(key, value).await?;
+        let disk = match disks.into_iter().find(|d| !d.frozen && !taken.contains(&&d.id)) {
             Some(disk) => disk.id,
             None => self.client.disks().create(Bytes::gib(1)).label(key, value).await?.id,
         };

@@ -143,7 +143,11 @@ impl Cloud for Virtax {
         // Заданные метки заменяют унаследованные целиком, а с точки они переходят на поднятую из неё машину.
         let mut labels = now.labels;
         labels.extend(mark.labels().map(|(key, value)| (key.to_owned(), value)));
-        let capture = self.client.machine(machine).capture();
+        let mut capture = self.client.machine(machine).capture();
+        // Имя точки получит поднятая из неё машина (`failover`).
+        if !now.name.is_empty() {
+            capture = capture.name(now.name);
+        }
         Ok(labels.into_iter().fold(capture, |capture, (key, value)| capture.label(key, value)).await?)
     }
 

@@ -219,7 +219,9 @@ async fn with_data(client: &Client) -> String {
     let data = client.disks().create(Bytes::gib(1)).wait().await.expect("диск данных");
     let block = Block::new("data", &data.id).mount_at("/data");
     let create = client.machines().create_oci(&boot.id, Size::default()).block(block);
-    let create = create.net(Net::new("net0", NETWORK)).label("app", "redis");
+    // Не младший свободный адрес: его подделка выдала бы и без просьбы.
+    let net = Net::new("net0", NETWORK).address("10.232.0.50");
+    let create = create.net(net).name("cache").label("app", "redis");
     let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
     arrived.machine().id.to_string()
 }
@@ -254,6 +256,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     let point = cloud.capture(&old, &mark(7)).await.expect("снимок").id.to_string();
     ready(&client, &point).await;
     let parking = cloud.parking(&card()).await.expect("стоянка");
+    assert_eq!(read(&client, &parking).await.wanted, Phase::Stopped, "остановлена сразу после заведения");
     assert_eq!(cloud.parking(&card()).await.expect("повтор"), parking);
     let before = read(&client, &old).await;
 
@@ -294,6 +297,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     let made = read(&client, &new).await;
     assert_eq!(made.on.as_ref().map(ToString::to_string).as_deref(), Some(WORKERS[1]));
     assert_eq!(address_of(&made), address_of(&before));
+    assert_eq!(made.name, "cache");
     assert_eq!(made.shape.nets().next().expect("карта").egress, Egress::Nothing);
     let data = made.shape.blocks().find(|b| b.name == "data").expect("диск данных");
     assert_eq!((&data.disk, data.mount_at.as_deref()), (&copies["data"], Some("/data")));
@@ -338,9 +342,72 @@ async fn parking_is_one_and_outlives_the_controller() {
     let restarted = Virtax::new(connect(&fake).await);
     assert_eq!(restarted.parking(&nets).await.expect("после рестарта"), parking);
     assert_eq!(client.machines().list().await.expect("машины").len(), 1);
-    assert_eq!(client.disks().list().await.expect("диски").len(), 1);
+    assert_eq!(client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 1);
     let networks = client.networks().list().label("lazarus", "parking").await.expect("сети");
     assert_eq!(networks.len(), 1);
+}
+
+#[tokio::test]
+async fn a_machine_with_another_card_gets_its_own_parking() {
+    let (_fake, client, cloud) = start().await;
+    let first = cloud.parking(&card()).await.expect("стоянка");
+    let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
+    let create = client.machines().create_oci(&boot.id, Size::default()).net(Net::new("lan0", NETWORK));
+    let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+    let machine = arrived.machine().id.to_string();
+    let public = client.ports().allocate("public", PortProtocol::Tcp);
+    public.to(Target::new(machine.as_str(), "lan0", 6379)).await.expect("порт");
+
+    let lan = ["lan0".to_owned()];
+    let second = cloud.parking(&lan).await.expect("вторая стоянка");
+    assert_ne!(second, first);
+    let ports = cloud.ports(&machine).await.expect("порты");
+    cloud.move_port(&ports[0], &second).await.expect("на стоянку");
+    assert_eq!(cloud.ports(&second).await.expect("порты стоянки").len(), 1);
+
+    assert_eq!(cloud.parking(&lan).await.expect("повтор второй"), second);
+    assert_eq!(cloud.parking(&card()).await.expect("повтор первой"), first);
+    let kept = read(&client, &first).await;
+    assert_eq!(kept.wanted, Phase::Stopped);
+    assert_eq!(kept.shape.nets().map(|net| net.name.as_str()).collect::<Vec<_>>(), ["net0"]);
+    assert_eq!(client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 2);
+}
+
+#[tokio::test]
+async fn machines_with_the_same_term_are_not_mixed_up() {
+    let (fake, client, cloud) = start().await;
+    let mut old = Vec::new();
+    for number in [6379, 5432] {
+        let id = machine(&client).await;
+        let public = client.ports().allocate("public", PortProtocol::Tcp);
+        public.to(Target::new(id.as_str(), "net0", number)).await.expect("порт");
+        let point = cloud.capture(&id, &mark(1)).await.expect("снимок").id.to_string();
+        ready(&client, &point).await;
+        let address = address_of(&read(&client, &id).await);
+        old.push((id, point, address, number));
+    }
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.kill_worker(WORKERS[0]);
+    an_hour_later().await;
+    fake.set_delays(Delays::default());
+
+    let mut new = Vec::new();
+    for (id, point, address, number) in &old {
+        let ports = cloud.ports(id).await.expect("порты");
+        assert_eq!(ports.len(), 1);
+        cloud.stop(id).await.expect("остановка");
+        cloud.remove(id).await.expect("удаление");
+        let copies = cloud.copy_disks(point, 4).await.expect("копии");
+        let made = cloud.raise(point, &copies, WORKERS[1], 4, 1).await.expect("машина");
+        cloud.move_port(&ports[0], &made).await.expect("на новую машину");
+        let machine = read(&client, &made).await;
+        assert_eq!(&address_of(&machine), address);
+        assert_eq!(disks_of(&machine), [copies["boot"].clone()]);
+        let at = cloud.ports(&made).await.expect("порты новой");
+        assert_eq!(at.iter().filter_map(|p| p.to.as_ref()).map(|to| to.port).collect::<Vec<_>>(), [*number]);
+        new.push(made);
+    }
+    assert_ne!(new[0], new[1]);
 }
 
 #[tokio::test]
@@ -349,6 +416,7 @@ async fn running_parking_is_stopped() {
     let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
     // Запустить остановленную подделка не умеет: работающая — сразу с меткой стоянки.
     let create = client.machines().create_oci(&boot.id, Size::default()).label("lazarus", "parking");
+    let create = create.net(Net::new("net0", NETWORK));
     let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
     let parking = arrived.machine().id.to_string();
     assert_eq!(cloud.parking(&card()).await.expect("стоянка"), parking);
