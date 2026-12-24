@@ -232,7 +232,7 @@ fn a_series_of_two_folders_is_told_truthfully() {
         "отдельно от критерия, reboot-fast: 1",
         "отдельно от критерия, vmm: 0",
         "Ширина ошибки часов: 120 мкс",
-        "redis/capped: без ответа после PROMOTED 1 раз",
+        "redis/capped: без ответа после PROMOTED (reboot: 1)",
         "не вошёл в «всего»: vmm (папка 1, 30000000): failover не было",
         "машину пересоздавали: 1",
         "папка 2: окно с 10000000 пересекло разрыв журнала и закрыто первой базовой точкой после него (13000000)",
@@ -437,10 +437,38 @@ fn a_gap_and_an_unfinished_failover_are_named() {
         "закрыто первой базовой точкой после него (13000000)",
         "не вошёл в «всего»: reboot (папка 1, 20000000): клиент не получил ответа",
         "не вошёл в «всего»: vmm (папка 1, 30000000): не дошёл до PROMOTED",
-        "redis/plain: без ответа после PROMOTED 1 раз",
+        "redis/plain: без ответа после PROMOTED (reboot: 1)",
     ] {
         assert!(text.contains(line), "нет «{line}» в\n{text}");
     }
+}
+
+/// После vmm соединение рвётся законно (A-25), а молчание после reboot портит RTO: это разные числа.
+#[test]
+fn clients_left_without_an_answer_are_counted_by_kind() {
+    let dir = Dir::new("unanswered");
+    let history = [
+        write(1, "a", 1_000_000, 1_100_000),
+        write(2, "b", 1_000_000, 1_100_000),
+        write(2, "c", 25_000_000, 25_100_000),
+        closed(2, 30_500_000),
+        write(1, "d", 35_000_000, 35_100_000),
+    ];
+    let events = [
+        step(2, "VERDICT", 22_000_000),
+        step(2, "PROMOTED", 24_000_000),
+        step(3, "VERDICT", 31_000_000),
+        step(3, "PROMOTED", 32_000_000),
+    ];
+    let faults = [fault("reboot", 20_000_000), fault("vmm", 30_000_000)];
+    let clients = load(&[(1, "capped", None), (2, "capped", Some(30_500_000))], 0);
+    let (_, written) = dir.report(&[dir.folder("1", &machine(&events, &faults, &history, clients))]);
+    let (report, text) = written.unwrap();
+    assert_eq!(report["unanswered"], json!({"redis/capped": {"reboot": 1, "vmm": 1}}));
+    assert!(
+        text.contains("redis/capped: без ответа после PROMOTED (reboot: 1, vmm: 1), в RTO этих случаев нет"),
+        "{text}"
+    );
 }
 
 /// Новый запуск контроллера продолжил failover с тем же term и повторил шаг.
