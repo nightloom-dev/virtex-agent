@@ -1,0 +1,261 @@
+//! Действия failover над кластером (ADR-0006, ADR-0017); порядок задаёт вызывающий. Правила те же, что в [`crate::cloud`]:
+//! сначала читаем, потом меняем, «уже сделано» — успех. Сроков у действий нет, кроме [`Failover::running`]: их ставит
+//! вызывающий. Метки и догадки о virtax — docs/modules/ctrl.md.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use virtax::{
+    Bytes, Conflict, Device, DiskId, DiskState, Doing, Egress, Error, Machine, Net, Phase, Point, PublicPort, Size,
+    Target,
+};
+
+use crate::cloud::{Failure, TERM, Virtax, found};
+
+/// Эпоха `E_last` на машине, поднятой из её точки.
+const E_LAST: &str = "lazarus.e_last";
+/// Решение на точке `E_last`: поколение, ради которого её выбрали.
+const DECIDED: &str = "lazarus.failover";
+/// Из какой точки сделаны копия диска и новая машина: `term` у разных защищаемых машин совпадает.
+const FROM: &str = "lazarus.point";
+/// Номер блока точки у копии его диска.
+const BLOCK: &str = "lazarus.block";
+/// Метка машины-стоянки, её диска и сети.
+const PARKING: (&str, &str) = ("lazarus", "parking");
+/// Имя машин-стоянок и их сети.
+const PARKING_NAME: &str = "lazarus-parking";
+
+/// Поколение, с которым на точке записано решение о failover; `None` — решения нет.
+pub fn decided(labels: &BTreeMap<String, String>) -> Option<u64> {
+    labels.get(DECIDED)?.parse().ok()
+}
+
+#[tonic::async_trait]
+pub trait Failover {
+    /// Пишет на точку `E_last` метку решения. Решение с большим `term` назад не переписывается.
+    async fn decide(&self, point: &str, term: u64) -> Result<(), Failure>;
+    /// Просит остановить машину силой и не ждёт: на мёртвом воркере фаза так и останется `running`.
+    async fn stop(&self, machine: &str) -> Result<(), Failure>;
+    /// Пока живой воркер машину не остановил — `Retry`. Диски остаются.
+    async fn remove(&self, machine: &str) -> Result<(), Failure>;
+    /// Диск старой машины. Звать после `Promote`.
+    async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
+    /// Готовые копии всех дисков точки по именам блоков.
+    async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure>;
+    /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
+    /// выходом. Ответ не значит, что она работает.
+    async fn raise(
+        &self,
+        point: &str,
+        disks: &BTreeMap<String, DiskId>,
+        on: &str,
+        term: u64,
+        e_last: u64,
+    ) -> Result<String, Failure>;
+    /// Ждёт фазу `running` не дольше `within`. Кластер отменил старт — сразу `Refused` с его причиной.
+    async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure>;
+    /// Публичные порты, ведущие на машину.
+    async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure>;
+    /// Ведёт порт на `machine` с картой и номером порта из `port.to` — того, что вернул [`Failover::ports`] до переводов.
+    async fn move_port(&self, port: &PublicPort, machine: &str) -> Result<(), Failure>;
+    /// Id остановленной машины-стоянки с картами под всеми этими именами; такой нет — заводит ещё одну.
+    async fn parking(&self, nets: &[String]) -> Result<String, Failure>;
+}
+
+#[tonic::async_trait]
+impl Failover for Virtax {
+    async fn decide(&self, point: &str, term: u64) -> Result<(), Failure> {
+        let now = self.client.point(point).get().await?;
+        match decided(&now.labels) {
+            Some(written) if written == term => return Ok(()),
+            Some(written) if written > term => {
+                return Err(Failure::Refused(format!("на точке {point} уже решение поколения {written}")));
+            }
+            _ => {}
+        }
+        // Заданные метки заменяют прежние целиком.
+        let mut labels = now.labels;
+        labels.insert(DECIDED.to_owned(), term.to_string());
+        let update = self.client.point(point).update();
+        labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await?;
+        Ok(())
+    }
+
+    async fn stop(&self, machine: &str) -> Result<(), Failure> {
+        let Some(now) = found(self.client.machines().get(machine).await)? else { return Ok(()) };
+        if now.phase == Phase::Stopped && now.wanted == Phase::Stopped {
+            return Ok(());
+        }
+        match self.client.machine(machine).stop().force().await {
+            Err(Error::Conflict(Conflict::WrongPhase { .. })) => Ok(()),
+            answer => found(answer).map(drop),
+        }
+    }
+
+    async fn remove(&self, machine: &str) -> Result<(), Failure> {
+        if found(self.client.machines().get(machine).await)?.is_none() {
+            return Ok(());
+        }
+        match self.client.machine(machine).remove().await {
+            Err(error @ Error::Conflict(Conflict::WrongPhase { .. })) => Err(Failure::Retry(error.to_string())),
+            answer => found(answer).map(drop),
+        }
+    }
+
+    async fn remove_disk(&self, disk: &str) -> Result<(), Failure> {
+        if found(self.client.disk(disk).get().await)?.is_some() {
+            found(self.client.disk(disk).remove().await)?;
+        }
+        Ok(())
+    }
+
+    async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure> {
+        let kept = self.client.point(point).get().await?;
+        let mut copies = BTreeMap::new();
+        for (number, held) in kept.disks.iter().enumerate() {
+            let labels = [(TERM, term.to_string()), (FROM, point.to_owned()), (BLOCK, number.to_string())];
+            let list = self.client.disks().list();
+            let listed = labels.iter().fold(list, |list, (key, value)| list.label(*key, value)).await?;
+            // Замороженные — диски точек, снятых уже с новой машины: метки перешли к ним от копии.
+            let made = listed.into_iter().find(|d| !d.frozen && !matches!(d.state, DiskState::Failed { .. }));
+            let copy = match made {
+                Some(copy) => copy.id,
+                None => {
+                    let mut all = self.client.disk(&held.disk).get().await?.labels;
+                    all.extend(labels.map(|(key, value)| (key.to_owned(), value)));
+                    let copy = self.client.disk(&held.disk).copy();
+                    all.into_iter().fold(copy, |copy, (key, value)| copy.label(key, value)).await?.id
+                }
+            };
+            self.usable(&copy).await?;
+            copies.insert(held.name.clone(), copy);
+        }
+        Ok(copies)
+    }
+
+    async fn raise(
+        &self,
+        point: &str,
+        disks: &BTreeMap<String, DiskId>,
+        on: &str,
+        term: u64,
+        e_last: u64,
+    ) -> Result<String, Failure> {
+        let list = self.client.machines().list().label(TERM, term.to_string()).label(FROM, point);
+        if let Some(made) = list.await?.into_iter().next() {
+            return Ok(made.id.to_string());
+        }
+        let kept: Point = self.client.point(point).get().await?;
+        let copy = |name: &str| {
+            let missing = || Failure::Refused(format!("нет копии диска {name} точки {point}"));
+            disks.get(name).cloned().ok_or_else(missing)
+        };
+        let mut create = self.client.machines().create_from_point(point, copy("boot")?).on(on);
+        for device in kept.shape.devices {
+            create = match device {
+                Device::Block(block) if block.is_boot() => create,
+                Device::Block(mut block) => {
+                    block.disk = copy(&block.name)?;
+                    create.block(block)
+                }
+                Device::Net(mut net) => {
+                    net.egress = Egress::Nothing;
+                    create.net(net)
+                }
+            };
+        }
+        // Заданные метки заменяют унаследованные целиком. Решение остаётся на точке: снимки новой машины его не несут.
+        let mut labels = kept.labels;
+        labels.remove(DECIDED);
+        let ours = [(TERM, term.to_string()), (E_LAST, e_last.to_string()), (FROM, point.to_owned())];
+        labels.extend(ours.map(|(key, value)| (key.to_owned(), value)));
+        let mut create = labels.into_iter().fold(create, |create, (key, value)| create.label(key, value));
+        if !kept.name.is_empty() {
+            create = create.name(kept.name);
+        }
+        Ok(create.await?.id.to_string())
+    }
+
+    async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure> {
+        let handle = self.client.machine(machine);
+        let watched = async {
+            let mut changes = handle.watch();
+            while let Some(now) = changes.next().await {
+                let now = now?;
+                if now.phase == Phase::Running {
+                    return Ok(());
+                }
+                if let Some(off) = now.called_off.filter(|off| off.doing == Doing::Start) {
+                    return Err(Failure::Refused(format!("кластер отменил старт новой машины: {}", off.why)));
+                }
+            }
+            Err(Failure::Refused(format!("машины {machine} нет")))
+        };
+        if let Ok(answer) = tokio::time::timeout(within, watched).await {
+            return answer;
+        }
+        let now: Machine = handle.get().await?;
+        let on = now.on.map_or_else(String::new, |on| format!(" на {on}"));
+        let waiting = now.waiting.map_or_else(String::new, |why| format!(": {why}"));
+        Err(Failure::Retry(format!("новая машина не стартует{on}{waiting}")))
+    }
+
+    async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure> {
+        Ok(self.client.ports().list().machine(machine).await?)
+    }
+
+    async fn move_port(&self, port: &PublicPort, machine: &str) -> Result<(), Failure> {
+        let Some(to) = &port.to else {
+            return Err(Failure::Refused(format!("у порта {} не было цели", port.id)));
+        };
+        let target = Target::new(machine, &to.net, to.port);
+        let handle = self.client.port(&port.id);
+        if handle.get().await?.to.as_ref() != Some(&target) {
+            handle.point(Some(target)).await?;
+        }
+        Ok(())
+    }
+
+    async fn parking(&self, nets: &[String]) -> Result<String, Failure> {
+        // Две защищаемые машины разом не должны завести две одинаковые стоянки.
+        let _one = self.parking.lock().await;
+        let (key, value) = PARKING;
+        let listed = self.client.machines().list().label(key, value).await?;
+        let fits = |parked: &&Machine| nets.iter().all(|name| parked.shape.nets().any(|net| net.name == *name));
+        if let Some(parked) = listed.iter().find(fits) {
+            let id = parked.id.to_string();
+            self.stop(&id).await?;
+            return Ok(id);
+        }
+        let network = match self.client.networks().list().label(key, value).await?.into_iter().next() {
+            Some(network) => network.id,
+            None => self.client.networks().create().name(PARKING_NAME).label(key, value).await?.id,
+        };
+        // Диск мог остаться от попытки, не дошедшей до машины.
+        let taken: Vec<_> = listed.iter().flat_map(|parked| parked.shape.blocks().map(|block| &block.disk)).collect();
+        let disks = self.client.disks().list().label(key, value).await?;
+        let disk = match disks.into_iter().find(|d| !d.frozen && !taken.contains(&&d.id)) {
+            Some(disk) => disk.id,
+            None => self.client.disks().create(Bytes::gib(1)).label(key, value).await?.id,
+        };
+        self.usable(&disk).await?;
+        // Запускать её незачем: команда любая, память самая малая из проверенных.
+        let size = Size::default().memory(Bytes::mib(128));
+        let create = self.client.machines().create_oci(&disk, size).command(["/none"]);
+        let create = create.name(PARKING_NAME).label(key, value);
+        let create = nets.iter().fold(create, |create, net| create.net(Net::new(net, network.clone())));
+        let id = create.await?.id.to_string();
+        self.stop(&id).await?;
+        Ok(id)
+    }
+}
+
+impl Virtax {
+    /// Ждёт, пока диск станет готов.
+    async fn usable(&self, disk: &DiskId) -> Result<(), Failure> {
+        match self.client.disk(disk).ready().await?.state {
+            DiskState::Failed { why } => Err(Failure::Refused(format!("диск {disk} не готовится: {why}"))),
+            _ => Ok(()),
+        }
+    }
+}

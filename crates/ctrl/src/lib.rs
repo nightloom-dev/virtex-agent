@@ -3,6 +3,7 @@
 pub mod access;
 pub mod cloud;
 mod events;
+pub mod failover;
 pub mod fleet;
 pub mod journal;
 pub mod link;
