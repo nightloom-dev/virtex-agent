@@ -141,7 +141,11 @@ class Stand:
         call.out(json.dumps({"clients": [{"client": 1, "acked": 9, "closed": closed}], "refused": refused}))
 
     def logs(self, call):
-        """Как настоящий vx machine logs --follow: сам не кончает, даже когда машины уже нет."""
+        """Как настоящий vx machine logs --follow: сразу после старта — отказ, потом сам не кончает, даже без машины."""
+        if self.count["logs"] == 0:
+            self.count["logs"] = 1
+            call.say("2", "error: init in the machine does not answer")
+            return 1
         self.reader = call
         call.out("Ready to accept connections tcp")
         call.rfile.readline()  # SIGTERM
@@ -323,7 +327,7 @@ class Scripts(unittest.TestCase):
         code, out = self.play("ac-1.sh", Stand(ahead=20 * MS))
         self.assertEqual((code, "итог: успех" in out), (0, True), out)
         logs = [p.read_text(encoding="utf-8") for p in (self.home / ".lazarus-state/runs").glob("*/machine.log")]
-        self.assertIn("Ready to accept connections tcp\n", logs)
+        self.assertIn("Ready to accept connections tcp", "".join(logs))
         code, out = self.play("ac-1.sh", Stand(spoil=early))
         self.assertEqual((code, "утечка: не меньше 1" in out), (1, True), out)
         code, out = self.play("ac-1.sh", Stand(refused=5))

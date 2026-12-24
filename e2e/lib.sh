@@ -38,11 +38,16 @@ machine_up() {
     MACHINE=$(jq -er .id <<<"$out")
     ADDRESS=$(jq -er '.shape.devices[] | select(.kind == "net") | .address' <<<"$out")
     NODE=$(worker_node "$PLACE")
-    (exec vx machine logs "$MACHINE" --follow) >"$RUN/machine.log" 2>&1 & # остановленная машина журнала уже не отдаст
-    LOGS=$!
+    machine_log
     port=$(port_open "$MACHINE" 6379 | jq -er .port)
     TARGET=${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port
     within "$E2E_WAIT_S" "Redis в машине" redis_answers
+    kill -0 "$LOGS" 2>/dev/null || machine_log # сразу после старта init мог ещё не отвечать
+}
+# Журнал машины — в сырые файлы: остановленная его уже не отдаст.
+machine_log() {
+    (exec vx machine logs "$MACHINE" --follow) >>"$RUN/machine.log" 2>&1 &
+    LOGS=$!
 }
 redis_answers() { [[ $(guest "$MACHINE" 'redis-cli ping' 2>/dev/null) == PONG* ]]; }
 
