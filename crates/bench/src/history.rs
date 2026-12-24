@@ -18,6 +18,8 @@ pub enum Op {
     Fund(i64),
     /// Сумма счетов, увиденная одним согласованным чтением.
     Total(i64),
+    /// Соединение оборвалось, значение — почему. Не операция: ключ пуст, верификатор её не судит.
+    Closed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
