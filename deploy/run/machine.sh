@@ -155,15 +155,16 @@ guest() {
 }
 
 # capture МАШИНА СРОК_С — снимок и ожидание готовности. Звать не в $(…). Итог — в CAPTURE_STATE: ready, refused (vx не
-# принял), failed, not-ready (срок вышел: так выглядит 64-й слой). Ещё CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
+# принял), failed, not-ready (срок вышел: так выглядит 64-й слой), lost (нет связи с кластером, и это не отказ). Ещё
+# CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
 capture() {
     local start
     start=$(now_ms)
     capture_start "$1"
-    [[ $CAPTURE_STATE == refused ]] || capture_wait "$CAPTURE_ID" "$2" "$start"
+    [[ -z $CAPTURE_ID ]] || capture_wait "$CAPTURE_ID" "$2" "$start"
 }
 
-# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending или refused. Лишняя точка держала бы слои и
+# capture_start МАШИНА — только заказать точку: CAPTURE_STATE pending, refused или lost. Лишняя точка держала бы слои и
 # портила опыт, поэтому после потерянного ответа (код 7) сперва ищем её по метке попытки, а потом заказываем снова.
 capture_start() {
     local start out rc try mark
@@ -182,6 +183,8 @@ capture_start() {
     done
     if [[ -n $out ]]; then
         CAPTURE_ID=$(jq -er .id <<<"$out") CAPTURE_ERROR=''
+    elif ((rc == 7)); then
+        CAPTURE_STATE=lost
     else
         CAPTURE_STATE=refused
     fi
@@ -195,6 +198,7 @@ capture_wait() {
     vx_wait "$2" point wait "$1" || rc=$?
     case $rc in
         0) CAPTURE_STATE=ready READY_MS=$(($(now_ms) - $3)) ;;
+        7) CAPTURE_STATE=lost CAPTURE_ERROR=$(<"$VX_ERROR") ;;
         124) CAPTURE_STATE=not-ready CAPTURE_ERROR="не готова за $2 с" ;;
         *) CAPTURE_STATE=failed CAPTURE_ERROR=$(<"$VX_ERROR") ;;
     esac
