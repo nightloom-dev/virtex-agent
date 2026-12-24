@@ -9,7 +9,7 @@ use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::{Answered, CtrlSaid, Heartbeat, HostSaid};
 use contracts::{CTRL_NAME, GUEST_SERVICE};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,6 +19,8 @@ use tonic::{Code, Request, Status};
 use virtax::{Error, Missing};
 use virtax_cluster_proto::hosted_client::HostedClient;
 use virtax_cluster_proto::{HostedCallRequest, HostedCallStart, HostedChunk, hosted_call_request as hosted};
+
+use crate::door;
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
@@ -37,6 +39,8 @@ pub struct Host {
     hosted: HostedClient<Channel>,
     /// Только для журнала контроллера.
     name: String,
+    /// Очередь открытого сейчас потока — для `Door`.
+    open: watch::Sender<Option<mpsc::Sender<HostSaid>>>,
 }
 
 impl Host {
@@ -61,7 +65,12 @@ impl Host {
         authorization.set_sensitive(true);
         let worker = Endpoint::from_shared(format!("unix://{}", worker.display())).context("путь сокета воркера")?;
         let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        Ok(Self { ctrl, authorization, hosted: HostedClient::new(worker.connect_lazy()), name })
+        let open = watch::Sender::new(None);
+        Ok(Self { ctrl, authorization, hosted: HostedClient::new(worker.connect_lazy()), name, open })
+    }
+
+    pub fn door(&self) -> door::Guest {
+        door::Guest { hosted: self.hosted.clone(), stream: self.open.subscribe() }
     }
 
     /// Держит поток открытым: обрыв или отказ — пауза, растущая вдвое, и заново.
@@ -70,7 +79,9 @@ impl Host {
         let mut pause = FIRST_PAUSE;
         loop {
             let mut opened = None;
-            match self.session(&mut sequence, &mut opened).await {
+            let ended = self.session(&mut sequence, &mut opened).await;
+            self.open.send_replace(None);
+            match ended {
                 Ok(()) => tracing::warn!("контроллер закрыл поток"),
                 Err(error) => tracing::warn!("нет потока к контроллеру: {error:#}"),
             }
@@ -100,6 +111,7 @@ impl Host {
         let attached = timeout(CONNECT, LinkClient::new(channel).attach(request)).await;
         let mut commands = attached.context("Attach без ответа")??.into_inner();
         *opened = Some(Instant::now());
+        self.open.send_replace(Some(say.clone()));
         tracing::info!("поток к контроллеру открыт");
 
         let mut beat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -182,9 +194,11 @@ async fn ask(
     Ok(answer)
 }
 
-/// Отказ `Hosted.Call` кодами контракта `Link`. Догадка, проверена только на подделке: у своих отказов virtax есть
-/// подробности в статусе; без них это ответ агента или обрыв, и код остаётся.
-fn relayed(status: Status) -> Status {
+/// Отказ `Hosted` (`Call`, `WhoIs`) кодами контракта `Link`. У своих отказов virtax есть подробности в статусе;
+/// без них это ответ агента или обрыв, и код остаётся. Увидено на virtax 0.1.18 в эмуляции 24.12: незнакомый адрес,
+/// чужая или остановленная машина — `NoSuchCaller` с `NOT_FOUND`; машина на паузе своего `Capture` — сразу
+/// `WrongPhase`.
+pub fn relayed(status: Status) -> Status {
     if status.details().is_empty() {
         return status;
     }
