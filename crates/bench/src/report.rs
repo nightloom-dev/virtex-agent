@@ -167,8 +167,8 @@ pub struct Report {
     /// `вид нагрузки/группа` -> соединения.
     pub connections: BTreeMap<String, Connections>,
     pub rto: Vec<Rto>,
-    /// `вид нагрузки/группа` -> сколько раз живой клиент не получил ответа после PROMOTED до следующего отказа.
-    pub unanswered: BTreeMap<String, usize>,
+    /// `вид нагрузки/группа` -> вид отказа -> сколько раз живой клиент не получил ответа после PROMOTED до следующего.
+    pub unanswered: BTreeMap<String, BTreeMap<String, usize>>,
     /// Отказы, для которых нет ни одного замера «всего».
     pub excluded: Vec<Excluded>,
     pub clock_error_us: Option<i64>,
@@ -176,6 +176,10 @@ pub struct Report {
     pub recreated: usize,
     /// Окна без WindowClosed и пропуски журнала.
     pub notes: Vec<String>,
+}
+
+fn by_kind(counts: &BTreeMap<String, usize>) -> String {
+    counts.iter().map(|(kind, n)| format!("{kind}: {n}")).collect::<Vec<_>>().join(", ")
 }
 
 /// (вид отказа, этап, клиенты) -> замеры.
@@ -483,7 +487,7 @@ fn one(
                     .filter(|t| *t >= earliest && *t < next)
                     .min();
                 let Some(answer) = answer else {
-                    *report.unanswered.entry(key.clone()).or_default() += 1;
+                    *report.unanswered.entry(key.clone()).or_default().entry(cut.kind.clone()).or_default() += 1;
                     continue;
                 };
                 measured[at] = true;
@@ -594,8 +598,7 @@ impl Report {
         writeln!(out, "| --- | --- | --- | --- |")?;
         let (mut kept, mut cut, mut apart) = (0, 0, [0; APART.len()]);
         for (key, c) in &self.connections {
-            let closed: Vec<String> = c.closed.iter().map(|(kind, n)| format!("{kind}: {n}")).collect();
-            let closed = if closed.is_empty() { "0".into() } else { closed.join(", ") };
+            let closed = if c.closed.is_empty() { "0".into() } else { by_kind(&c.closed) };
             writeln!(out, "| {key} | {} | {} | {closed} |", c.total, c.never_connected)?;
             if !key.ends_with("/no-keepalive") {
                 kept += c.judged;
@@ -635,8 +638,9 @@ impl Report {
             for Excluded { folder, kind, from_us, reason } in &self.excluded {
                 writeln!(out, "\n- не вошёл в «всего»: {kind} (папка {folder}, {from_us}): {reason}")?;
             }
-            for (key, n) in &self.unanswered {
-                writeln!(out, "\n- {key}: без ответа после PROMOTED {n} раз, в RTO этих случаев нет")?;
+            for (key, kinds) in &self.unanswered {
+                let kinds = by_kind(kinds);
+                writeln!(out, "\n- {key}: без ответа после PROMOTED ({kinds}), в RTO этих случаев нет")?;
             }
         }
 
