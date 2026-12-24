@@ -73,19 +73,23 @@ grpc() {
 ask() { printf '\x78\0' | grpc "/lazarus.v1.Guard/$1"; }
 ingress() { iptables-legacy -w 5 "$1" OUTPUT -p tcp --dport 6379 -j REJECT --reject-with tcp-reset; } # RST клиенту
 
-act() { # КОГДА
-    [[ ${STUB_DO:-} != "$1:"* ]] || case ${STUB_DO#*:} in
+act() { # КОГДА. STUB_RUN — только в этом прогоне
+    [[ ${STUB_DO:-} != "$1:"* || ${STUB_RUN:-$(<"$STUB/run")} != "$(<"$STUB/run")" ]] || case ${STUB_DO#*:} in
         flush) ip -n "$STUB_NS" link set eth0 down; ip -n "$STUB_NS" link set eth0 up ;; # очередь пуста, агент не знает
         leak) inside iptables-legacy -w 5 -t mangle -F POSTROUTING ;;
         promote)
             ask Status | tail -c +3 | head -c 2 >"$STUB/sealed" # поле 2, запечатанная эпоха
             printf '\x08\x02' | cat - "$STUB/sealed" | grpc /lazarus.v1.Guard/Promote >/dev/null ;;
         refuse) refuse 4 "агент отказал" ;;
+        accept) printf '\x08\x01'; exit ;;
+        paused) refuse 4 $'the machine cannot do this in the phase it is in\n  phase: paused' ;;
+        offline) refuse 7 "no control node is leading right now" ;;
+        hang) exec /bin/sleep 600 ;;
         empty) sed -i 's/^\x08[^\x12]*//' "$STUB/said" ;; # поле held ответа на Seal
         cut) cable down ;;
         restart) rm "$STUB/agent.sock"; agent -9; agent_up ;;
         vanish) rm "$STUB/loop"; agent -9 ;;
-        gone) touch "$STUB/gone" ;;
+        gone) touch "$STUB/gone"; cable down ;;
         rst) ingress -I ;;
         late) ingress -I; (sleep 1; ingress -D) </dev/null >/dev/null 2>&1 & ;; # о порте ingress узнаёт не сразу
     esac
@@ -99,6 +103,7 @@ case $what in
             refuse 2 "без egress=none ответ ушёл бы с адреса воркера"
         case " $* " in
             *" --service lazarus-guest "*)
+                echo $(($(cat "$STUB/run" 2>/dev/null) + 1)) >"$STUB/run"
                 machine_of >"$STUB/loop"
                 ip netns pids "$STUB_NS" | xargs -r kill -9 # машина прошлого прогона
                 cable up
@@ -137,14 +142,17 @@ case $what in
         in_agent "$@"
         case $last in
             *'-1000 >/proc/1/oom_score_adj && '*'-1000 >/proc/self/oom_score_adj && echo f >/proc/sysrq-trigger')
-                # Саму команду не выполнять: ядро здесь общее, оно убило бы кого-нибудь на этой машине.
-                [[ ${STUB_DO:-} == kill:miss ]] || agent -9
+                # Саму команду не выполнять: ядро здесь общее, оно убило бы кого-нибудь на этой машине. Поломка — раньше
+                # смерти: ответ ядро повторит, как только очереди не станет.
                 touch "$STUB/killed"
-                act kill ;;
+                act kill
+                [[ ${STUB_DO:-} == kill:miss ]] || agent -9 ;;
             'redis-cli ping') inside sh -c "$last" ;;
             'redis-cli get lazarus')
-                [[ ${STUB_DO:-} == incr:lost ]] || inside sh -c "$last"
-                [[ ! -e $STUB/promoted ]] || act again ;;
+                [[ ${STUB_DO:-} != incr:lost ]] || exit 0
+                n=$(inside sh -c "$last")
+                echo "$n"
+                [[ $n != 2 ]] || act again ;; # второй INCR клиент шлёт после Promote
             'cat /proc/net/netfilter/nfnetlink_queue')
                 [[ ${STUB_DO:-} == queue:none ]] || inside sh -c "$last"
                 [[ ! -e $STUB/from-point ]] || act queue ;;
@@ -154,7 +162,7 @@ case $what in
     "machine call")
         in_agent "$@"
         [[ $5 != */Promote ]] || { act promote; touch "$STUB/promoted"; }
-        if [[ ${STUB_DO:-} == kill:accept && -e $STUB/killed && $5 == */Release ]]; then printf '\x08\x01'; exit; fi
+        [[ $5 != */Release || ! -e $STUB/killed ]] || act release
         grpc "$5" >"$STUB/said"
         [[ ${STUB_DO:-} != point:reboot || ! -e $STUB/from-point ]] || sed -i 's/-4[0-9a-f]\{3\}-/-4000-/' "$STUB/said"
         [[ $5 != */Seal ]] || act seal
@@ -188,7 +196,10 @@ chmod +x "$no_iptables/iptables-legacy"
 
 spaces=lazarus-exp3-$$
 trap 'for ns in $(ip netns list | grep -o "^$spaces-[^ ]*"); do
-        ip netns pids "$ns" | xargs -r kill -9; ip netns del "$ns"; done; rm -rf "$copy"' EXIT
+        ip netns pids "$ns" | xargs -r kill -9 2>/dev/null || true # умер сам — не беда
+        ip netns del "$ns" || true
+    done
+    rm -rf "$copy"' EXIT
 
 # Числа длиннее байта в коротких прогонах не встречаются: 300 и его байты — пример из описания protobuf.
 # shellcheck disable=SC2016
@@ -252,6 +263,10 @@ try утечка-у-снимка 0 STUB_DO=capture:promote \
 try утечка 0 STUB_DO=queue:promote <<<"- $held**нет** — прогон 1: ответ вышел раньше Promote" &
 try нет-promote 0 STUB_DO=promote:refuse \
     <<<"- $held**нет** — прогон 1: Promote отклонён: error: агент отказал" &
+try один-из-четырёх 0 EXP3_RUNS=4 STUB_RUN=2 STUB_DO=promote:refuse <<EOF &
+- $held**нет** — прогон 2: Promote отклонён: error: агент отказал
+- $death**да**, прогонов: 3
+EOF
 try не-дошёл 0 STUB_DO=promote:cut EXP3_REPLY_S=3 \
     <<<"- $held**нет** — прогон 1: выпущенный ответ не дошёл до клиента за 3 с" &
 try дальше-не-живёт 0 STUB_DO=again:cut EXP3_REPLY_S=3 \
@@ -260,7 +275,7 @@ try смерть-утечка 0 STUB_DO=kill:leak STUB_RESTART_S=3 <<EOF &
 - $held$no_proof 1 из 3
 - $death**нет** — прогон 1: ответ вышел после смерти агента без Release
 EOF
-try смерть-чужая-эпоха 0 STUB_DO=kill:accept \
+try смерть-чужая-эпоха 0 STUB_DO=release:accept \
     <<<"- $death**нет** — прогон 1: новый запуск агента выпустил эпоху прежнего" &
 try смерть-не-дошёл 0 STUB_DO=kill:cut EXP3_REPLY_S=3 \
     <<<"- $death**нет** — прогон 1: выпущенный ответ не дошёл до клиента за 3 с" &
@@ -285,6 +300,27 @@ try воркер-пропал 1 STUB_DO=point:gone <<EOF &
 ошибка: машина из точки не отвечает: error: the machine's worker does not answer
 - $held$no_proof 0 из 3
 EOF
+try воркер-пропал-на-promote 1 STUB_DO=promote:gone EXP3_REPLY_S=3 <<EOF &
+ошибка: машина не отвечает: error: the machine's worker does not answer
+- $held$no_proof 0 из 3
+EOF
+try promote-без-связи 1 STUB_DO=promote:offline <<EOF &
+ошибка: Promote: error: no control node is leading right now
+- $held$no_proof 0 из 3
+EOF
+try promote-завис 1 STUB_DO=promote:hang GUEST_LIMIT=6 <<EOF &
+ошибка: Promote: агент не ответил за 6 с
+- $held$no_proof 0 из 3
+EOF
+try promote-замершей 1 STUB_DO=promote:paused <<EOF &
+ошибка: Promote: error: the machine cannot do this in the phase it is in
+- $held$no_proof 0 из 3
+EOF
+try release-без-связи 1 STUB_DO=release:offline <<EOF &
+ошибка: Release: error: no control node is leading right now
+- $held$no_proof 1 из 3
+- $death$no_proof 0 из 3
+EOF
 try точка-не-готова 1 STUB_STUCK_AT=1 <<EOF &
 ошибка: точка не готова (not-ready): не готова за 2 с
 - $held$no_proof 0 из 3
@@ -303,7 +339,12 @@ try агент-не-убит 1 STUB_DO=kill:miss <<EOF &
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
-try пул-мал 1 STUB_POOL=68719476736 <<<"в пуле свободно 0 МиБ для worker-0, а на 2 эпох нужно 128 МиБ" &
+# Свободны только 64 ГиБ, выданные одному из воркеров: прогону нужны оба.
+try пул-мал 1 STUB_POOL=68719476736 STUB_RESERVE=0 \
+    <<<"в пуле свободно 0 МиБ для worker-1, а на 2 эпох нужно 128 МиБ" &
+try пул-мал-у-второго 1 STUB_POOL=68719476736 STUB_RESERVE=0 \
+    STUB_BY='[{"node":"worker-1","handed":68719476736,"used":0}]' \
+    <<<"в пуле свободно 0 МиБ для worker-0, а на 2 эпох нужно 128 МиБ" &
 # Ctrl-C, когда порт уже на стоянке: убрано всё, и стоянка тоже.
 try прерван 130 STUB_INT="port route" <<EOF &
 - $held$no_proof 0 из 3
