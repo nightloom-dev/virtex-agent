@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Вердикты серии отказов: AC-7, AC-8 и AC-10 судят один и тот же отчёт `lazarus-bench report`.
+"""Вердикты по отчётам lazarus-bench: AC-7, AC-8 и AC-10 — серия отказов (report), AC-13 — soak, AC-14 — curve.
 
-Вход — results/<время>-bench.json и контрольный прогон рядом (…-bench-control.json), их оставляет `just bench`. Выход —
-числа из ACCEPTANCE.md, код 0 только при выполненном «Тогда». Чего в отчёте нет, то не доказано: это провал.
+Вход серии — results/<время>-bench.json и контрольный прогон рядом (…-bench-control.json), их оставляет `just bench`.
+Отчёты soak и curve строят ac-13.sh и ac-14.sh. Выход — числа из ACCEPTANCE.md, код 0 только при выполненном «Тогда».
+Чего в отчёте нет, то не доказано: это провал.
 Проверка самих вердиктов на целых и сломанных отчётах — e2e/test_series.py.
 """
 
@@ -19,6 +20,9 @@ KINDS = {"перезагрузка воркера": ("reboot", "reboot-fast"), "
 LOADS = ("redis", "pg", "ssh")
 STAGES = ("обнаружение", "fencing", "диски", "старт", "выпуск", "первый ответ после PROMOTED", "всего")
 SLACK = {"none": 3, "google": 5}  # с сверх dead_after: железо и GCP, как их называет systemd-detect-virt
+SHARE = 0.9  # времени под гарантией
+GENERATION = 40 * 64 << 20  # байт: на столько занятое в пуле законно ходит вверх и вниз внутри поколения (ADR-0005)
+WINDOWS = (20, 50, 100, 250)  # мс
 
 
 def head(report, r):
@@ -147,15 +151,80 @@ def recovery(series):
     return r
 
 
+def intact(report, r):
+    """Общее для AC-13 и AC-14: сама нагрузка ничего не потеряла и всё перечитала."""
+    broken = [v for v in report["violations"] if not v["in_window"]]
+    r.need(not broken, f"нарушений вне окон: {len(broken)}, первое — {broken and broken[0]['kind']}")
+    r.need(not report["unread"], f"не прочитано ключей: {report['unread']} — потери в них не видны")
+
+
+def soak(report, minutes):
+    """AC-13: столько минут под нагрузкой без отказа Capture, и почти всё это время — под гарантией."""
+    r = Report()
+    protected(report)
+    head(report, r)
+    took = report["seconds"] / 60
+    r.say("под нагрузкой, мин", f"{took:.1f}")
+    r.need(took >= minutes, f"нагрузка шла {took:.1f} мин, а нужно {minutes}")
+    r.say("эпох подтверждено", report["epochs"])
+    r.need(report["epochs"], "ни одной эпохи")
+    refused = report["captures_refused"]
+    r.say("отказов Capture", refused)
+    r.need(not refused, f"отказов Capture: {refused}")
+    r.say("PointFailed", report["points_failed"])
+    r.say("failover", report["failovers"])
+    r.say("точек в поколении, самое большее", report["chain_max"])
+    pauses = report["pauses_ms"] or {"n": 0}
+    r.need(pauses["n"], "пауз машины в отчёте нет")
+    if pauses["n"]:
+        numbers = " / ".join(f"{pauses[k]:.1f}" for k in ("p50", "p95", "p99", "max"))
+        r.say("паузы машины, мс", f"p50 / p95 / p99 / самая долгая = {numbers}, всего {pauses['n']}")
+    share = report["protected_share"]
+    r.say("окон без гарантии", f"{report['windows']['count']}, вместе {report['windows']['us'] / 1e6:.1f} с")
+    r.say("доля защищённого времени", f"{share:.3f}")
+    r.need(share >= SHARE, f"доля защищённого времени {share:.3f}, а нужно {SHARE}")
+    growth = report["pool"]["growth"]
+    r.say("прирост занятого в пуле, МиБ", growth >> 20)
+    most = GENERATION >> 20
+    r.need(growth <= GENERATION, f"занятое в пуле выросло на {growth >> 20} МиБ, а поколение — {most}; A-37")
+    intact(report, r)
+    return r
+
+
+def curve(report):
+    """AC-14: у каждой точки — RPS, задержки и трафик в пул. Порогов нет: важно, что числа есть и нагрузка одна."""
+    r = Report()
+    head(report, r)
+    for window in (None, *WINDOWS):
+        name = "без защиты" if window is None else f"окно {window} мс"
+        found = [p for p in report["points"] if (p["window_ms"] if p["protected"] else None) == window]
+        r.need(len(found) == 1, f"{name}: точек {len(found)}, а нужна одна")
+        for p in found:
+            need = {"rps": "RPS", "p50_us": "p50", "p99_us": "p99"}
+            if window is not None:
+                need |= {"epochs": "эпох", "pool_mib_s": "трафика в пул"}
+            for key, what in need.items():
+                r.need(p[key], f"{name}: нет {what}")
+            if all(p[key] for key in need):
+                line = f"RPS {p['rps']:.0f}, p50 / p99 = {p['p50_us'] / 1e3:.1f} / {p['p99_us'] / 1e3:.1f} мс"
+                if window is not None:
+                    whole = p["memory_mib"] * p["epochs_per_s"]
+                    line += f", в пул {p['pool_mib_s']:.1f} МиБ/с, а вся память каждую эпоху — {whole:.1f} МиБ/с"
+                r.say(name, line)
+    intact(report, r)
+    return r
+
+
 def main(argv):
-    p = argparse.ArgumentParser(description="Вердикты AC-7, AC-8 и AC-10 по отчёту серии. Код 1 — «Тогда» не выполнено")
+    p = argparse.ArgumentParser(description="Вердикты по отчётам lazarus-bench. Код 1 — «Тогда» не выполнено")
     sub = p.add_subparsers(dest="what", required=True)
-    for name in ("AC-7", "AC-8", "AC-10"):
-        sub.add_parser(name).add_argument("series", help="отчёт серии, JSON")
+    for name in ("AC-7", "AC-8", "AC-10", "AC-13", "AC-14"):
+        sub.add_parser(name).add_argument("report", help="отчёт, JSON")
     a7 = sub.choices["AC-7"]
     a7.add_argument("control", help="отчёт контрольного прогона, JSON")
     a7.add_argument("--failures", type=int, default=50, help="сколько отказов нужно")
     a7.add_argument("--each", type=int, default=10, help="сколько из них каждого вида")
+    sub.choices["AC-13"].add_argument("--minutes", type=float, default=60, help="сколько должна идти нагрузка")
     a = p.parse_args(argv)
 
     def read(path):
@@ -164,9 +233,11 @@ def main(argv):
 
     try:
         if a.what == "AC-7":
-            r = losses(read(a.series), read(a.control), a.failures, a.each)
+            r = losses(read(a.report), read(a.control), a.failures, a.each)
+        elif a.what == "AC-13":
+            r = soak(read(a.report), a.minutes)
         else:
-            r = {"AC-8": links, "AC-10": recovery}[a.what](read(a.series))
+            r = {"AC-8": links, "AC-10": recovery, "AC-14": curve}[a.what](read(a.report))
     except OSError as why:  # вердикт ложится в публичный results/: путь на машине оператора туда не пишем
         print(f"вывода нет: {os.path.basename(why.filename)}: {why.strerror}")
         return 1
