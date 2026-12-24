@@ -43,6 +43,7 @@ EOF
 cat >"$copy/stub/ssh" <<'EOF'
 #!/bin/sh
 for last; do :; done
+[ "$1" != -G ] || { printf 'user u\nhostname real-name.example.net\nproxyjump op@jump.example.org:2222,b2.example.org\n'; exit; }
 case $last in
     *installed-server-version-control*) echo "${STUB_RELEASE:-0.1.18}" ;;
     *'tar -x'*) cat >"$HOME/stage.tar" ;;
@@ -57,7 +58,7 @@ esac
 EOF
 chmod +x "$copy/stub/vx" "$copy/stub/ssh"
 git -C "$copy" init -q
-printf '/stub/\n/late/\n/.lazarus-state/\n' >"$copy/.gitignore"
+printf '/stub/\n/late/\n/err\n/.lazarus-state/\n' >"$copy/.gitignore"
 git -C "$copy" add .gitignore deploy
 git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
 # Имя узла — начало имени API: вычистить надо оба целиком.
@@ -70,6 +71,8 @@ cat >"$copy/deploy/run/probe.sh" <<'EOF'
 mode=$1
 result_start probe
 tidy() {
+    # Так ssh называет узел, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
+    echo "ssh: connect to host real-name.example.net port 22: через jump.example.org и b2.example.org не вышло" >&2
     case $mode in
         tidy-fails) false ;;
         *-again) kill -INT 0; sleep 30 ;; # ещё один Ctrl-C: терминал шлёт его всей группе процессов
@@ -81,6 +84,8 @@ case $mode in
     ok | tidy-fails | ok-again) echo "api stand-host.lab.example" >>"$RESULT" ;;
     fail) false ;;
     PIPE) while :; do echo "шаг"; done ;;
+    TERM-storm) (while kill -TERM $$; do :; done) 2>/dev/null & # второй сигнал придёт и на входе в result_finish
+        wait; while :; do :; done ;;
     *) kill -"${mode%-again}" $$ ;;
 esac
 [[ $mode == *ok* || $mode == tidy-fails ]] || echo "не должно дойти" >>"$RESULT"
@@ -94,17 +99,18 @@ chmod +x "$copy/late/sed"
 
 # probe АРГУМЕНТ КОД ИТОГ [ЧТО СКАЗАНО ОБ УБОРКЕ]. Читатель вывода уходит после первой строки; setsid — своя группа процессов.
 probe() {
-    local code=0 report tidied=${4:-уборка выполнена}
+    local code=0 report tidied=${4:-$'connect to host <адрес> port 22: через <адрес> и <адрес> не вышло\nуборка выполнена'}
     rm -rf "$copy/results"
     mkdir "$copy/results" && touch "$copy/results/earlier.md"
-    clean "${stubbed[@]}" PATH="$copy/late:$copy/stub:$PATH" setsid -w bash "$copy/deploy/run/probe.sh" "$1" | head -n 1 >/dev/null || code=$?
+    clean "${stubbed[@]}" PATH="$copy/late:$copy/stub:$PATH" setsid -w bash "$copy/deploy/run/probe.sh" "$1" 2>"$copy/err" | head -n 1 >/dev/null || code=$?
     ((code == $2)) || die "прогон $1: код $code вместо $2"
+    [[ -z ${4:-} || $(<"$copy/err") == *"$4"* ]] || die "прогон $1: в stderr нет '$4': $(<"$copy/err")"
     report=$(cat "$copy"/results/*-probe.md)
     for want in "- дата:" "- коммит:" "- virtax: 0.1.18, сборка b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
         "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
-    for unwanted in "не должно дойти" "незакоммиченные" "stand-" "lab.example" "192.0.2" "fd00" "db8"; do
+    for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example." "lab.example" "192.0.2" "fd00" "db8"; do
         [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
     done
 }
@@ -114,6 +120,7 @@ probe INT 130 "ПРОВАЛ, код 130"
 probe TERM 143 "ПРОВАЛ, код 143"
 probe HUP 129 "ПРОВАЛ, код 129"
 probe PIPE 141 "ПРОВАЛ, код 141"
+probe TERM-storm 143 "ПРОВАЛ, код 143"
 probe tidy-fails 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 1"
 probe HUP-again 129 "ПРОВАЛ, код 129" "уборка tidy не удалась, код 130"
 probe ok-again 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 130"

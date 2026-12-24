@@ -103,18 +103,19 @@ result_start() {
     printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
         "$name" "$now" "$commit" "$version" "$hw" "${0#"$ROOT"/}${RUN_ARGS[*]:+ ${RUN_ARGS[*]}}" >"$RESULT"
     trap result_finish EXIT
-    # Без этих trap прерванный прогон попал бы в EXIT с кодом последней удачной команды.
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    trap 'exit 129' HUP
-    trap 'exit 141' PIPE # читатель вывода ушёл раньше: deploy/run/<опыт>.sh | head
+    # Без этих trap прерванный прогон попал бы в EXIT с кодом последней удачной команды. Первым делом обработчик
+    # заглушает остальные: второй сигнал, пришедший вместе с первым, оборвал бы result_finish на входе.
+    trap 'trap : INT TERM HUP PIPE; exit 130' INT
+    trap 'trap : INT TERM HUP PIPE; exit 143' TERM
+    trap 'trap : INT TERM HUP PIPE; exit 129' HUP
+    trap 'trap : INT TERM HUP PIPE; exit 141' PIPE # читатель вывода ушёл раньше: deploy/run/<опыт>.sh | head
 }
 
 # result_cleanup ФУНКЦИЯ — вызвать при выходе, до итога (убрать машины опыта и т. п.).
 result_cleanup() { CLEANUPS+=("$1"); }
 
 result_finish() {
-    local code=$? cleanup rc
+    local code=$? cleanup rc failed
     trap : INT TERM HUP PIPE # второй сигнал прерывает уборку, но не запись итога и не вычистку адресов
     for cleanup in "${CLEANUPS[@]}"; do
         # В подоболочке: die внутри уборки не должен отменить итог. Без «||» после неё: иначе set -e внутри не действует.
@@ -124,7 +125,9 @@ result_finish() {
         rc=$?
         set -e
         ((rc == 0)) || {
-            printf 'уборка %s не удалась, код %s\n' "$cleanup" "$rc" >>"$RESULT"
+            failed="уборка $cleanup не удалась, код $rc"
+            printf '%s\n' "$failed" >>"$RESULT"
+            printf '%s, подробности в %s\n' "$failed" "$RESULT" >&2 || true # stderr мог уже закрыться
             ((code)) || code=1
         }
     done
@@ -141,13 +144,18 @@ result_finish() {
 # scrub ФАЙЛ — заменяет на <адрес> известные адреса и имена серверов из окружения и всё похожее на IPv4 и IPv6.
 scrub() {
     local file=$1 var value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
-    local -a hide=()
+    local -a known=() hide=()
     for var in "${!LAZARUS_@}" VIRTAX_API; do
         case $var in
             VIRTAX_API | LAZARUS_*_SSH | LAZARUS_*_AT | LAZARUS_PUBLIC_ADDRESS | LAZARUS_CTRL | LAZARUS_NVME_PATH) ;;
             *) continue ;;
         esac
-        value=${!var:-}
+        known+=("${!var:-}")
+        # В своих ошибках ssh пишет не псевдоним из ~/.ssh/config, а настоящие имена узла и промежуточных. -G к узлу не ходит.
+        [[ $var != LAZARUS_*_SSH || -z ${!var:-} ]] || mapfile -t -O "${#known[@]}" known < <(
+            ssh -G -- "${!var}" 2>/dev/null | awk '$1 == "hostname" || $1 == "proxyjump" { gsub(",", "\n", $2); print $2 }')
+    done
+    for value in "${known[@]}"; do
         host=${value#*://}
         host=${host#*@}
         host=${host%%/*}
