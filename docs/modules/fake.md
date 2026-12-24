@@ -28,7 +28,7 @@
   помнит память машины (ушедшее и не попавшее туда — потерянные данные). `Fake::guest_socket(путь)` — за guest-сервис всех
   машин отвечает настоящий агент.
 - Отказы: `kill_worker` (без питания), `isolate_worker` (без сети), `return_worker` (сразу после `kill_worker` — перезагрузка
-  быстрее `dead_after`), `kill_vmm(machine)`, `stop_pool` / `start_pool`, `refuse_next` (следующий вызов, кроме `Cluster/*`,
+  быстрее `dead_after`), `strand(machine)` (между `kill_worker` и `return_worker`: машина застрянет), `kill_vmm(machine)`, `stop_pool` / `start_pool`, `refuse_next` (следующий вызов, кроме `Cluster/*`,
   отклонён: в SDK это `Error::Transport`). `alive(machine)` — есть ли где-то процесс.
 - Порты: `reach(port)` — что увидит клиент сейчас (`Reach::{Refused, Silent, Machine}`), `reached(port)` — вся история.
 
@@ -39,18 +39,23 @@
 
 Проверено только на подделке (`crates/fake/tests/`, настоящий SDK); саму подделку с virtax не сверяли.
 
-- `Machine`: `Create` (образ или точка, `on`, адрес, сеть), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`;
+- `Machine`: `Create` (образ или точка, `on`, адрес, сеть), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`, `Unplug` (только
+  сетевые карты);
   `Inside/Services`, `Inside/Call`.
 - Гость — только `lazarus-guest`: сервис в списке работающей машины; init зовёт `Configure`, после старта из точки —
   `Hook{AFTER_START_FROM_POINT}`. Без сокета это гость в памяти с правилами `Guard` из `guard-guest-host-ctrl.proto`;
   `boot_id` живёт с памятью машины, `run` — с агентом. Память снимается через `taken` после `Capture`; у настоящего агента не
   снимается. `Door.Dirty` и хука `BEFORE_CAPTURE` нет.
+- Застрявшая машина (`strand`): `Get` показывает `running` и `waiting`, событий нет; вызов в неё — `NoSuchCaller`,
+  `WhoIs` её называет; точки не готовятся; `Stop` меняет только `wanted`, поэтому `Remove` проходит лишь на мёртвом воркере.
+- В сети с `range` карта без адреса получает наименьший свободный адрес блока, начиная с первого; назвать первый, второй
+  или последний нельзя (`NotOfTheNetwork`).
 - `Disk`: `FromImage`, `Create`, `Copy`, `Get`, `List`, `Ready`, `Remove`. `Point`: `Get`, `List`, `Ready`, `Update`, `Pin`, `Unpin`,
   `Remove`. `Port`: `Allocate`, `Get`, `List`, `Update`, `Point`. `Network`: `Create`, `Get`, `List`, `Remove`.
 - `Cluster`: `Nodes` (с `health`), `Leadership`, `Pool`, `Events` (`after`, `follow`, `machine`, `node`; номера с
   пропусками, у событий одного коммита номер общий: продолжать с `after` можно только после всех).
 - Отказы, события, порты и слои — как увидено на virtax 0.1.18 в эмуляции (`virtax-0.1.18.md`, `deploy/run/testdata/vx/`).
-- Остальное отвечает `Unimplemented`. Пределы имён, меток и правил egress и диапазон адресов не проверяются.
+- Остальное отвечает `Unimplemented`. Пределы имён, меток и правил egress и сам `range` сети не проверяются.
 
 Отказы по источникам: `NoSuchCaller` — `hosted.proto`; у вызова гостя неработающей машины `WrongPhase`, у `efi`-машины
 `NoInit` — из SDK (`machines.rs`, `exec` и `call`).
@@ -108,4 +113,6 @@
 - Сервис стартует `Delays::guest`; агент из памяти точки слушает сразу.
 - Новый `Configure` (`why = 1`) — только когда сменился конфиг у слушающего агента; снятый с машины сервис забывает эпохи и
   удержанное, `boot_id` остаётся.
+- `Unplug` даёт `Changed` машины; порт, смотрящий на снятую карту, остаётся с целью, но `reach` — `Silent`.
+- Названный адрес вне `range` сети — тоже `NotOfTheNetwork`; кончились адреса блока — карта без адреса.
 - Неизвестный `on` у `Create` и имя гостевого сервиса принимаются как есть.

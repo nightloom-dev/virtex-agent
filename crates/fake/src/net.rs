@@ -5,8 +5,9 @@ use virtax_cluster_proto::{Protocol, PublicPort, Target};
 use virtax_control_api::cluster::{self as events, changed::Of, event::What};
 use virtax_control_api::network::{self as networks, network_server::Network as Networks};
 use virtax_control_api::port::{self as ports, port_server::Port as Ports};
-use virtax_machine::proto::{self as model, Network, Phase, device, port_or_range::PortOrRange};
+use virtax_machine::proto::{self as model, Network, Phase, port_or_range::PortOrRange};
 
+use crate::machine::has_net;
 use crate::{Api, Fake, State, describe, matches, now, refusal};
 
 /// Единственный внешний адрес подделки (из сети для документации).
@@ -28,7 +29,8 @@ pub enum Reach {
 impl State {
     fn reach(&self, port: &PublicPort) -> Reach {
         let Some(to) = &port.to else { return Reach::Refused };
-        let machine = self.machines.get(&to.machine).filter(|m| m.phase() == Phase::Running);
+        let running = self.machines.get(&to.machine).filter(|m| m.phase() == Phase::Running);
+        let machine = running.filter(|m| has_net(m, &to.net));
         if machine.is_some() && self.memory.contains_key(&to.machine) && !self.cut_off(&to.machine) {
             Reach::Machine(to.machine.clone())
         } else {
@@ -54,11 +56,7 @@ impl State {
     fn check_target(&self, to: Option<&Target>) -> Result<(), Status> {
         let Some(to) = to else { return Ok(()) };
         let machine = self.machines.get(&to.machine).ok_or_else(|| refusal::no_machine(&to.machine))?;
-        let mut devices = machine.shape.iter().flat_map(|shape| &shape.devices).filter_map(|d| d.kind.as_ref());
-        devices
-            .any(|d| matches!(d, device::Kind::Net(net) if net.name == to.net))
-            .then_some(())
-            .ok_or_else(|| refusal::no_device(&to.net))
+        has_net(machine, &to.net).then_some(()).ok_or_else(|| refusal::no_device(&to.net))
     }
 
     fn allocate(&mut self, request: ports::AllocateRequest) -> Result<PublicPort, Status> {

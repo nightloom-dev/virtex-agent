@@ -1,5 +1,8 @@
 //! `Machine` и `Inside/Services`.
 
+use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
+
 use contracts::virtax_init::Why;
 use tonic::Streaming;
 use tonic::codegen::BoxStream;
@@ -62,17 +65,27 @@ impl State {
                     }
                 }
                 Device::Net(net) => {
-                    if !self.networks.contains_key(&net.network) {
-                        return Err(refusal::no_network(&net.network));
-                    }
+                    let network = self.networks.get(&net.network);
+                    let network = network.ok_or_else(|| refusal::no_network(&net.network))?;
+                    let range = network.range.as_deref().unwrap_or_default();
+                    let block = block(range);
                     let used = |address: &str| {
                         self.taken(address)
                             || others().any(|d| matches!(d, Device::Net(n) if n.address.as_deref() == Some(address)))
                     };
                     match &net.address {
+                        Some(address) if block.as_ref().is_some_and(|block| !nameable(block, address)) => {
+                            return Err(refusal::not_of_the_network(address, range));
+                        }
                         Some(address) if used(address) => return Err(refusal::address_taken(address)),
                         Some(_) => {}
-                        None => net.address = (2..).map(|n| format!("10.232.0.{n}")).find(|a| !used(a)),
+                        None => {
+                            net.address = match block {
+                                // Сам virtax раздаёт и те адреса, что назвать нельзя (A-44).
+                                Some(block) => block.map(|a| Ipv4Addr::from(a).to_string()).find(|a| !used(a)),
+                                None => (2..).map(|n| format!("10.232.0.{n}")).find(|a| !used(a)),
+                            };
+                        }
                     }
                 }
             }
@@ -190,8 +203,8 @@ impl State {
 
     /// Машина доходит до того, чего от неё хотят, если её за это время не удалили. Ответ — как у `boot`.
     pub(crate) fn arrive(&mut self, id: &str) -> Option<bool> {
-        // Без связи воркер ничего не делает.
-        if self.cut_off(id) {
+        // Без связи воркер ничего не делает, а застрявшую машину не трогает вовсе.
+        if self.cut_off(id) || self.stranded(id) {
             return None;
         }
         let machine = self.machines.get_mut(id).filter(|m| m.phase != m.wanted)?;
@@ -240,6 +253,21 @@ impl State {
         Ok(answer)
     }
 
+    /// Снимает сетевую карту; блоки подделка снимать не умеет.
+    fn unplug(&mut self, id: &str, name: &str) -> Result<Placed, Status> {
+        let machine = self.machine(id)?;
+        let shape = machine.shape.get_or_insert_default();
+        let found = shape.devices.iter().position(|d| d.kind.as_ref().is_some_and(|kind| name_of(kind) == name));
+        let found = found.ok_or_else(|| refusal::no_device(name))?;
+        if !matches!(shape.devices[found].kind, Some(Device::Net(_))) {
+            return Err(Status::unimplemented("подделка снимает только сетевые карты"));
+        }
+        shape.devices.remove(found);
+        let machine = machine.clone();
+        self.happen(What::Changed(events::Changed { of: Of::Machine.into(), id: id.to_owned(), gone: false }));
+        Ok(machine)
+    }
+
     fn egress(&mut self, request: api::EgressRequest) -> Result<Placed, Status> {
         let machine = self.machine(&request.machine)?;
         let devices = machine.shape.iter_mut().flat_map(|shape| &mut shape.devices);
@@ -258,6 +286,26 @@ impl State {
 /// Блоки и сетевые карты машины; загрузочный блок первым.
 fn devices(machine: &Placed) -> impl Iterator<Item = &Device> {
     machine.shape.iter().flat_map(|shape| &shape.devices).filter_map(|d| d.kind.as_ref())
+}
+
+pub(crate) fn has_net(machine: &Placed, name: &str) -> bool {
+    devices(machine).any(|d| matches!(d, Device::Net(net) if net.name == name))
+}
+
+/// Адреса блока `a.b.c.d/n`; у сети без диапазона — `None`.
+fn block(range: &str) -> Option<RangeInclusive<u32>> {
+    let (address, prefix) = range.split_once('/')?;
+    let address = u32::from(address.parse::<Ipv4Addr>().ok()?);
+    let host = u32::MAX.checked_shr(prefix.parse().ok()?).unwrap_or(0);
+    Some(address & !host..=address | host)
+}
+
+/// Можно ли назвать этот адрес карте: в блоке и не первый, не второй и не последний.
+fn nameable(block: &RangeInclusive<u32>, address: &str) -> bool {
+    address.parse::<Ipv4Addr>().is_ok_and(|address| {
+        let address = u32::from(address);
+        address > block.start().saturating_add(1) && address < *block.end()
+    })
 }
 
 /// Годится ли названное устройство на место того, что было у точки.
@@ -359,6 +407,11 @@ impl Machine for Api {
         });
         self.0.later(delays.taken.saturating_add(delays.ready), move |state| state.keep(&id));
         Ok(Response::new(point))
+    }
+
+    async fn unplug(&self, request: Request<api::UnplugRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        self.0.change(|state| state.unplug(&request.machine, &request.name)).map(Response::new)
     }
 
     async fn egress(&self, request: Request<api::EgressRequest>) -> Result<Response<Placed>, Status> {

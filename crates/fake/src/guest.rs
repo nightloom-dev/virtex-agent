@@ -230,6 +230,10 @@ impl World {
     pub(crate) async fn call(&self, id: &str, service: &str, method: &str, said: Vec<u8>) -> Result<Vec<u8>, Status> {
         let socket = {
             let mut state = self.lock();
+            // Для узла управления она работает, а на воркере её нет.
+            if state.stranded(id) {
+                return Err(refusal::no_caller(id));
+            }
             state.running(id)?;
             let inside = state.machines.get(id).and_then(|machine| machine.inside.as_ref());
             let inside = inside.ok_or_else(|| refusal::no_init(id))?;

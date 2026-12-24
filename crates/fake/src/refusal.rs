@@ -103,6 +103,11 @@ pub fn address_taken(address: &str) -> Status {
     conflict("another net in the cluster has the address", "machine.AddressTaken", &detail)
 }
 
+pub fn not_of_the_network(address: &str, range: &str) -> Status {
+    let detail = model::NotOfTheNetwork { address: address.to_owned(), range: range.to_owned() };
+    invalid("the address is not one of the network's range", "machine.NotOfTheNetwork", &detail)
+}
+
 pub fn disk_in_use(disk: &str, machine: &str) -> Status {
     let detail = model::DiskInUse { disk: disk.to_owned(), machine: machine.to_owned() };
     conflict("a machine has the disk as a block", "machine.DiskInUse", &detail)

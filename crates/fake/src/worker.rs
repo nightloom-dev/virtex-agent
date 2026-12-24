@@ -39,6 +39,8 @@ pub(crate) struct Faults {
     failures: u64,
     /// Удалённые, пока их воркер был без связи: что на нём от них осталось, он уберёт, вернувшись.
     pub(crate) orphans: BTreeMap<String, String>,
+    /// Машины, слой диска которых не доехал до пула: воркер их больше не запустит.
+    stranded: BTreeSet<String>,
     pub(crate) chains: BTreeMap<String, Chain>,
     /// Цепочка на момент снимка, по точкам.
     pub(crate) kept: BTreeMap<String, Chain>,
@@ -67,6 +69,24 @@ impl State {
     /// Связь с воркером машины потеряна.
     pub(crate) fn cut_off(&self, machine: &str) -> bool {
         self.unreachable(self.machines.get(machine).and_then(|machine| machine.on.as_deref()))
+    }
+
+    pub(crate) fn stranded(&self, machine: &str) -> bool {
+        self.faults.stranded.contains(machine)
+    }
+
+    /// Застрявшая машина говорит в `waiting`, почему не запускается. Событий об этом нет.
+    fn explain_stranded(&mut self, id: &str) {
+        let unready = self.points.values().filter(|p| p.of == id && !p.ready && p.failed.is_none());
+        let unready: Vec<_> = unready.map(|p| p.id.as_str()).collect();
+        let why = format!(
+            "the storage server refused it while waiting for its disks to be ready: disk layer lyr_{id} is not whole \
+             in the pool; its captures as points {} have not gone through yet, and are tried once it runs here again",
+            unready.join(", ")
+        );
+        if let Some(machine) = self.machines.get_mut(id) {
+            machine.waiting = Some(why);
+        }
     }
 
     /// Снимает память машины в точку, если этого ещё не сделано и ничто не мешает. Каждый снимок — ещё один слой.
@@ -99,7 +119,7 @@ impl State {
         self.faults.due.remove(id);
         let unready = self.points.get(id).filter(|p| !p.ready && p.failed.is_none());
         let Some(of) = unready.map(|p| p.of.clone()) else { return };
-        if !self.snapshot(id) || self.faults.pool_stopped || self.cut_off(&of) {
+        if !self.snapshot(id) || self.faults.pool_stopped || self.cut_off(&of) || self.stranded(&of) {
             // Упёршаяся в лимит не станет готовой и после слияния.
             if !self.faults.stuck.contains(id) {
                 self.faults.due.insert(id.to_owned());
@@ -201,6 +221,10 @@ impl World {
             let own = state.machines.values().filter(|m| m.on.as_deref() == Some(worker));
             let own: Vec<_> = own.map(|m| (m.id.clone(), m.phase, m.wanted)).collect();
             for (id, phase, wanted) in own {
+                if state.stranded(&id) {
+                    state.explain_stranded(&id);
+                    continue;
+                }
                 let hook = if phase != wanted {
                     state.arrive(&id)
                 } else if phase == i32::from(Phase::Running) && !state.memory.contains_key(&id) {
@@ -244,6 +268,24 @@ impl Fake {
         self.world.regain(worker);
     }
 
+    /// Слой диска машины не доехал до пула (воркер упал посреди `Capture`): после [`Fake::return_worker`] она не
+    /// запустится никогда, хотя узел управления считает её работающей.
+    ///
+    /// # Errors
+    ///
+    /// Нет работающей машины с таким id на обесточенном воркере.
+    pub fn strand(&self, machine: &str) -> Result<(), Status> {
+        self.world.change(|state| {
+            state.running(machine)?;
+            let on = state.machines.get(machine).and_then(|found| found.on.as_deref());
+            if !on.is_some_and(|on| state.powered_off(on)) {
+                return Err(Status::failed_precondition("сначала kill_worker: слой теряется вместе с питанием"));
+            }
+            state.faults.stranded.insert(machine.to_owned());
+            Ok(())
+        })
+    }
+
     /// Убит только процесс VMM, воркер жив: машина становится `stopped`, и virtax её не поднимает.
     ///
     /// # Errors
@@ -256,6 +298,9 @@ impl Fake {
                 return Err(Status::failed_precondition(
                     "воркер машины без связи: о процессе узел управления не узнает",
                 ));
+            }
+            if state.stranded(machine) {
+                return Err(Status::failed_precondition("машина застряла: процесса у неё нет"));
             }
             let found = state.machines.get_mut(machine).ok_or_else(|| refusal::no_machine(machine))?;
             found.wanted = Phase::Stopped.into();
