@@ -31,7 +31,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Status};
-use virtax::{Client, Point, PointState, UsesService};
+use virtax::{Client, Point, PointState, Size, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
