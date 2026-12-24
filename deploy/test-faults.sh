@@ -23,6 +23,7 @@ command=${*: -1} name=${*: -2:1}
 name=${name#u@}
 export NODE=$STUB/$name SSH_CONNECTION='198.51.100.7 50000 192.0.2.20 22'
 echo "$name: $command" >>"$STUB/log"
+[[ ! -e $STUB/held || $command != *pool-shut* ]] || /bin/sleep 2 # команда ещё в дороге
 [[ ! -e $NODE/down ]] || { echo "ssh: connect to host 192.0.2.20 port 22: Connection timed out" >&2; exit 255; }
 case $command in
     *'uname -n'*) echo stand-node ;;
@@ -59,7 +60,7 @@ case $* in
     '-c -f '*lazarus-pool.nft)
         grep -q 'chain out .* hook output .* ip daddr 192.0.2.30 tcp dport 4420 counter drop' "$3" &&
             grep -q 'chain in .* hook input .* ip saddr 192.0.2.30 tcp sport 4420 counter drop' "$3" ;;
-    '-f '*lazarus-pool.nft) date +%s%6N >"$NODE/shut"; cp "$NODE/shut" "$NODE/shut.at" ;;
+    '-f '*lazarus-pool.nft) [[ ! -e $STUB/lagging ]] || /bin/sleep 3; date +%s%6N >"$NODE/shut"; cp "$NODE/shut" "$NODE/shut.at" ;;
     'delete table inet lazarus-pool') rm "$NODE/shut" && date +%s%6N >"$NODE/opened" ;;
     'list tables') [[ ! -e $NODE/shut ]] || echo 'table inet lazarus-pool' ;;
     'list chain inet lazarus-pool out')
@@ -179,6 +180,8 @@ run() {
     [[ -z ${SOLID:-} ]] || touch "$state/solid"
     [[ -z ${FAST:-} ]] || touch "$state/fast"
     [[ -z ${SLOW:-} ]] || touch "$state/slow"
+    [[ -z ${HELD:-} ]] || touch "$state/held"
+    [[ -z ${LAGGING:-} ]] || touch "$state/lagging"
     [[ -z ${NOPOOL:-} ]] || touch "$state/$NOPOOL/nopool"
     [[ -z ${IDLE:-} ]] || touch "$state/$IDLE/idle"
     code=0
@@ -300,7 +303,7 @@ for slow in '' 1; do
         lasted=$(($(<"$state/$node/opened") - $(tail -n 1 <<<"$out")))
         ((lasted >= 3000000 && lasted < 3800000)) || fail "pool: $node открыт через $lasted мкс"
         log=$(<"$state/$node/log")
-        [[ $log == *"nft -c -f "*"systemd-run "*" nft delete table inet lazarus-pool"$'\n'"nft -f "* ]] ||
+        [[ $log == *"nft -c -f "*"systemd-run "*" nft delete table inet lazarus-pool "*$'\n'"nft -f "* ]] ||
             fail "pool: возврат заведён не раньше закрытия: $log"
     done
 done
@@ -323,6 +326,15 @@ for probe in 'fault_pool 4; kill -TERM $$' '(sleep 2; kill -TERM $$) & fault_poo
     [[ $code == 143 && $report == *"убрано всё с меткой"* ]] || fail "прерванный прогон с закрытым пулом"
     [[ -e $state/worker1/opened && -e $state/worker2/opened && ! -e $state/early ]] ||
         fail "уборка машин не дождалась пула"
+done
+# Прерван, пока команда закрытия ещё в дороге: открытому до срока пулу уборка не верит, а после срока ждёт снятия правил.
+HELD=1 run '(sleep 1; kill -TERM $$) & fault_pool 4' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
+[[ $code == 143 && -e $state/worker1/opened && -e $state/worker2/opened && ! -e $state/early ]] ||
+    fail "уборка не дождалась пула, команда закрытия которого была в дороге"
+# Пул закрылся позже, чем сработал таймер возврата: таймер всё равно открывает.
+LAGGING=1 run 'fault_pool 2' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=5
+for node in worker1 worker2; do
+    [[ -e $state/$node/opened && ! -e $state/$node/shut ]] || fail "$node: таймер сработал раньше закрытия, пул закрыт"
 done
 run 'fault_pool 4; kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=1
 [[ $report == *"пул всё ещё закрыт"*"уборка faults_cleanup не удалась"*"убрано всё с меткой"* ]] ||

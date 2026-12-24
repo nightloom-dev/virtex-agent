@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Та часть faults.sh, что исполняется на узле от root: приходит туда по stdin, на узел не ставится. Способы проверены в
-# эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла».
+# Та часть faults.sh, что исполняется на узле от root: приходит туда по stdin, на узел не ставится. Перезагрузка, обрыв
+# сети и поиск процесса машины проверены в эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла». host и
+# pool-* — только на подделке.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -78,12 +79,13 @@ RULES
         find_vmm "$2"
         echo "${pid:--}"
         ;;
-    host) # поднимет его сам virtax
+    host) # поднимет его сам virtax. Догадка: сервис виден на узле процессом с именем ровно lazarus-host
         pids=$(pgrep -x lazarus-host) || fail "нет процесса lazarus-host"
         # shellcheck disable=SC2086 # по слову на процесс
         slay $pids
         ;;
-    pool-check) # АДРЕС ПОРТ — без живого соединения правило ничего не закроет
+    pool-check) # АДРЕС ПОРТ — без живого соединения правило ничего не закроет. Догадка: соединение воркера с пулом видно
+        # в ss его собственной сети, а его пакеты идут через хуки input и output
         live=$(ss -Htn state established dst "$2:$3")
         [[ -n $live ]] || fail "пул не там: нет TCP-соединения с $2:$3"
         ;;
@@ -95,9 +97,11 @@ table inet lazarus-pool {
 }
 RULES
         nft -c -f /run/lazarus-pool.nft
-        # Возврат заводится раньше закрытия: прогон могут прервать в любой миг.
+        # Возврат заводится раньше закрытия: прогон могут прервать в любой миг. На коротком остатке таймер может сработать
+        # раньше, чем таблица появится, поэтому удаляет с повтором, пока не удалит, но не дольше 60 с. Без $ в команде:
+        # systemd подставил бы своё.
         systemd-run --quiet --collect --unit=lazarus-pool-heal --on-active="$2ms" --timer-property=AccuracySec=100ms \
-            nft delete table inet lazarus-pool
+            timeout 60 sh -c 'until nft delete table inet lazarus-pool 2>/dev/null; do sleep 0.1; done'
         nft -f /run/lazarus-pool.nft
         echo
         end=$((SECONDS + $2 / 1000 + 10))

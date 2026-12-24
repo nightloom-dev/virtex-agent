@@ -45,8 +45,8 @@ fault_reboot() {
     fault reboot "$1" 255 reboot
 }
 
-# fault_cut УЗЕЛ СЕКУНД — отрезать узел от control, другого воркера и этой машины. Сеть вернёт он сам по таймеру, раньше
-# срока — никак. Короче FAULT_SILENCE_S нельзя: ssh обрыв переживёт, и отказа будто не было.
+# fault_cut УЗЕЛ СЕКУНД — отрезать узел от control, ingress, другого воркера и этой машины. Сеть вернёт он сам по таймеру,
+# раньше срока — никак. СЕКУНД — больше FAULT_SILENCE_S: не длиннее его обрыв ssh переживёт, и отказа будто не было.
 fault_cut() {
     local mark node name
     local -a at=()
@@ -101,7 +101,8 @@ pool_each() {
     local -A pids=()
     list=$(workers)
     for node in $list; do
-        on_node "$node" "$@" 2>"$OWNED/pool-$node.err" | while read -r _; do now_us; done >"$OWNED/pool-$node" &
+        # В скобках: иначе под bash -c код конвейера, кончившего раньше соседнего, wait теряет.
+        { on_node "$node" "$@" 2>"$OWNED/pool-$node.err" | while read -r _; do now_us; done; } >"$OWNED/pool-$node" &
         pids[$node]=$!
     done
     for node in $list; do
