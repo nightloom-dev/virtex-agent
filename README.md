@@ -149,6 +149,8 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **`oci` machines only.** `efi` machines have no guest services.
 - **A worker that reboots quickly** starts its machines cold from their disks before anyone calls it dead. The data is
   restored from the last point, but connections may break.
+- **The wall clock inside the machine.** virtax sets it again at every capture, so under load it may step several times a
+  second. Seen in an emulated cluster. The monotonic clock is not touched: measure intervals with it.
 - **One controller and one ingress node.** Losing either is not survived in this version.
 - **Pool space.** In emulation every epoch took at least 64 MiB of the pool per disk and did not give it back while the
   disk existed. Until this is measured on real hardware, plan the pool generously.
