@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lazarus_bench::check::{Failures, Fault, Kind, Offset, Window, check};
+use lazarus_bench::check::{Failures, Fault, Keeps, Kind, Offset, Window, check};
 use lazarus_bench::history::{Op, Outcome, Record};
 
 /// Есть ли порядок операций, не спорящий с часами, в котором каждое чтение видит то, что видело.
@@ -135,7 +135,7 @@ fn agrees_with_known_rollbacks(list: bool) {
                     let (t, inside) = (ops.len() as i64 * 10 - 2, rng.bool());
                     faults.push(Fault { from_us: t, to_us: t });
                     if inside {
-                        windows.push(Window { from_us: t - 1, to_us: Some(t + 1) });
+                        windows.push(Window { from_us: t - 1, to_us: Some(t + 1), keeps: Keeps::Nothing });
                     }
                     let kept = if rng.bool() { state.len() } else { rng.usize(0..=state.len()) };
                     if kept < state.len() {
@@ -245,7 +245,7 @@ fn agrees_when_operations_overlap(list: bool) {
                 let (at, inside) = (now + rng.i64(1..20), rng.bool());
                 faults.push(Fault { from_us: at, to_us: at });
                 if inside {
-                    windows.push(Window { from_us: at, to_us: Some(at) });
+                    windows.push(Window { from_us: at, to_us: Some(at), keeps: Keeps::Nothing });
                 }
                 let gone = state.split_off(if rng.bool() { state.len() } else { rng.usize(0..=state.len()) });
                 lost[usize::from(inside)].extend(gone.into_iter().filter(|v| acked.contains(v)));
@@ -298,4 +298,39 @@ fn register_losses_match_when_operations_overlap() {
 #[test]
 fn list_losses_match_when_operations_overlap() {
     agrees_when_operations_overlap(true);
+}
+
+/// Старый primary отвечает пустотой, пока висит чтение самого нового. Отказ в окне был раньше этой записи, и она легла поверх
+/// прежних: они его пережили, хотя сами после него не читаны, — извинять их потерю нечем.
+#[test]
+fn an_old_primary_answer_is_not_excused_by_a_survived_fault() {
+    let mut rng = fastrand::Rng::with_seed(17);
+    for _ in 0..1_000 {
+        let mut h = Vec::new();
+        let mut push = |op, call_us, ret| {
+            let (key, return_us) = ("k".into(), Some(ret));
+            h.push(Record { client: 0, conn: 0, op, key, call_us, return_us, outcome: Outcome::Ok });
+        };
+        let mut t = 0;
+        let mut write = |i, t: &mut i64, rng: &mut fastrand::Rng| {
+            let call = *t + rng.i64(1..9);
+            *t = call + rng.i64(0..9);
+            push(Op::Write(name(i)), call, *t);
+        };
+        let before = rng.usize(1..6);
+        (0..before).for_each(|i| write(i, &mut t, &mut rng));
+        let at = t + rng.i64(1..9);
+        t = at;
+        write(before, &mut t, &mut rng);
+        let call = t + rng.i64(1..9);
+        let old = call + rng.i64(1..9);
+        let answered = old + rng.i64(0..9);
+        push(Op::Read(Some(name(before))), call, answered + rng.i64(1..9));
+        push(Op::Read(None), old, answered);
+        let faults = [Fault { from_us: at, to_us: at }];
+        let windows = [Window { from_us: at, to_us: Some(at), keeps: Keeps::Nothing }];
+        let failures = Failures { faults: &faults, windows: &windows, offset: Offset { min_us: 0, max_us: 0 } };
+        let report = check(&h, failures).unwrap();
+        assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, before + 1), "{h:#?}\n{report:#?}");
+    }
 }
