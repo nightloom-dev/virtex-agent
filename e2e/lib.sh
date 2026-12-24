@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Общее для e2e/ac-*.sh: машина с Redis и агентом, её пакеты на воркере, нагрузка, журнал контроллера, вердикт.
+# shellcheck disable=SC2034 # TARGET, SHELL_AT, KEY, AHEAD читают ac-*.sh
+# Общее для e2e/ac-*.sh: машина с Redis и агентом, её пакеты на воркере, нагрузка, отказы, журнал контроллера, вердикт.
 # Машины, метка прогона и уборка — deploy/run/machine.sh, файл результата — deploy/run/lib.sh. Порядок — e2e/README.md.
 # shellcheck source=deploy/run/machine.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../deploy/run/machine.sh"
@@ -10,6 +11,7 @@ DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml
 : "${E2E_QUIET_S:=5}"   # столько без новых эпох — машина замолчала
 : "${E2E_SETTLE_S:=2}"  # столько даём уже начатому Release, прежде чем трогать агента
 CLOCK_PORT=7699
+declare -A LOAD=() # живые нагрузки: pid → имя
 
 # e2e_start ИМЯ — проверки, файл результата, папка сырых файлов $RUN (в git не попадает).
 e2e_start() {
@@ -25,25 +27,40 @@ e2e_start() {
     printf 'сырые файлы: .lazarus-state/runs/%s\n\n' "${RUN##*/}" >>"$RESULT"
 }
 
-# machine_up — Redis без записи на диск под агентом. Задаёт MACHINE, NODE (узел ssh её воркера), ADDRESS, TARGET (куда
-# подключаться клиенту: на GCP публичный адрес снаружи другой, это LAZARUS_PUBLIC_AT).
+# machine_up [ФЛАГИ vx machine create…] — машина под агентом; без флагов — голый Redis без записи на диск. Задаёт
+# MACHINE, NODE (узел ssh её воркера), ADDRESS, TARGET (куда подключаться клиенту Redis).
 machine_up() {
-    local net template disk out port
+    local net template disk out
+    (($#)) || set -- --command redis-server -- --save '' --appendonly no --protected-mode no
     net=$(net_create)
     template=$(disk_template)
     disk=$(disk_copy "$template")
     out=$(make machine create "$disk" --name lazarus-e2e --on "$PLACE" --cpus 1 --memory "$E2E_MEMORY" \
         --net "eth0=$net" --egress eth0=none \
-        --service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}" \
-        --command redis-server --wait "${MADE[@]}" -- --save '' --appendonly no --protected-mode no)
+        --service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}" --wait "${MADE[@]}" "$@")
     MACHINE=$(jq -er .id <<<"$out")
     ADDRESS=$(jq -er '.shape.devices[] | select(.kind == "net") | .address' <<<"$out")
     NODE=$(worker_node "$PLACE")
     machine_log
-    port=$(port_open "$MACHINE" 6379 | jq -er .port)
-    TARGET=${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port
+    TARGET=$(public 6379)
     within "$E2E_WAIT_S" "Redis в машине" redis_answers
     kill -0 "$LOGS" 2>/dev/null || machine_log # сразу после старта init мог ещё не отвечать
+}
+# demo_up — то же из образа lazarus-demo: рядом с Redis там sshd. SHELL_AT — куда подключаться ssh, KEY — ключ root.
+demo_up() {
+    need LAZARUS_DEMO_IMAGE
+    need_cmd ssh-keygen openssl
+    KEY=$OWNED/key # исчезнет вместе с рабочей папкой прогона
+    ssh-keygen -q -t ed25519 -N '' -C lazarus -f "$KEY"
+    REDIS_IMAGE=$LAZARUS_DEMO_IMAGE
+    machine_up --env "LAZARUS_SSH_KEY=$(<"$KEY.pub")" --env "LAZARUS_DEMO_PASSWORD=$(openssl rand -hex 16)"
+    SHELL_AT=$(public 22)
+}
+# public ПОРТ — открыть порт машины; печатает, куда подключаться: на GCP публичный адрес снаружи другой.
+public() {
+    local port
+    port=$(port_open "$MACHINE" "$1" | jq -er .port)
+    echo "${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port"
 }
 # Журнал машины — в сырые файлы: остановленная его уже не отдаст.
 machine_log() {
@@ -82,7 +99,14 @@ ctrl_clock() { ssh_node control 'date +%s%6N'; }
 # loaded_until СРОК_С ЧЕГО_ЖДЁМ ВЫРАЖЕНИЕ_JQ. Оборвались все соединения — нагрузка кончает сама, ждать больше нечего:
 # идём дальше сразу, прогон покраснеет в вердикте. Не подключилась или упала — провал сразу.
 loaded_until() { within "$1" "$2" unit_or_no_load "$3"; }
-unit_or_no_load() { unit_is "$1" || { ! kill -0 "$LOAD" 2>/dev/null && load_wait; }; }
+unit_or_no_load() {
+    local pid
+    ! unit_is "$1" || return 0
+    for pid in "${!LOAD[@]}"; do
+        kill -0 "$pid" 2>/dev/null || { load_wait "$pid" && return 0; }
+    done
+    return 1
+}
 epoch_reach() { loaded_until "$E2E_WAIT_S" "эпоха $1" ".epoch >= $1"; }
 more_epochs() { epoch_reach $(($(unit .epoch) + $1)); }
 
@@ -104,24 +128,76 @@ ctrl_resume() { ssh_node control 'sudo -n systemctl kill --signal=CONT lazarus-c
 
 # --- нагрузка ---------------------------------------------------------------------------------------------------------
 
-# load_start ФЛАГИ… — живые соединения с Redis, без переподключений; закрылись все — команда кончает сама.
-# Останавливает load_stop, итог — $RUN/load.json. Отказы Redis (кончилась память) — провал: такая нагрузка не нагрузка.
+# load_start redis|ssh ФЛАГИ… — живые соединения, без переподключений; закрылись все — команда кончает сама. Можно
+# несколько сразу. История и сводка — $RUN/history-<вид>-<номер>.jsonl и load-….json: так их ищет lazarus-bench report.
 load_start() {
-    LOADS=$((${LOADS:-0} + 1))
-    lazarus-bench redis --to "$TARGET" --history "$RUN/history-$LOADS.jsonl" "$@" >"$RUN/load.json" 2>"$RUN/load.err" &
-    LOAD=$!
+    local name
+    LOADS=$((${LOADS:-0} + 1)) name=$1-$LOADS
+    lazarus-bench "$1" --history "$RUN/history-$name.jsonl" "${@:2}" \
+        >"$RUN/load-$name.json" 2>"$RUN/load-$name.err" &
+    LOAD[$!]=$name
 }
-load_wait() { wait "$LOAD" || die "нагрузка: $(<"$RUN/load.err"). Публичный порт пускает только LAZARUS_CLIENTS"; }
+load_wait() {
+    local name=${LOAD[$1]}
+    wait "$1" || die "нагрузка $name: $(<"$RUN/load-$name.err"). Публичный порт пускает только LAZARUS_CLIENTS"
+}
+# load_stop — остановить все. Отказы Redis (кончилась память) — провал: такая нагрузка не нагрузка.
 load_stop() {
-    local refused
-    kill -TERM "$LOAD" 2>/dev/null || true
-    load_wait
-    LOAD=''
-    refused=$(jq -r '.refused | select(.count != 0) | "\(.count), первый — \(.first)"' "$RUN/load.json")
-    [[ -z $refused ]] || die "Redis отклонил команды нагрузки: $refused"
+    local pid refused
+    kill -TERM "${!LOAD[@]}" 2>/dev/null || true
+    for pid in "${!LOAD[@]}"; do
+        load_wait "$pid"
+        refused=$(jq -r '.refused | select((.count // 0) != 0) | "\(.count), первый — \(.first)"' \
+            "$RUN/load-${LOAD[$pid]}.json")
+        [[ -z $refused ]] || die "Redis отклонил команды нагрузки: $refused"
+        unset "LOAD[$pid]"
+    done
 }
-# Ни одно соединение не оборвалось.
-load_whole() { jq -e '(.clients | length) > 0 and all(.clients[]; .closed == null)' "$RUN/load.json" >/dev/null; }
+# load_alive — у каждой нагрузки цело хоть одно соединение.
+load_alive() {
+    local pid
+    for pid in "${!LOAD[@]}"; do
+        kill -0 "$pid" 2>/dev/null || die "нагрузка ${LOAD[$pid]} кончилась раньше времени: закрылись все её соединения"
+    done
+}
+# load_whole — за весь прогон не оборвалось ни одно.
+load_whole() {
+    jq -es 'all(.[]; (.clients | length) > 0 and all(.clients[]; .closed == null))' "$RUN"/load-*.json >/dev/null
+}
+
+# --- отказы -----------------------------------------------------------------------------------------------------------
+
+# failover ОТКАЗ… — устроить отказ (функция из deploy/run/faults.sh) и дождаться, пока контроллер сам вернёт машину под
+# защиту с новым term. Кем она была до отказа — identity; после последнего её, как и load_alive, зовёт сценарий.
+failover() {
+    local term
+    within "$E2E_WAIT_S" "защита и живой резервный воркер" standby_ready
+    pool_has 100 "$(unit .standby)" # без места новая машина висела бы молча
+    within "$E2E_WAIT_S" "ответ машины" identity
+    more_epochs 2 # последняя точка — новее строки identity: иначе uptime законно отступил бы
+    load_alive # без нагрузки отказ ничего не покажет
+    term=$(unit .term)
+    "$@" >>"$RUN/faults.jsonl"
+    within "$E2E_WAIT_S" "снова под защитой, term больше $term" unit_is ".state == \"PROTECTED\" and .term > $term"
+}
+# Вернувшийся воркер годится, когда его видит virtax (alive) и к контроллеру подключился его lazarus-host (linked).
+standby_ready() {
+    lazarus status --json "$MACHINE" | jq -e '.units[0] as $u |
+        $u.state == "PROTECTED" and any(.workers[]; .name == $u.standby and .alive and .linked)' >/dev/null
+}
+# identity — кто сейчас под защитой, строкой в $RUN/machine.jsonl. Загрузка, процесс Redis и uptime — изнутри: их отказ
+# менять не должен. exec идёт мимо сети машины, эпох от него не прибавляется.
+identity() {
+    local at inside
+    at=$(unit .machine) || return
+    # shellcheck disable=SC2016 # подставляет оболочка машины
+    inside=$(guest "$at" 'p=$(pidof redis-server) && read -r up rest </proc/uptime &&
+read -r boot </proc/sys/kernel/random/boot_id && echo "$boot $up $p $(cut -d" " -f22 /proc/$p/stat)"') || return
+    vx machine get "$at" --json | jq -ce --arg inside "$inside" '
+        ($inside | split(" ")) as [$boot, $up, $pid, $started] |
+        {machine: .id, worker: .on, address: first(.shape.devices[] | select(.kind == "net") | .address),
+        boot_id: $boot, uptime: ($up | tonumber), pid: $pid, started: $started}' >>"$RUN/machine.jsonl"
+}
 
 # --- пакеты на воркере ------------------------------------------------------------------------------------------------
 
@@ -155,7 +231,6 @@ clock_ahead() {
     at=LAZARUS_${NODE^^}_AT
     need "$at"
     ssh_node "$NODE" "timeout 60 python3 - serve $CLOCK_PORT" <"$ROOT/e2e/clock.py" >/dev/null 2>&1 &
-    # shellcheck disable=SC2034 # читают ac-*.sh
     AHEAD=$(ssh_node control "python3 - ask ${!at} $CLOCK_PORT" <"$ROOT/e2e/clock.py") || die "часы $NODE не измерены"
 }
 
@@ -175,9 +250,18 @@ verdict() {
     return "$code"
 }
 
+# losses — отчёт lazarus-bench по папке прогона; код выхода 1 — вне окон есть потери.
+losses() {
+    local code=0
+    lazarus-bench report "$RUN" --out "$RUN/report" || code=$?
+    [[ ! -s $RUN/report.md ]] || cat "$RUN/report.md" >>"$RESULT"
+    return "$code"
+}
+
 e2e_cleanup() {
     [[ -z ${PAUSED:-} ]] || ctrl_resume
-    [[ -z ${LOAD:-} ]] || kill "$LOAD" 2>/dev/null || true
+    [[ -s $RUN/events.jsonl ]] || journal || true # прогон прерван: без журнала не понять, на чём
+    ((${#LOAD[@]} == 0)) || kill "${!LOAD[@]}" 2>/dev/null || true
     [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true
     [[ -z ${WIRE:-} ]] || ssh_node "$NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
 }

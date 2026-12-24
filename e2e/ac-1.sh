@@ -9,14 +9,15 @@ e2e_start ac-1
 machine_up
 wire_start
 protect
-load_start --clients 4
+load_start redis --to "$TARGET" --clients 4
 epoch_reach "$AC1_EPOCHS"
 load_stop
 quiet
 from=$(ctrl_now)
 sleep "$AC1_IDLE_S"
 to=$(ctrl_now)
-load_start --clients 4 # журнал обязан продолжиться после простоя: иначе «снимков не было» ничего не значит
+# Журнал обязан продолжиться после простоя: иначе «снимков не было» ничего не значит.
+load_start redis --to "$TARGET" --clients 4
 more_epochs 3
 load_stop
 quiet
