@@ -31,7 +31,10 @@ X
 
 layout() { cat "$LAB/layout" 2>/dev/null || die "стенда нет: сначала lab.sh up"; }
 nodes() { if [[ $(layout) == single ]]; then echo control; else echo control worker1 worker2; fi; }
-known() { [[ " $(nodes) " == *" $1 "* ]] || die "узла '$1' на стенде нет: $(nodes)"; }
+known() {
+    layout >/dev/null
+    [[ " $(nodes) " == *" $1 "* ]] || die "узла '$1' на стенде нет: $(nodes)"
+}
 
 # Последнее число адреса. У control в кластере ещё два: .11 — ingress, .100 — публичный.
 octet() {
@@ -198,8 +201,13 @@ power_on() {
 }
 
 power_off() {
-    local node=$1
-    if alive "$node"; then kill -9 "$(cat "$LAB/$node/pid")"; fi
+    local node=$1 pid
+    if alive "$node"; then
+        pid=$(cat "$LAB/$node/pid")
+        kill -9 "$pid"
+        # Пока процесс отдаёт память, диск и tap заняты: сразу после off не вышло бы on.
+        timeout 30 tail --pid="$pid" -s 0.1 -f /dev/null || die "$node: QEMU (процесс $pid) не кончается"
+    fi
     rm -f "${LAB:?}/${node:?}/pid"
 }
 
