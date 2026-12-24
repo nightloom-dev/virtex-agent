@@ -3,8 +3,8 @@
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../deploy/run/lib.sh"
 
-# series_last — отчёт последней серии, пусто — её ещё не было. Имена в results/ начинаются со времени; контрольный прогон
-# лежит рядом: …-bench-control.json.
+# series_last — отчёт последней серии, пусто — её ещё не было. Имена в results/ начинаются со времени; контрольный
+# прогон лежит рядом: …-bench-control.json.
 series_last() {
     local all=("$ROOT"/results/*-bench.json)
     [[ ! -e ${all[-1]} ]] || echo "${all[-1]}"
