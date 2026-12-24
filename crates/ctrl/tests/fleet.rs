@@ -11,7 +11,7 @@ use contracts::lazarus::host_said::Said;
 use contracts::lazarus::{
     Answered, CtrlSaid, EpochDone, Heartbeat, HostSaid, OutputDirty, ReleaseRequest, State, StatusAnswer, StatusRequest,
 };
-use contracts::{GuardCall, guard};
+use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_ctrl::fleet::{Fleet, Seen, Settings};
@@ -19,11 +19,11 @@ use lazarus_ctrl::link::{Inside, Link};
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::Status;
-use virtax::{Client, Net, Point, PointState, Size};
+use virtax::{Client, Net, Point, PointState, Size, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -37,6 +37,10 @@ struct Wrapped {
     /// Следующий `Capture` ответит проваленной точкой.
     breaks: Arc<AtomicBool>,
     inject: Arc<Mutex<Option<mpsc::Sender<CloudEvent>>>>,
+    /// События настоящего кластера проходят мимо.
+    deaf: Arc<AtomicBool>,
+    /// Эту машину остановить, когда подготовка читает её точки: саму машину она уже прочитала.
+    stops: Arc<Mutex<Option<(Client, String)>>>,
 }
 
 #[tonic::async_trait]
@@ -53,6 +57,12 @@ impl Cloud for Wrapped {
     }
 
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
+        let stops = self.stops.lock().unwrap().take_if(|(_, stopped)| stopped == machine);
+        if let Some((client, stopped)) = stops {
+            client.machine(stopped.as_str()).stop().force().wait().await.expect("остановка");
+            // Событие об остановке успевает прийти, пока машина не подготовлена.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         self.real.points(machine).await
     }
 
@@ -83,9 +93,10 @@ impl Cloud for Wrapped {
         let mut real = self.real.events();
         let (tell, told) = mpsc::channel(64);
         *self.inject.lock().unwrap() = Some(tell.clone());
+        let deaf = self.deaf.clone();
         tokio::spawn(async move {
             while let Some(event) = real.recv().await {
-                if tell.send(event).await.is_err() {
+                if !deaf.load(Ordering::SeqCst) && tell.send(event).await.is_err() {
                     return;
                 }
             }
@@ -107,6 +118,8 @@ struct Release {
 
 struct Host {
     say: mpsc::UnboundedSender<Result<HostSaid, Status>>,
+    /// Задача heartbeat: без неё поток открыт и команды идут, а хост молчит.
+    beat: AbortHandle,
     _tasks: JoinSet<()>,
 }
 
@@ -139,6 +152,8 @@ async fn rig(settings: Settings) -> Rig {
         hangs: Arc::default(),
         breaks: Arc::default(),
         inject: Arc::default(),
+        deaf: Arc::default(),
+        stops: Arc::default(),
     };
     let (link, fleet, seen) = fleet_of(&cloud, settings);
     let (releases, fault, past) = Default::default();
@@ -173,7 +188,7 @@ impl Rig {
         .expect("поток принят");
         let mut tasks = JoinSet::new();
         let beat = say.clone();
-        tasks.spawn(async move {
+        let beating = tasks.spawn(async move {
             for sequence in 0..=u64::MAX {
                 let heartbeat = Heartbeat { worker: WORKERS[n].into(), sequence };
                 let _ = beat.send(Ok(HostSaid { said: Some(Said::Heartbeat(heartbeat)) }));
@@ -193,7 +208,18 @@ impl Rig {
                 calls.spawn(relay.clone().forward(command));
             }
         });
-        Host { say, _tasks: tasks }
+        Host { say, beat: beating, _tasks: tasks }
+    }
+
+    async fn quiet(&mut self) {
+        let seen = tokio::time::timeout(Duration::from_millis(300), self.seen.recv()).await;
+        assert!(seen.is_err(), "{seen:?}");
+    }
+
+    /// Событие кластера мимо настоящего потока.
+    async fn inject(&self, event: CloudEvent) {
+        let inject = self.cloud.inject.lock().unwrap().clone().expect("подписка");
+        inject.send(event).await.expect("разводка жива");
     }
 
     /// Приложение отдаёт пакет, хост говорит `OutputDirty`.
@@ -394,12 +420,10 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
     let (host, stranger) = (rig.host(0).await, rig.host(1).await);
     rig.protected(&machine).await;
 
-    // Чужой воркер о машине не говорит.
-    let boot_id = rig.status(&machine).await.boot_id;
-    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
+    // Чужой воркер о машине не говорит: принятый чужой boot_id увёл бы её в FENCING.
+    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id: "чужой".into() };
     stranger.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
-    let quiet = tokio::time::timeout(Duration::from_millis(300), rig.seen.recv()).await;
-    assert!(quiet.is_err(), "{quiet:?}");
+    rig.quiet().await;
 
     drop(host);
     rig.state(&machine, State::Suspect).await;
@@ -409,8 +433,7 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
     rig.released(&machine).await;
     assert_eq!(rig.fake.sent(&machine), ["quiet"]);
 
-    let inject = rig.cloud.inject.lock().unwrap().clone().expect("подписка");
-    inject.send(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await.unwrap();
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
     assert_eq!(rig.state(&machine, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
 }
 
@@ -465,4 +488,65 @@ async fn new_run_of_the_controller_numbers_epochs_above_the_old_ones() {
     rig.dirty(&host, &machine, "after").await;
     rig.released(&machine).await;
     assert_eq!(rig.fake.sent(&machine), ["before", "after"]);
+}
+
+#[tokio::test]
+async fn heartbeat_lost_before_the_base_point_is_the_reason_of_suspect() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    host.beat.abort();
+    // Heartbeat пропадает через 300 мс молчания.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.fleet.protect(&machine, WORKERS[1]);
+    let why = rig.state(&machine, State::Suspect).await;
+    assert_eq!(why, format!("heartbeat {} пропал", WORKERS[0]));
+}
+
+#[tokio::test]
+async fn machine_stopped_during_preparation_is_noticed() {
+    let mut rig = rig(Settings::default()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    *rig.cloud.stops.lock().unwrap() = Some((rig.client.clone(), machine.clone()));
+    rig.fleet.protect(&machine, WORKERS[1]);
+    let why = rig.state(&machine, State::Failed).await;
+    assert_eq!(why, format!("машина остановилась на {}", WORKERS[0]));
+}
+
+#[tokio::test]
+async fn restarted_agent_refuses_release_and_the_next_epoch_opens_the_output() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.fake.set_delays(Delays { ready: Duration::from_millis(400), ..Delays::default() });
+    rig.dirty(&host, &machine, "old").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let guest = rig.client.machine(machine.as_str());
+    guest.remove_service(GUEST_SERVICE).await.expect("снять");
+    guest.add_service(UsesService::new(GUEST_SERVICE)).await.expect("поставить");
+    rig.fake.set_delays(Delays::default());
+    rig.status(&machine).await;
+    rig.dirty(&host, &machine, "new").await;
+    rig.released(&machine).await;
+    // Очередь убитого агента пропала вместе с ним.
+    assert_eq!(rig.fake.sent(&machine), ["new"]);
+}
+
+#[tokio::test]
+async fn reread_catches_up_with_events_that_passed_by() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    rig.fake.set_delays(Delays { ready: Duration::from_millis(200), ..Delays::default() });
+    rig.dirty(&host, &machine, "p").await;
+    // Точка давно готова, но сказать об этом некому.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.quiet().await;
+    assert!(rig.fake.sent(&machine).is_empty());
+    rig.inject(CloudEvent::Reread).await;
+    rig.released(&machine).await;
+    assert_eq!(rig.fake.sent(&machine), ["p"]);
+
+    rig.client.machine(machine.as_str()).stop().force().wait().await.expect("остановка");
+    rig.quiet().await;
+    rig.inject(CloudEvent::Reread).await;
+    rig.state(&machine, State::Fencing).await;
 }

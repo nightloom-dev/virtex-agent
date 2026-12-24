@@ -159,16 +159,13 @@ async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, Failure
 
 impl Runner {
     fn heard(&mut self, input: Input) {
-        // Неподготовленной машины для событий ещё нет: всё нужное подготовка читает сама.
+        // Неподготовленной машины для событий ещё нет: что случилось за время подготовки, перечитываем после неё.
         if self.boot_id.is_none() {
             return;
         }
         match input {
             Input::Dirty { boot_id } => self.apply(Event::Dirty { boot_id }, ""),
-            Input::HeartbeatLost => {
-                let why = format!("heartbeat {} пропал", self.worker);
-                self.apply(Event::HeartbeatLost, &why);
-            }
+            Input::HeartbeatLost => self.apply(Event::HeartbeatLost, ""),
             Input::HeartbeatBack => self.apply(Event::HeartbeatBack, "heartbeat вернулся"),
             Input::NodeDead => {
                 let why = format!("узел {} мёртв", self.worker);
@@ -190,6 +187,8 @@ impl Runner {
                 if self.common.silent(&self.worker) {
                     self.heard(Input::HeartbeatLost);
                 }
+                // Машина могла остановиться после того, как подготовка её прочитала: событие об этом уже отброшено.
+                self.look();
             }
             Done::Prepared(Err(why)) => self.apply(Event::Rejected, &why),
             Done::Event(event) => self.apply(event, ""),
@@ -253,11 +252,13 @@ impl Runner {
         }
         if self.state() != state {
             let why = match why {
-                "" if rebooted => "машина перезагрузилась: другой boot_id",
-                "" => "базовая точка подтверждена",
-                why => why,
+                // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
+                _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
+                "" if rebooted => "машина перезагрузилась: другой boot_id".to_owned(),
+                "" => "базовая точка подтверждена".to_owned(),
+                why => why.to_owned(),
             };
-            self.changed(state, why);
+            self.changed(state, &why);
         }
         for action in actions {
             self.act(action);
