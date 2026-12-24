@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Status;
 use virtax::Client;
-use virtax_control_api::cluster::{Event, EventsRequest, event::What, node_health::To};
+use virtax_control_api::cluster::{Event, EventsRequest, changed::Of, event::What, node_health::To};
 
 /// Пауза перед новой подпиской — догадка, не замер.
 const RETRY: Duration = Duration::from_millis(100);
@@ -25,7 +25,7 @@ pub enum CloudEvent {
         point: String,
         why: String,
     },
-    /// Машина удалена, переехала или сменила фазу.
+    /// Машина удалена, переехала, сменила фазу или что-то ещё в записи, в том числе `waiting`.
     Machine {
         machine: String,
     },
@@ -44,6 +44,7 @@ fn read(event: Event) -> Option<CloudEvent> {
         What::MachineRemoved(e) => CloudEvent::Machine { machine: e.machine },
         What::MachineMoved(e) => CloudEvent::Machine { machine: e.machine },
         What::MachinePhase(e) => CloudEvent::Machine { machine: e.machine },
+        What::Changed(e) if e.of() == Of::Machine => CloudEvent::Machine { machine: e.id },
         What::NodeHealth(e) => {
             let alive = e.to() == To::Alive;
             CloudEvent::NodeHealth { node: e.node, alive }
@@ -97,7 +98,7 @@ async fn subscription(
 
 #[cfg(test)]
 mod tests {
-    use virtax_control_api::cluster::NodeHealth;
+    use virtax_control_api::cluster::{Changed, NodeHealth};
 
     use super::*;
 
@@ -105,6 +106,16 @@ mod tests {
     fn the_last_number_is_asked_again() {
         assert_eq!(after(None), None);
         assert_eq!(after(Some(8)), Some(7));
+    }
+
+    #[test]
+    fn change_of_a_machine_is_read_again_and_of_a_port_is_not() {
+        let changed = |of: Of| {
+            let changed = Changed { of: of.into(), id: "m".to_owned(), gone: false };
+            read(Event { at: 1, time: None, what: Some(What::Changed(changed)) })
+        };
+        assert_eq!(changed(Of::Machine), Some(CloudEvent::Machine { machine: "m".to_owned() }));
+        assert_eq!(changed(Of::Port), None);
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub(crate) enum Cause {
     Parking,
     /// Шаг failover не выходит, в том числе новая машина не запускается.
     Failover,
+    /// Точка не становится готовой.
+    Capture,
 }
 
 #[derive(Clone)]
