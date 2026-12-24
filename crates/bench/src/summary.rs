@@ -51,8 +51,13 @@ pub struct Summary {
     /// Ядро не приняло предел паузы: группа `capped` шла без него.
     pub capped_refused: Option<String>,
     pub refused: Refused,
-    /// Ключи, которые итоговая сверка не прочитала.
+    /// Ключи, которые итоговая сверка не прочитала; у `ssh` — необорванные сессии с keepalive, чью память проверить не
+    /// вышло.
     pub unread: usize,
+    /// Нагрузка `ssh`: PID и boot_id оболочек прежние, uptime не шёл назад. Поля нет — нагрузка не `ssh` или оболочка ни разу
+    /// не ответила.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<bool>,
 }
 
 /// Ближайший ранг по отсортированным задержкам.
