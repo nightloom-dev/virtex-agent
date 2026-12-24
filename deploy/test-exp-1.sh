@@ -38,6 +38,14 @@ done
 echo "держит вызов" >>"$STUB/nohup"
 STUB_NOHUP
 printf '#!/bin/sh\n' >"$copy/stub/chrt"
+# Сколько точек занимают место: живые и те, что удалили не раньше STUB_DRAIN мс назад — virtax отдаёт его не сразу.
+cat >"$copy/stub/held" <<'STUB_HELD'
+#!/bin/sh
+{
+    find "$STUB/live" -name 'pnt_*'
+    awk -v now="$(cat "$STUB/clock")" -v drain="${STUB_DRAIN:-0}" '$1 + drain > now' "$STUB/journal"
+} | wc -l
+STUB_HELD
 cat >"$copy/stub/ssh" <<'STUB_SSH'
 #!/bin/sh
 [ "$1" != -G ] || exit 0
@@ -47,8 +55,9 @@ case $last in
     *installed-server-version-control*) echo 0.1.18 ;;
     *'echo "ядро'*) echo "ядро 6.17.0" ;;
     *SSH_CONNECTION*) echo "${STUB_FROM-198.51.100.7}" ;;
-    # Шапка — строка из программы virtax-control, строки слоёв ненастоящие: скрипт их только считает.
-    *'virtax-control '*) printf 'LAYER\tIS\tWHOLE\tSEGMENTS\nодин\nдва\n' ;;
+    # Шапка — строка из программы virtax-control, строки слоёв ненастоящие: скрипт их только считает. Два слоя своих и
+    # по одному от точки.
+    *'virtax-control '*) printf 'LAYER\tIS\tWHOLE\tSEGMENTS\nодин\nдва\n' && seq "$(held)" ;;
     *'date +%s'*) # часы воркера уходят от остальных на STUB_SKEW секунд, а дорога туда и обратно стоит 30 мс
         [ -z "${STUB_NO_DATE:-}" ] || { echo "Connection timed out" >&2; exit 255; }
         now=$(cat "$STUB/clock")
@@ -86,6 +95,7 @@ count() { local n=$(($(cat "$STUB/n-$1" 2>/dev/null || echo 0) + 1)); echo $n >"
 first() { [[ $1 == "$what" && ! -e $STUB/did-$2 ]] && touch "$STUB/did-$2"; }
 refuse() { echo "error: $2" >&2; exit "$1"; }
 listed() { [[ " $1 " == *" $2 "* ]]; } # НОМЕРА НОМЕР
+is() { grep -qxF "$2" "$STUB/$1" 2>/dev/null; } # ЧТО ТОЧКА
 live() { find "$STUB/live" -name "$1_*" -printf '%f\n'; }
 # new ВИД ФАЙЛ — ответ из файла с новым id; объект считается живым, метки — внутри его файла.
 new() {
@@ -123,7 +133,7 @@ answer() {
             lag=$(cat "$STUB/lag" 2>/dev/null || echo 0)
             ((lag == 0)) || { echo $((lag - 1)) >"$STUB/lag"; STUB_POOL=0; }
             jq --argjson size "${STUB_POOL:-343597383680}" --argjson reserve "${STUB_RESERVE:-68719476736}" \
-                --argjson by "${STUB_BY:-null}" --argjson points "$(live pnt | wc -l)" '.volumes[0].size = $size |
+                --argjson by "${STUB_BY:-null}" --argjson points "$(held)" '.volumes[0].size = $size |
                 .reserve = $reserve | .volumes[0].used = $points * 67108864 |
                 if $by then .volumes[0].by = $by else . end' "$data/cluster-pool.out" ;;
         "cluster events")
@@ -148,7 +158,11 @@ answer() {
             [[ -z ${STUB_DIE:-} ]] || { cat "$data/disk-copy-not-ready.err" >&2; exit 4; }
             # диск в ответе — тот, что назвали.
             new mch machine-create | jq --arg disk "$3" '(.shape.devices[] | select(.name == "boot")).disk = $disk' ;;
-        "machine get") cat "$data/machine-get-running.out" ;;
+        "machine get") # у неготовой точки причина только здесь, текст — из docs/architecture/virtax-0.1.18.md
+            [[ -e $STUB/live/$3 ]] || refuse 3 "no such machine"
+            late=$(grep -xF -f <(live pnt) "$STUB/stuck" 2>/dev/null) || true
+            jq --arg late "${late##*$'\n'}" --arg why "$STUB_WHY" 'if $late == "" or $why == "" then . else
+                .waiting = "its capture as point \($late) \($why)" end' "$data/machine-get-running.out" ;;
         "machine update") printf '%s\n' "${labels[@]}" >"$STUB/live/$3" ;; # --label заменяет все метки сразу
         "machine stop") # настоящий vx остановит и так, но защищённую машину контроллер счёл бы погибшей (ADR-0021)
             grep -qxF lazarus.protect=off "$STUB/live/$3" || refuse 2 "остановка без метки lazarus.protect=off"
@@ -162,10 +176,14 @@ answer() {
             n=$(count capture)
             listed "${STUB_REFUSE_AT:-}" "$n" && refuse 4 $'the machine cannot do this in the phase it is in\n  phase: stopped'
             listed "${STUB_LOST_AT:-}" "$n" && refuse 7 "no control node is leading right now"
+            tick "${STUB_ORDER:-0}"
             out=$(new pnt machine-capture)
             id=$(jq -r .id <<<"$out")
-            ! listed "${STUB_SILENT_AT:-}" "$n" || echo "$id" >>"$STUB/silent"
-            ! listed "${STUB_STUCK_AT:-}" "$n" || echo "$id" >>"$STUB/stuck"
+            # Точка не готова; готова, а связи нет: молчит всё, пропадала на время ожидания, не дошёл только ответ.
+            for kind in stuck silent cut missed; do
+                at=STUB_${kind^^}_AT
+                ! listed "${!at:-}" "$n" || echo "$id" >>"$STUB/$kind"
+            done
             # STUB_READY — за сколько мс точки готовы по событиям кластера: «на чётных снимках, на нечётных».
             if [[ -n ${STUB_READY:-} ]]; then
                 read -ra ready <<<"$STUB_READY"
@@ -181,13 +199,18 @@ answer() {
                     refuse 125 $'the machine cannot do this in the phase it is in\n  phase: paused' ;;&
                 *) sh -c "${args[-1]//\/tmp\/gaps/$STUB/gaps}" ;; # выполняется как есть, только файл свой
             esac ;;
-        "point wait")
-            ! grep -qxF "$3" "$STUB/stuck" 2>/dev/null || exec /bin/sleep 20
-            ! grep -qxF "$3" "$STUB/silent" 2>/dev/null || refuse 7 "no control node is leading right now"
+        "point wait") # без связи настоящий vx не выходит: пишет об этом раз в 10 с или просто молчит
+            ! is cut "$3" || echo "│ Waiting for the API…" >&2
+            ! { is stuck "$3" || is silent "$3" || is cut "$3" || is missed "$3"; } || exec /bin/sleep 20
             [[ -z ${STUB_READY:-} ]] || event point-ready "$3" "$(<"$STUB/ready-$3")"
             tick "${STUB_WAIT:-200}"
             cat "$data/point-wait.out" ;;
         "point get")
+            ! is silent "$3" || exec /bin/sleep 20
+            if is stuck "$3" || is cut "$3"; then
+                jq --arg of "$(live mch)" '.ready = false | .of = $of' "$data/point-pin.out"
+                return
+            fi
             pinned=. # на чужом воркере точка вся с третьего вопроса
             [[ $(count point-get) -lt 3 || -n ${STUB_PIN_NEVER:-} ]] ||
                 pinned='.pinned |= (.on = ["worker-0"] | del(.waiting))'
@@ -238,12 +261,16 @@ run() {
     setsid -w env --default-signal=INT -i PATH="$copy/stub:$PATH" HOME="$copy" STUB="$copy/state" \
         TMPDIR="$copy/state/tmp" STUB_DATA="$copy/deploy/run/testdata/vx" VIRTAX_API=https://stand.invalid VIRTAX_API_KEY=x \
         LAZARUS_LAYOUT=cluster LAZARUS_CONTROL_SSH=u@c LAZARUS_WORKER1_SSH=u@w1 \
-        LAZARUS_WORKER2_SSH=u@w2 "$@" bash "$copy/$script" >"$copy/state/out" 2>&1 || code=$?
+        LAZARUS_WORKER2_SSH=u@w2 STUB_WHY="$why" "$@" bash "$copy/$script" >"$copy/state/out" 2>&1 || code=$?
     report=$(cat "$copy"/results/*.md 2>/dev/null || true)
     if [[ -e $copy/state/events-pid ]] && kill -0 "$(<"$copy/state/events-pid")" 2>/dev/null; then
         die "vx cluster events пережил прогон"
     fi
 }
+# Почему точка не готова — слова virtax; late N — что говорит скрипт об N-й неготовой точке прогона.
+why="has not gone through yet, and is tried again: its memory on this worker has 64 layers, as many as a region may \
+have, and cannot be frozen once more"
+late() { echo "не готова за 1 с: its capture as point $(sed -n "$1p" "$copy/state/stuck") $why"; }
 fail() { die "$* (код $code): $report $(<"$copy/state/out")"; }
 has() { [[ $report == *"$1"* ]] || fail "в файле результата нет '$1'"; }
 all_removed() {
@@ -257,18 +284,19 @@ small=(EXP1_MEMORY=256M EXP1_CHAIN_LIMIT=8 EXP1_GENERATIONS=2 EXP1_EPOCHS=3 EXP1
 
 # Известные данные. Точка готова 200 мс, удаление 100 мс, выдержка 1 с, эпоха по плану 250 мс. Окно с базовой: 100 +
 # 1000 + 200 = 1300, полное: 200 + 1000 + 200 = 1400. Эпох вне окон 4, это 1000 мс из 3700: защищено 27,0 %. Место
-# удалённого диска возвращается в пул не сразу. Часы воркера спешат на час: строки его журнала всё равно считаны верно.
-run deploy/run/exp-1.sh "${small[@]}" STUB_RETURN_LAG=3 STUB_SKEW=3600
+# удалённого диска и удалённых точек возвращается в пул не сразу. Часы воркера спешат на час: строки его журнала всё
+# равно считаны верно.
+run deploy/run/exp-1.sh "${small[@]}" STUB_RETURN_LAG=3 STUB_DRAIN=1000 STUB_SKEW=3600
 ((code == 0)) || fail "подставной прогон не прошёл"
 has "Отказа нет: 8 снимков"
 has "| 1 | с-базовой | 100 | 1000 | 200 | 1300 | 1 |"
 has "| 2 | полная | 200 | 1000 | 200 | 1400 | 2 |"
 has "Под защитой 1000 мс (4 эпох), в окнах 2700 мс. **Доля защищённого времени: не меньше 27.0%**"
 has "полных компактификаций: 1."
-has "| 8 | 0 | 200 | ready | 536870912 | 68719476736 | 2 |"
-for t in 0 2; do # точек уже нет, и пул пуст
-    has "| $t | 0 | 68719476736 | 2 | 692076544 | 40960 | 1624862720 | 67377299456 | running | - |"
-done
+has "| 8 | 0 | 200 | ready | 536870912 | 68719476736 | 10 |"
+# Точки удалены за 800 мс: сперва их место и слои ещё держатся, через две секунды — уже нет.
+has "| 0 | 536870912 | 68719476736 | 10 | 692076544 | 40960 | 1624862720 | 67377299456 | running | - |"
+has "| 2 | 0 | 68719476736 | 2 | 692076544 | 40960 | 1624862720 | 67377299456 | running | - |"
 has "Следующий Capture: ready, до готовности 200 мс."
 has "| 1 | pending 0 мс | ready | 200 |"
 has "| 2 | pending 0 мс | ready | 400 |"
@@ -308,12 +336,16 @@ calls=$(<"$copy/state/log")
     fail "машины серий убраны не так: $calls"
 
 # Точка готова дольше плана: по событиям кластера 100 мс на чётных снимках и 400 на нечётных, а машина оператора видит
-# 500. Эпохи — снимки 14, 15, 17 и 18, это 250 + 400 + 400 + 250 = 1300 мс; окна 1600 и 1700. Часы воркера отстают.
-run deploy/run/exp-1.sh "${small[@]}" "STUB_READY=100 400" STUB_WAIT=500 STUB_SKEW=-3600
+# 500, и ещё 40 идёт сам заказ. Эпохи — снимки 14, 15, 17 и 18, это 250 + 400 + 400 + 250 = 1300 мс; окна 1640 и 1740.
+# Часы воркера отстают.
+run deploy/run/exp-1.sh "${small[@]}" "STUB_READY=100 400" STUB_ORDER=40 STUB_WAIT=500 STUB_SKEW=-3600
 ((code == 0)) || fail "прогон с медленными точками не прошёл"
-has "Под защитой 1300 мс (4 эпох), в окнах 3300 мс. **Доля защищённого времени: не меньше 28.2%**"
-has "| 1 | с-базовой | 100 | 1000 | 500 | 1600 | 1 |"
-has "| 2 | полная | 200 | 1000 | 500 | 1700 | 2 |"
+has "Под защитой 1300 мс (4 эпох), в окнах 3380 мс. **Доля защищённого времени: не меньше 27.7%**"
+has "| 1 | с-базовой | 100 | 1000 | 540 | 1640 | 1 |"
+has "| 2 | полная | 200 | 1000 | 540 | 1740 | 2 |"
+# Два заказа сразу: первый начат в 0, второй в 40, а ждут их по очереди, с 80-й миллисекунды.
+has "| 1 | pending 40 мс | ready | 580 |"
+has "| 2 | pending 40 мс | ready | 1040 |"
 forgotten
 all_removed
 
@@ -327,22 +359,26 @@ has "| 2 | refused 0 мс: error: the machine cannot do this in the phase it is 
 has "**Отказ**: поколение 1, ВНУТРИ окна (с-базовой)"
 has "| 1 | с-базовой | 100 | 1000 | не закрылось | 1100 | - |"
 has "в окнах 1100 мс. **Доля защищённого времени: не меньше 31.2%**"
-has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна (с-базовой): не готова за 1 с; параметры не по плану: \
+has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна (с-базовой): $(late 1); параметры не по плану: \
 EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY; полной компактификации не было; доля не меньше 31.2%, а нужно 90%"
 has "- 256M: нет"
-has "- 1G, выдержка 1 с: нет — первая базовая точка: не готова за 1 с"
+has "- 1G, выдержка 1 с: нет — первая базовая точка: $(late 2)"
 has "- 1G: нет"
 all_removed
 
-# Связь пропала и не вернулась — это не отказ Capture, и «нет» по нему не бывает: ни в цепочке (снимок 5, три попытки),
-# ни в окне (15-й), ни пока ждём первую базовую точку второй выдержки (18-я).
-run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0" "STUB_LOST_AT=5 6 7 15 16 17" STUB_SILENT_AT=18 \
-    EXP1_READY_TIMEOUT=1
+# Связь пропала — это не отказ Capture, и «нет» по нему не бывает: ни в цепочке (снимок 5, три попытки), ни в окне
+# (15-й), ни пока ждём первую базовую точку. На второй выдержке кластер молчит до конца (18-я), на третьей связь к концу
+# срока вернулась (19-я), на четвёртой точка готова, а ответ об этом потерян (20-я).
+run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0 2 3" "STUB_LOST_AT=5 6 7 15 16 17" STUB_SILENT_AT=18 \
+    STUB_CUT_AT=19 STUB_MISSED_AT=20 EXP1_READY_TIMEOUT=1
 ((code == 0)) || fail "обрыв связи прервал прогон"
 lost="error: no control node is leading right now"
 has "Серия оборвана на 5-м Capture, и это не отказ: нет связи с кластером, $lost"
 has "- 256M, выдержка 1 с: не доказано — нет связи с кластером: поколение 1, ВНУТРИ окна (с-базовой): $lost; параметры"
-has "- 256M, выдержка 0 с: не доказано — нет связи с кластером: первая базовая точка: $lost; параметры"
+base="не доказано — нет связи с кластером: первая базовая точка:"
+has "- 256M, выдержка 0 с: $base за 1 с ответа о точке нет; параметры"
+has "- 256M, выдержка 2 с: $base связь пропадала, пока ждали готовности; параметры"
+has "- 256M, выдержка 3 с: $base точка готова, но за 1 с ответ об этом не дошёл; параметры"
 has "- 256M: не доказано"
 [[ $report != *"**Отказ"* ]] || fail "обрыв связи назван отказом"
 all_removed
@@ -365,8 +401,8 @@ all_removed
 # на нём 4 снимка до поколений и 31 в них, 40-й — база второго, 45-й — его шестая эпоха.
 run deploy/run/exp-1-small.sh "${plan[@]}" "EXP1_MEMORY=256M 1G" EXP1_MERGE_WAIT=0 STUB_STUCK_AT=45 EXP1_READY_TIMEOUT=1
 has "- 256M: да (выдержки, с: 0)"
-has "**Отказ**: поколение 1, эпоха 6, вне окна: не готова за 1 с"
-has "- 1G, выдержка 0 с: нет — поколение 1, эпоха 6, вне окна: не готова за 1 с; "
+has "**Отказ**: поколение 1, эпоха 6, вне окна: $(late 1)"
+has "- 1G, выдержка 0 с: нет — поколение 1, эпоха 6, вне окна: $(late 1); "
 has "- 1G: нет"
 all_removed
 # Редкие эпохи, поколение длиннее 40 и одни полные компактификации «да» не дают: названы среди отличий от плана.
@@ -405,12 +441,12 @@ done
 run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0" "STUB_STUCK_AT=5 6 7 12" EXP1_READY_TIMEOUT=1 \
     LAZARUS_LAYOUT=single STUB_NODES=single STUB_NO_JOURNAL=1
 ((code == 0)) || fail "отказ на 5-м прервал прогон"
-has "**Отказ на 5-м Capture** (not-ready): не готова за 1 с"
+has "**Отказ на 5-м Capture** (not-ready): $(late 1)"
 has "| 4 | 0 | 200 | ready |"
 has "| 5 | 0 | - | not-ready |"
 [[ $report != *"| 6 | 0 | 200 |"* ]] || fail "серия не остановилась на отказе"
-has "Следующий Capture: not-ready, до готовности - мс. не готова за 1 с"
-has "| 1 | pending 0 мс | not-ready: не готова за 1 с | 0 |"
+has "Следующий Capture: not-ready, до готовности - мс. $(late 2)"
+has "| 1 | pending 0 мс | not-ready: $(late 3) | 0 |"
 has "| 2 | pending 0 мс | ready | 200 |"
 has "Не измерено: нужен второй воркер."
 has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна"
