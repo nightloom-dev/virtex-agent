@@ -162,7 +162,7 @@ impl Rig {
         let mut tasks = JoinSet::new();
         let beat = say.clone();
         tasks.spawn(async move {
-            for sequence in 0.. {
+            for sequence in 0..=u64::MAX {
                 let heartbeat = Heartbeat { worker: WORKERS[n].into(), sequence };
                 let _ = beat.send(Ok(HostSaid { said: Some(Said::Heartbeat(heartbeat)) }));
                 tokio::time::sleep(Duration::from_millis(100)).await;

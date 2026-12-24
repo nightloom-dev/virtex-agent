@@ -341,26 +341,33 @@ impl Runner {
 
     fn read_points(&mut self) {
         let (common, id) = (self.common.clone(), self.id.clone());
-        self.jobs.spawn(async move {
-            loop {
-                match within(common.settings.cloud_timeout, common.cloud.points(&id)).await {
-                    Ok(points) => return Done::Points(points),
-                    Err(why) => tracing::warn!(machine = id, ?why, "точки не прочитаны"),
-                }
-                tokio::time::sleep(common.settings.machine.retry).await;
-            }
+        self.reread("точки не прочитаны", move || {
+            let (common, id) = (common.clone(), id.clone());
+            async move { common.cloud.points(&id).await.map(Done::Points) }
         });
     }
 
     fn look(&mut self) {
         let (common, id) = (self.common.clone(), self.id.clone());
+        self.reread("машина не прочитана", move || {
+            let (common, id) = (common.clone(), id.clone());
+            async move { common.cloud.machine(&id).await.map(|now| Done::Machine(now.map(Box::new))) }
+        });
+    }
+
+    /// Пропустить прочитанное нельзя: повторяем, пока не выйдет.
+    fn reread<F>(&mut self, what: &'static str, read: impl Fn() -> F + Send + 'static)
+    where
+        F: Future<Output = Result<Done, Failure>> + Send,
+    {
+        let (settings, id) = (self.common.settings, self.id.clone());
         self.jobs.spawn(async move {
             loop {
-                match within(common.settings.cloud_timeout, common.cloud.machine(&id)).await {
-                    Ok(now) => return Done::Machine(now.map(Box::new)),
-                    Err(why) => tracing::warn!(machine = id, ?why, "машина не прочитана"),
+                match within(settings.cloud_timeout, read()).await {
+                    Ok(done) => return done,
+                    Err(why) => tracing::warn!(machine = id, ?why, what),
                 }
-                tokio::time::sleep(common.settings.machine.retry).await;
+                tokio::time::sleep(settings.machine.retry).await;
             }
         });
     }

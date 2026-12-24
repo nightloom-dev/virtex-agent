@@ -129,8 +129,7 @@ impl Link {
     }
 
     fn absent(&self, state: &State, worker: &str) -> bool {
-        !state.open.contains_key(worker)
-            && state.gone.get(worker).unwrap_or(&self.0.started).elapsed() > FALLBACK_AFTER
+        !state.open.contains_key(worker) && state.gone.get(worker).unwrap_or(&self.0.started).elapsed() > FALLBACK_AFTER
     }
 
     async fn ask(
