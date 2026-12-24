@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Вердикты сценариев приёмки: чистые функции от файлов прогона.
+
+Вход — то, что собрал скрипт сценария: журнал контроллера с первого события (`lazarus events`, строка JSON на событие),
+состояние (`lazarus status --json`) и пакеты машины снаружи (tcpdump, его stderr — отдельным файлом). Выход — числа из
+ACCEPTANCE.md, код 0 только при выполненном «Тогда». Нет данных — это провал, а не «нарушений нет».
+Проверка самих вердиктов на целых и сломанных прогонах — e2e/test_verdict.py.
+"""
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from itertools import accumulate
+from statistics import median
+
+STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
+LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд без компактификации прожить нельзя
+AGENT_BACK = 500_000  # мкс: init поднимает упавший сервис через секунду, раньше агент вернуться не мог
+DOOR = "10.64.255.201"  # адрес lazarus-host, пока агенту не сказали другой (ADR-0013)
+QUIET = 10  # во столько раз простой длиннее обычного промежутка между эпохами: короткий найдётся и под нагрузкой
+CLOCK = 5_000  # мкс: на столько может ошибиться --ahead, ведь часы расходятся и за время прогона
+
+
+class Broken(Exception):
+    """По таким данным вывод сделать нельзя."""
+
+
+# --- чтение -----------------------------------------------------------------------------------------------------------
+
+
+def events(lines, runs=1, unit=None):
+    """События одной машины по порядку. Дыра в номерах, Missed и лишний запуск контроллера — отказ: журнал неполон."""
+    out, last, seen = [], 0, []
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            raise Broken(f"строка {n} журнала — не JSON") from None
+        if e["run"] not in seen:
+            seen.append(e["run"])
+            last = 0
+        if e["at"] != last + 1:
+            raise Broken(f"в журнале нет событий между {last} и {e['at']}")
+        last = e["at"]
+        if e.get("missed"):
+            raise Broken(f"контроллер уже вытеснил события до {e['missed']['first']}")
+        out.append(e)
+    if len(seen) > runs:
+        raise Broken(f"контроллер перезапускался: запусков в журнале {len(seen)}")
+    units = sorted({e["unit"] for e in out if e["unit"]})
+    if unit is None and len(units) > 1:
+        raise Broken(f"в журнале несколько машин ({', '.join(units)}): нужен --unit")
+    if not units or unit not in (None, *units):
+        raise Broken(f"в журнале нет событий машины {unit or ''}".rstrip())
+    return [e for e in out if e["unit"] in ("", unit or units[0])]
+
+
+def protection(answer, log, unit=None):
+    """Единица защиты из `lazarus status --json`, от того же запуска контроллера, что и журнал."""
+    if answer["run"] not in {e["run"] for e in log}:
+        raise Broken("состояние и журнал — от разных запусков контроллера")
+    units = [u for u in answer["units"] if unit in (None, u["unit"])]
+    if len(units) != 1:
+        raise Broken(f"в состоянии подходящих машин {len(units)}, нужна одна")
+    return units[0]
+
+
+def wire_filter(machine, door):
+    """Что ловить на воркере: всё, что машина отдаёт по IPv4, кроме вызовов Door — они идут мимо очереди (ADR-0013).
+
+    Пока init не прислал агенту конфиг, тот зовёт Door по адресу по умолчанию, каким бы ни был адрес в кластере.
+    """
+    doors = " or ".join(f"dst host {at}" for at in sorted({door, DOOR}))
+    return f"ip and src host {machine} and not (({doors}) and tcp dst port 7601)"
+
+
+def packets(lines, log, ahead=0):
+    """Времена пакетов, которые машина отдала воркеру, в микросекундах по часам журнала.
+
+    Вход — `tcpdump --immediate-mode -s 128 -B 32768 -n -tt -i any "$(verdict.py filter <машина> <door>)"` на воркере.
+    virtax 0.1.18 показывает такой пакет дважды, на tap машины (`virtax-x…`) и на общем интерфейсе; считаем первый.
+    log — stderr tcpdump: пакет, который он потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего
+    несколько мест, без `-B 32768` он не успевает за переполненной очередью: она выпускается разом. Пока фильтр не
+    встал, ядро насчитывает и чужие пакеты: через пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1
+    — он допишет в log промежуточный итог, эти пакеты вычитаются. ahead — на сколько часы воркера впереди часов
+    контроллера: на одном сервере часы одни, в кластере разницу меряет скрипт.
+    """
+    kinds = ("captured", "received by filter", "dropped by kernel")
+    taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
+    if not lost:
+        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
+    lines = [line for line in lines if line.strip()]
+    if lost[-1]:
+        raise Broken(f"tcpdump потерял пакетов: {lost[-1]}; запускать с -s 128 -B 32768")
+    foreign = seen[0] - taken[0] if len(seen) > 1 else 0
+    if not len(lines) == taken[-1] == seen[-1] - foreign:
+        raise Broken(
+            f"tcpdump напечатал пакетов {len(lines)}, взял {taken[-1]}, увидел {seen[-1]}, до фильтра {foreign}:"
+            " нужны --immediate-mode и SIGUSR1 после запуска"
+        )
+    out = []
+    for line in lines:
+        packet = re.match(r"(\d+)\.(\d{6}) (\S+)\s+(In|Out|B|M|P)\s+IP ", line)
+        if not packet:
+            raise Broken(f"строка tcpdump не разобрана: {line.strip()[:80]}")
+        if packet[3].startswith("virtax-x") and packet[4] != "Out":
+            out.append(int(packet[1]) * 1_000_000 + int(packet[2]) - ahead)
+    return sorted(out)
+
+
+# --- расчёт -----------------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Epoch:
+    epoch: int
+    packets: int
+    ready_at: int  # точка готова, контроллер это увидел
+    done_at: int  # агент ответил на Release
+    base: bool
+
+
+@dataclass
+class Window:
+    kind: str
+    opened: int
+    closed: int
+
+
+def epochs(log):
+    return [
+        Epoch(d["epoch"], d["packets"], e["time_us"] - d["release_us"] - d["confirm_us"], e["time_us"], d["base"])
+        for e in log
+        if (d := e.get("epoch"))
+    ]
+
+
+def windows(log):
+    """Окна без гарантии, у каждого есть конец, и обычных эпох внутри нет: в окне вывод не выпускают (ADR-0005).
+
+    Закрыть окно вправе базовая точка, готовая внутри него, или точка, из которой после открытия подняли машину.
+    WindowClosed пишется при подтверждении базовой точки, а EpochDone — после выпуска, поэтому место EpochDone в журнале
+    неважно; при отказе между ними его не будет вовсе, но тогда из этой точки и поднимут машину.
+    """
+    bases = [(e.epoch, e.ready_at) for e in epochs(log) if e.base]
+    raised = [(s["epoch"], e["time_us"]) for e in log if (s := e.get("failover")) and s["step"] == "PROMOTED"]
+    out, begin = [], None
+    for e in log:
+        if e.get("window_opened"):
+            if begin:
+                raise Broken(f"окно открыто дважды, событие {e['at']}")
+            begin = e
+        elif c := e.get("window_closed"):
+            if not begin:
+                raise Broken(f"закрыто окно, которого не открывали, событие {e['at']}")
+            kind, opened, closed = begin["window_opened"]["kind"], begin["time_us"], e["time_us"]
+            if c["kind"] != kind:
+                raise Broken(f"открыто окно {kind}, а закрыто {c['kind']}, событие {e['at']}")
+            fresh = [n for n, ready in bases if opened <= ready <= closed] + [n for n, at in raised if at > opened]
+            if c["base_epoch"] not in fresh:
+                raise Broken(f"окно закрыто, а новой базовой точки в нём не было, событие {e['at']}")
+            out.append(Window(kind, opened, closed))
+            begin = None
+        elif begin and (d := e.get("epoch")) and not d["base"]:
+            raise Broken(f"в окне выпущена эпоха {d['epoch']}, событие {e['at']}")
+    if begin:
+        raise Broken(f"у последнего окна нет конца, событие {begin['at']}")
+    return out
+
+
+def covered(log, span, what):
+    """Отрезок обязан лежать внутри журнала между эпохами, иначе «событий в нём нет» ничего не значит."""
+    begin, end = span
+    done = [e["time_us"] for e in log if e.get("epoch")]
+    if not done or not done[0] <= begin or not end <= done[-1]:
+        raise Broken(f"{what}: журнал его не накрывает, нужны эпохи и до начала, и после конца (время — микросекунды)")
+
+
+def early(done, wire):
+    """Сколько пакетов, не меньше, вышло раньше, чем их эпоха подтверждена, и на какой эпохе это видно впервые.
+
+    Агент выпускает пакеты по порядку, поэтому к готовности точки эпохи E снаружи не может быть больше пакетов, чем
+    в эпохах до E; после последней эпохи — не больше, чем во всех.
+    """
+    allowed, seen, worst, first = 0, 0, 0, None
+    for e in done:
+        while seen < len(wire) and wire[seen] < e.ready_at:
+            seen += 1
+        if seen - allowed > worst:
+            worst, first = seen - allowed, first or e.epoch
+        allowed += e.packets
+    if len(wire) - allowed > worst:
+        worst, first = len(wire) - allowed, first or "после последней"
+    return worst, first
+
+
+def late(done, wire):
+    """Доля эпох, чей последний пакет вышел заметно позже, чем агент ответил на Release.
+
+    Ядро отдаёт пакеты раньше ответа агента, поэтому на верных часах таких эпох нет. Есть — часы воркера впереди, и на
+    столько же раньше срока мог выйти пакет, которого early() не заметит.
+    """
+    counted = zip(done, accumulate(e.packets for e in done), strict=True)
+    behind = [wire[upto - 1] > e.done_at + CLOCK for e, upto in counted if e.packets]
+    return sum(behind) / max(len(behind), 1)
+
+
+def longest_generation(log):
+    """Самая длинная череда подтверждённых эпох. Рвут её окно, новый term и проваленная точка, а пропуск номера — нет:
+    эпоха с пустой очередью номер забирает, но снимка в ней не было."""
+    best, row, term = 0, 0, None
+    for e in log:
+        if e.get("window_opened") or e.get("point_failed"):
+            row = 0
+        elif d := e.get("epoch"):
+            row = row + 1 if d["term"] == term else 1
+            term = d["term"]
+            best = max(best, row)
+    return best
+
+
+def states(log):
+    """Переходы состояния: время и новое состояние."""
+    return [(e["time_us"], e["state"]["to"]) for e in log if e.get("state")]
+
+
+def protected_share(log, wins):
+    """Доля времени под защитой между первым PROTECTED и концом журнала."""
+    begin = next((at for at, to in states(log) if to == "PROTECTED"), None)
+    if begin is None:
+        raise Broken("машина ни разу не была под защитой")
+    end = log[-1]["time_us"]
+    if end <= begin:
+        raise Broken("после выхода под защиту событий нет")
+    return 1 - sum(w.closed - w.opened for w in wins) / (end - begin)
+
+
+@dataclass
+class Failover:
+    term: int
+    epoch: int  # E_last: из её точки подняли машину
+    in_window: bool
+    lost: int  # выпущенных до приговора эпох новее E_last
+    at: dict = field(default_factory=dict)  # шаг → время
+    why: str | None = None  # что не так
+
+    def blame(self, why):
+        self.why = self.why or why
+
+
+def failovers(log):
+    """Каждый failover: шаги по порядку и без повторов, всё выпущенное есть в точке, из которой подняли машину, а старое
+    поколение после приговора нового не выпускает (ADR-0006)."""
+    out, top, released, window, seen = [], 0, [], None, set()
+    for e in log:
+        if o := e.get("window_opened"):
+            window = o["base_epoch"]
+        elif e.get("window_closed"):
+            window = None
+        elif d := e.get("epoch"):
+            f = out[-1] if out else None
+            if f is None or d["term"] >= f.term:
+                released.append(d["epoch"])
+                top = max(top, d["term"])
+            elif d["epoch"] > f.epoch or "PROMOTED" in f.at:
+                f.blame(f"старый term {d['term']} выпустил эпоху {d['epoch']} после приговора")
+        elif s := e.get("failover"):
+            if not out or s["term"] != out[-1].term:
+                lost = sum(1 for r in released if r > s["epoch"])
+                out.append(Failover(s["term"], s["epoch"], window is not None, lost))
+                if s["term"] <= top:
+                    out[-1].blame(f"term {s['term']} не вырос: был {top}")
+                if window is not None and s["epoch"] < window:
+                    out[-1].blame(f"поднята из эпохи {s['epoch']}, а окно обещало базовую точку {window}")
+                top, released = max(top, s["term"]), [r for r in released if r <= s["epoch"]]
+            f = out[-1]
+            want = STEPS[len(f.at)] if len(f.at) < len(STEPS) else "конец"
+            # Перезапущенный контроллер вправе повторить шаг, один и тот же запуск — нет.
+            if (e["run"], s["term"], s["step"]) in seen:
+                f.blame(f"шаг {s['step']} дважды")
+            elif s["step"] != want and s["step"] not in f.at:
+                f.blame(f"шаг {s['step']} вместо {want}")
+            seen.add((e["run"], s["term"], s["step"]))
+            if s["epoch"] != f.epoch:
+                f.blame(f"E_last сменилась: {f.epoch} → {s['epoch']}")
+            f.at.setdefault(s["step"], e["time_us"])
+    for f in out:
+        missing = [s for s in STEPS if s not in f.at]
+        if missing:
+            f.blame(f"нет шагов: {', '.join(missing)}")
+    return out
+
+
+# --- сценарии ---------------------------------------------------------------------------------------------------------
+
+
+class Report:
+    """Строки «имя: число» и причины провала."""
+
+    def __init__(self):
+        self.lines, self.bad = [], []
+
+    def say(self, name, value):
+        self.lines.append(f"{name}: {value}")
+
+    def need(self, ok, why):
+        if not ok:
+            self.bad.append(why)
+
+
+def held(log, wire, report):
+    """Общее для AC-1 и AC-2: снаружи ровно то, что выпущено, и не раньше готовности точки."""
+    done = epochs(log)
+    released = sum(e.packets for e in done)
+    leaked, first = early(done, wire)
+    report.say("эпох подтверждено", len(done))
+    report.say("пакетов выпущено", released)
+    report.say("пакетов снаружи", len(wire))
+    report.say("пакетов раньше PointReady", leaked and f"не меньше {leaked}")
+    report.need(wire, "снаружи не видно ни одного пакета: не тот интерфейс или фильтр")
+    report.need(not leaked, f"утечка: {leaked} пакетов, впервые на эпохе {first}")
+    # Недосчитались пакетов — значит, смотрели не туда, и ноль утечек ничего не доказывает.
+    report.need(len(wire) >= released, f"снаружи меньше, чем выпущено: {len(wire)} из {released}")
+    if len(wire) >= released and late(done, wire) > 0.1:
+        raise Broken("пакеты вышли позже, чем агент ответил на Release: часы воркера впереди, нужен верный --ahead")
+    return done
+
+
+def ac1(log, wire, idle):
+    """idle — простой: начало, когда соединения закрыты и последняя эпоха выпущена, и конец, до новой нагрузки.
+
+    Открытое соединение с keepalive — не простой: на каждую пробу ядро гостя отвечает ACK, и он законно снимает эпоху.
+    """
+    r = Report()
+    covered(log, idle, "простой")
+    done = held(log, wire, r)
+    row = longest_generation(log)
+    r.say("эпох подряд без окна", row)
+    r.need(row >= 40, f"подряд только {row} эпох, нужно 40")
+    begin, end = idle
+    # Новая базовая точка в простое законна: её снимает окно компактификации.
+    extra = [e.epoch for e in done if begin <= e.ready_at <= end and not e.base]
+    extra += [e["point_failed"]["epoch"] for e in log if e.get("point_failed") and begin <= e["time_us"] <= end]
+    empty = [e.epoch for e in done if not e.packets and not e.base]
+    usual = median(b.ready_at - a.ready_at for a, b in zip(done, done[1:], strict=False))
+    r.say("простой, с", round((end - begin) / 1e6, 1))
+    r.need(end - begin >= QUIET * usual, f"простой короче {QUIET} обычных промежутков между эпохами")
+    r.say("снимков в простое", len(extra))
+    r.need(not extra, f"в простое сняты эпохи {extra[:5]}")
+    r.need(not empty, f"Capture при пустой очереди: эпохи {empty[:5]}")
+    return r
+
+
+def ac2(log, wire, before, after, gone, same_connection):
+    """gone — агента нет: начало, сразу после kill -9, и конец, когда он снова ответил.
+
+    Убивать его, пока контроллер стоит на SIGSTOP. Застанет смерть Release на середине — пакеты уже ушли, ответа и
+    EpochDone о них не будет, и вердикт законно выпущенное примет за утечку (так и вышло в эмуляции).
+    """
+    r = Report()
+    covered(log, gone, "время без агента")
+    held(log, wire, r)
+    begin, end = gone
+    dropped = after["counters"]["packets_dropped"] - before["counters"]["packets_dropped"]
+    later = sum(e.packets for e in epochs(log) if e.ready_at > end)
+    r.say("агента не было, с", round((end - begin) / 1e6, 1))
+    r.need(end - begin >= AGENT_BACK, "агент ответил сразу: его не убивали")
+    r.say("пакетов выпущено после перезапуска", later)
+    r.say("потеряно переполненной очередью", dropped)
+    r.need(later > 0, "после перезапуска агента ничего не выпущено")
+    r.need(same_connection, "соединение клиента не пережило перезапуск агента")
+    r.need(dropped > 0, "переполнения в Status.dropped не видно")
+    return r
+
+
+def ac5(log, unit):
+    r = Report()
+    wins, refused = windows(log), unit["counters"]["captures_refused"]
+    share = protected_share(log, wins)
+    closed = sorted((w.closed - w.opened) / 1e6 for w in wins)
+    # На 0.1.18 предел слоёв отказа не даёт: точка просто не становится готовой за срок (A-36).
+    failed = max(unit["counters"]["points_failed"], sum(1 for e in log if e.get("point_failed")))
+    begin = next(at for at, to in states(log) if to == "PROTECTED")
+    lost = [to for at, to in states(log) if at > begin and to in ("ARMING", "FENCING", "RESTORING", "FAILED")]
+    lost += [f"failover, term {f.term}" for f in failovers(log)]
+    r.say("эпох", len(epochs(log)))
+    r.say("поколений подряд", len(closed))
+    r.say("из них с полной компактификацией", sum(w.kind == "FULL" for w in wins))
+    r.say("отклонённых Capture", refused)
+    r.say("точек, не ставших готовыми", failed)
+    r.say("доля защищённого времени, %", round(100 * share, 1))
+    if closed:
+        r.say("окно, с: середина и худшее", f"{closed[len(closed) // 2]:.2f} и {closed[-1]:.2f}")
+    r.need(len(epochs(log)) > LAYERS, f"эпох только {len(epochs(log))}: до предела в {LAYERS} слоя прогон не дошёл")
+    r.need(len(closed) >= 15, f"поколений только {len(closed)}, нужно 15")
+    r.need(any(w.kind == "FULL" for w in wins), "полной компактификации не было")
+    r.need(refused == 0, f"отклонённых Capture: {refused}")
+    r.need(failed == 0, f"точек, не ставших готовыми: {failed}")
+    r.need(not lost, f"серия прервана: {', '.join(lost)}")
+    r.need(share >= 0.9, f"под защитой {100 * share:.1f}% времени, нужно 90%")
+    return r
+
+
+def chain(log, count):
+    """Цепочка failover для AC-4, AC-6, AC-9: столько отказов, сколько устроили, каждый доведён до конца."""
+    if count < 1:
+        raise Broken("отказов не устраивали")
+    r = Report()
+    windows(log)  # окно без конца извиняло бы потери до конца журнала
+    done = failovers(log)
+    r.say("failover", f"{sum(not f.why for f in done)} из {count}")
+    r.say("из них в окне", sum(f.in_window for f in done))
+    for f in done:
+        r.need(not f.why, f"term {f.term}: {f.why}")
+        if not f.why:
+            r.say(f"term {f.term}, с от приговора до выпуска", round((f.at["PROMOTED"] - f.at["VERDICT"]) / 1e6, 2))
+        if f.lost and f.in_window:
+            r.say(f"term {f.term}, в окне потеряно эпох", f.lost)
+        r.need(not f.lost or f.in_window, f"term {f.term}: выпущено {f.lost} эпох новее точки {f.epoch}")
+    r.need(len(done) == count, f"failover {len(done)}, а отказов {count}")
+    r.need("FAILED" not in [to for _, to in states(log)], "машина осталась без защиты: FAILED")
+    return r
+
+
+# --- запуск -----------------------------------------------------------------------------------------------------------
+
+
+def span(text):
+    begin, end = text.split(",")
+    return int(begin), int(end)
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description="Вердикт сценария приёмки по файлам прогона")
+    sub = p.add_subparsers(dest="what", required=True)
+    f = sub.add_parser("filter", help="фильтр tcpdump для ac1 и ac2")
+    f.add_argument("machine", help="адрес машины")
+    f.add_argument("door", help="адрес host-сервиса lazarus-host")
+    for name in ("ac1", "ac2", "ac5", "chain"):
+        s = sub.add_parser(name)
+        s.add_argument("events")
+        s.add_argument("--unit", help="id защищённой машины, если в журнале их несколько")
+    for name in ("ac1", "ac2"):
+        sub.choices[name].add_argument("packets")
+        sub.choices[name].add_argument("log", help="stderr tcpdump")
+        sub.choices[name].add_argument("--ahead", type=int, default=0, help="часы воркера впереди контроллера, мкс")
+    sub.choices["ac1"].add_argument("--idle", type=span, required=True, help="простой: начало,конец; часы журнала, мкс")
+    a2 = sub.choices["ac2"]
+    a2.add_argument("before", help="lazarus status --json до отказов")
+    a2.add_argument("after", help="то же после")
+    a2.add_argument("--gone", type=span, required=True, help="агента не было: начало,конец; часы журнала, мкс")
+    a2.add_argument("--same-connection", action="store_true", help="клиент дочитал ответы в том же соединении")
+    sub.choices["ac5"].add_argument("status")
+    c = sub.choices["chain"]
+    c.add_argument("--count", type=int, required=True, help="сколько отказов устроили")
+    c.add_argument("--runs", type=int, default=1, help="сколько запусков контроллера допустимо")
+    a = p.parse_args(argv)
+    if a.what == "filter":
+        print(wire_filter(a.machine, a.door))
+        return 0
+
+    def text(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def unit(path):
+        return protection(json.loads(text(path)), log, a.unit)
+
+    try:
+        log = events(text(a.events).splitlines(), getattr(a, "runs", 1), a.unit)
+        if a.what == "ac1":
+            r = ac1(log, packets(text(a.packets).splitlines(), text(a.log), a.ahead), a.idle)
+        elif a.what == "ac2":
+            wire = packets(text(a.packets).splitlines(), text(a.log), a.ahead)
+            r = ac2(log, wire, unit(a.before), unit(a.after), a.gone, a.same_connection)
+        elif a.what == "ac5":
+            r = ac5(log, unit(a.status))
+        else:
+            r = chain(log, a.count)
+    except Broken as why:
+        print(f"вывода нет: {why}")
+        return 1
+    print("\n".join(r.lines))
+    for why in r.bad:
+        print(f"НАРУШЕНИЕ: {why}")
+    return 1 if r.bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
