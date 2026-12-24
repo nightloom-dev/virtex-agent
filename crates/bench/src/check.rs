@@ -142,9 +142,18 @@ struct Write {
 }
 
 struct Read<'a> {
+    /// Не раньше вызова любой записи, которую чтение вернуло.
     call: i64,
     ret: i64,
     values: Vec<&'a str>,
+}
+
+/// Чтение регистра вместе с записью прочитанного значения.
+struct Seen<'a> {
+    read: &'a Read<'a>,
+    write: &'a Write,
+    /// Самый ранний вызов записи среди значений, которые вернулись позже этого чтения.
+    later: i64,
 }
 
 /// Проверяет историю. `Err` — история составлена неверно, судить по ней нельзя.
@@ -224,17 +233,15 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
             _ => {}
         }
     }
-    reads.sort_by_key(|r| r.call);
-    let last_read = reads.last().map_or(ALWAYS, |r| r.call);
+    let last_read = reads.iter().map(|r| r.call).fold(ALWAYS, i64::max);
     report.unverified += writes.values().filter(|w| w.ack != NEVER && failures.unverified(w.ack, last_read)).count();
 
     // Убираем из чтений выдуманное и повторы; остальное отмечаем, кем и когда увидено.
     let mut bad: BTreeSet<(&str, bool)> = BTreeSet::new();
-    let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut kept: Vec<Read> = Vec::new();
     for read in reads {
         let mut seen = HashSet::new();
-        let mut values = Vec::new();
+        let (mut call, mut values) = (read.call, Vec::new());
         for &v in &read.values {
             match writes.get_mut(v) {
                 Some(w) if !w.failed && w.call <= read.ret => {
@@ -244,7 +251,7 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
                     }
                     w.since = w.since.min(read.ret);
                     w.last_call = w.last_call.max(read.call);
-                    holders.entry(v).or_default().push(kept.len());
+                    call = call.max(w.call);
                     values.push(v);
                 }
                 _ => {
@@ -254,9 +261,10 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         }
         // Регистр, вернувший выдуманное, не читается как пустой.
         if list || values.len() == read.values.len() {
-            kept.push(Read { values, ..read });
+            kept.push(Read { call, values, ..read });
         }
     }
+    kept.sort_by_key(|r| r.call);
     let named = |kind, v: &str| {
         let acked = writes.get(v).is_some_and(|w| w.ack != NEVER);
         Violation { acked, ..violation(kind, key, v) }
@@ -291,14 +299,26 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
 
     let mut by_ret: Vec<&Read> = kept.iter().collect();
     by_ret.sort_by_key(|r| r.ret);
+    let mut holders: HashMap<&str, Vec<&Read>> = HashMap::new();
+    for &read in &by_ret {
+        for &v in read.values.iter().filter(|v| missing.contains_key(*v)) {
+            holders.entry(v).or_default().push(read);
+        }
+    }
+    let mut seen: Vec<Seen> = Vec::new();
+    if !list {
+        let mut later = NEVER;
+        for &read in by_ret.iter().rev().filter(|r| !r.values.is_empty()) {
+            let write = &writes[read.values[0]];
+            seen.push(Seen { read, write, later });
+            later = later.min(write.call);
+        }
+        seen.reverse();
+    }
     for (&v, lacking) in &missing {
         let w = &writes[v];
-        let own: Vec<&Read> = holders.get(v).into_iter().flatten().map(|&i| &kept[i]).collect();
-        let alive = if list { own.clone() } else { alive_after(&writes, &by_ret, v, lacking) };
-        // Если первым после пропуска вернулось более новое значение, то пропуск — его аномалия: одна называется один раз.
-        let first_after = |lack: &Read| alive.iter().filter(|r| r.call > lack.ret).min_by_key(|r| r.ret);
-        let lacks = lacking.iter().filter(|lack| first_after(lack).is_none_or(|r| r.values.contains(&v)));
-        let lacks: Vec<&Read> = lacks.copied().collect();
+        let own = holders.remove(v).unwrap_or_default();
+        let (alive, lacks) = if list { (own.clone(), lacking.clone()) } else { fate(v, w, &seen, lacking) };
         let (Some(first_lack), Some(gone), Some(gone_again), Some(lacked_until)) = (
             lacks.iter().map(|r| r.call).min(),
             lacks.iter().map(|r| r.ret).min(),
@@ -317,8 +337,10 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         } else {
             Kind::Rollback
         };
-        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback)
-            && failures.excused(last_alive(&writes, &kept, &own, w, list, first_lack), gone);
+        // Раз больше не возвращалось, по каждому из этих чтений запись была ещё цела.
+        let from = own.iter().chain(&alive).map(|r| r.call).fold(w.call, i64::max);
+        let from = if list { from } else { newer_before(first_lack, from, &writes, &kept, w) };
+        let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && failures.excused(from, gone);
         let found = named(kind, v);
         report.violations.push(Violation { lost: found.acked && !returned, in_window, ..found });
     }
@@ -329,52 +351,88 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
     Ok(())
 }
 
-/// Чтения регистра не раньше первого пропуска, по которым видно, что значение `v` цело: вернулось оно само или более новое,
-/// записанное поверх него. Поверх — значит, к этой записи все пропуски `v` опровергнуты таким же чтением или их не было.
-fn alive_after<'a>(
-    writes: &HashMap<&str, Write>,
-    by_ret: &[&'a Read<'a>],
-    v: &str,
-    lacking: &[&Read],
-) -> Vec<&'a Read<'a>> {
-    let first_lack = lacking.iter().map(|r| r.call).min().unwrap_or(NEVER);
-    let mut alive: Vec<&Read> = Vec::new();
-    for &read in &by_ret[by_ret.partition_point(|r| r.ret < first_lack)..] {
-        let Some(&x) = read.values.first() else { continue };
-        let w = &writes[x];
+/// Что стало со значением `v` регистра после первого пропуска: чтения, по которым видно, что оно цело, по порядку ответов — и
+/// его пропуски.
+///
+/// Цело — вернулось оно само или более новое, записанное поверх него. Поверх — значит, к этой записи все пропуски `v`
+/// опровергнуты таким же чтением или их не было; более новое не поверх — тоже пропуск. Если первым после пропуска вернулось
+/// более новое значение, то пропуск — его аномалия, а не `v`: одна называется один раз.
+fn fate<'a>(v: &str, w: &Write, seen: &[Seen<'a>], lacking: &[&'a Read<'a>]) -> (Vec<&'a Read<'a>>, Vec<&'a Read<'a>>) {
+    let (mut alive, mut lacks): (Vec<&Read>, Vec<&Read>) = (Vec::new(), lacking.to_vec());
+    // До какого ответа длились пропуски, начатые не позже `t`: известные заранее и найденные здесь. И самый поздний вызов
+    // среди чтений из `alive`, закончившихся не позже `t`.
+    let (mut known, mut found, mut calls) = (Ladder::default(), Ladder::default(), Ladder::default());
+    lacking.iter().for_each(|r| known.push(r.call, r.ret));
+    // Какого рода последнее чтение и ответ первого из таких подряд, которое целиком позже всех чтений другого рода.
+    let (mut whole, mut sure) = (false, NEVER);
+    for &Seen { read, write: x, later } in &seen[seen.partition_point(|s| s.read.ret < lacking[0].call)..] {
+        let same = std::ptr::eq(x, w);
+        if !same && x.call <= w.since {
+            continue;
+        }
         // Последний пропуск, который мог случиться раньше записи `x`, и чтение после него, но до неё.
-        let lacked = lacking.iter().filter(|r| r.call <= w.since).map(|r| r.ret).max();
-        let on_top = || lacked.is_none_or(|until| alive.iter().any(|r| r.call > until && r.ret < w.call));
-        if x == v || (w.call > writes[v].since && on_top()) {
+        let lacked = known.best(x.since).max(found.best(x.since));
+        let fine = same || lacked.is_none_or(|until| calls.best(x.call - 1).is_some_and(|call| call > until));
+        if fine != whole {
+            (whole, sure) = (fine, NEVER);
+        }
+        let other = if fine { known.best(NEVER).max(found.best(NEVER)) } else { alive.last().map(|r| r.ret) };
+        if sure == NEVER && other.is_none_or(|ret| ret < read.call) {
+            sure = read.ret;
+        }
+        if fine {
             alive.push(read);
+            calls.push(read.ret, read.call);
+        } else {
+            lacks.push(read);
+            found.push(read.call, read.ret);
+        }
+        // Дальше читают только записанное после `sure`: всё это того же рода и ничего не изменит.
+        if later > sure {
+            break;
         }
     }
-    alive
+    // Чтение более нового само пропажи не доказывает: могло случиться и до неё. Если после доказанных пропусков `v` уже не
+    // видели, хватает их.
+    let gone = lacking.iter().map(|r| r.ret).min();
+    if alive.iter().all(|r| Some(r.call) <= gone) {
+        return (alive, lacking.to_vec());
+    }
+    lacks.retain(|lack| {
+        let after = alive.partition_point(|r| r.ret <= lack.ret);
+        alive[after..].iter().find(|r| r.call > lack.ret).is_none_or(|r| r.values == [v])
+    });
+    (alive, lacks)
 }
 
-/// Не раньше этого момента потерялась запись `w`: её вызов или вызов последнего чтения до `first_lack`, где ключ не старее
-/// её. Регистр не старее, если вернул это значение или записанное заведомо позже. Отказ, который запись пережила, в
-/// виновники не попадает.
-fn last_alive(
-    writes: &HashMap<&str, Write>,
-    reads: &[Read],
-    own: &[&Read],
-    w: &Write,
-    list: bool,
-    first_lack: i64,
-) -> i64 {
-    let alive = own.iter().filter(|r| r.ret < first_lack).map(|r| r.call).fold(w.call, i64::max);
-    if list {
-        return alive;
+/// Наибольшее `y` среди пар с `x <= t`. Каждая новая пара — не меньше всех прежних по `x` или по `y`.
+#[derive(Default)]
+struct Ladder(Vec<(i64, i64)>);
+
+impl Ladder {
+    fn push(&mut self, x: i64, y: i64) {
+        while self.0.pop_if(|s| s.0 >= x && s.1 <= y).is_some() {}
+        if self.0.last().is_none_or(|s| s.1 < y) {
+            self.0.push((x, y));
+        }
     }
+
+    fn best(&self, t: i64) -> Option<i64> {
+        self.0[..self.0.partition_point(|s| s.0 <= t)].last().map(|s| s.1)
+    }
+}
+
+/// Регистр цел и тогда, когда до первого пропуска вернул записанное заведомо позже `w`: вызов последнего такого чтения, если
+/// он позже `from`. Отказ, который запись пережила, в виновники не попадает.
+fn newer_before(first_lack: i64, from: i64, writes: &HashMap<&str, Write>, reads: &[Read], w: &Write) -> i64 {
     // Чтения отсортированы по вызову: идём назад только до уже найденной границы.
     let before = &reads[..reads.partition_point(|r| r.call < first_lack)];
     before
         .iter()
         .rev()
-        .take_while(|r| r.call > alive)
+        .take_while(|r| r.call > from)
         .find(|r| r.ret < first_lack && r.values.first().is_some_and(|x| writes[x].call > w.since))
-        .map_or(alive, |r| r.call)
+        .map_or(from, |r| r.call)
 }
 
 /// Порядок списка без уже названных пропаж: чтения — префиксы одного списка, и он не спорит с часами.
@@ -414,4 +472,27 @@ fn disorder<'a>(
         here = here.max(call);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ladder;
+
+    #[test]
+    fn ladder_agrees_with_a_plain_search() {
+        let mut rng = fastrand::Rng::with_seed(3);
+        for _ in 0..2_000 {
+            let mut pairs: Vec<(i64, i64)> = (0..rng.usize(0..8)).map(|_| (rng.i64(0..9), rng.i64(0..9))).collect();
+            if rng.bool() {
+                pairs.sort_by_key(|p| p.0)
+            } else {
+                pairs.sort_by_key(|p| p.1)
+            }
+            let mut ladder = Ladder::default();
+            pairs.iter().for_each(|p| ladder.push(p.0, p.1));
+            for t in -1..10 {
+                assert_eq!(ladder.best(t), pairs.iter().filter(|p| p.0 <= t).map(|p| p.1).max(), "{pairs:?}, t={t}");
+            }
+        }
+    }
 }

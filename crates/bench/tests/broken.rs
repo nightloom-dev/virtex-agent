@@ -80,20 +80,140 @@ fn one_old_answer_is_one_stale_read_and_no_loss() {
     assert_eq!(count(two), 0);
 }
 
+/// Что названо и сколько подтверждённых записей потеряно.
+fn judged(ops: Vec<Op>) -> (Vec<(Kind, String)>, usize) {
+    let report = run(&seq(ops), &[], &[]);
+    (report.violations.iter().map(|v| (v.kind, v.value.clone())).collect(), report.lost_acked(false))
+}
+
+fn names(list: &[(Kind, &str)]) -> Vec<(Kind, String)> {
+    list.iter().map(|(kind, v)| (*kind, v.to_string())).collect()
+}
+
 #[test]
 fn newer_value_written_after_the_loss_does_not_hide_it() {
-    let lost = |ops: Vec<Op>| {
-        let report = run(&seq(ops), &[], &[]);
-        let names: Vec<_> = report.violations.iter().map(|v| (v.kind, v.value.clone())).collect();
-        (names, report.lost_acked(false))
+    use Kind::{LostWrite, Rollback, SplitBrain};
+    let got = judged(vec![w("1"), w("2"), r("1"), w("3"), r("3")]);
+    assert_eq!(got, (names(&[(LostWrite, "2")]), 1));
+    let got = judged(vec![w("1"), w("2"), w("3"), r("3"), r("1"), w("4"), r("4")]);
+    assert_eq!(got, (names(&[(LostWrite, "2"), (Rollback, "3")]), 2));
+    let got = judged(vec![w("1"), w("2"), w("3"), r("3"), r("1"), r("3"), r("1")]);
+    assert_eq!(got, (names(&[(LostWrite, "2"), (SplitBrain, "3")]), 2));
+}
+
+#[test]
+fn answer_of_the_old_primary_does_not_hide_what_the_new_one_lost() {
+    use Kind::{LostWrite, SplitBrain, StaleRead};
+    // Новый primary без записи 2 принял запись 3; старый ещё раз ответил двойкой: это не значит, что она цела.
+    let got = judged(vec![w("1"), w("2"), r("1"), w("3"), r("3"), r("2"), r("3")]);
+    assert_eq!(got, (names(&[(SplitBrain, "2"), (StaleRead, "3")]), 1));
+    let got = judged(vec![w("1"), w("2"), w("3"), w("4"), w("5"), r("5"), r("1"), w("6"), r("6"), r("5"), r("6")]);
+    let lost = [(LostWrite, "2"), (LostWrite, "3"), (LostWrite, "4"), (SplitBrain, "5"), (StaleRead, "6")];
+    assert_eq!(got, (names(&lost), 4));
+    let got = judged(vec![w("1"), w("2"), w("3"), r("3"), w("4"), w("5"), r("3"), w("6"), r("6"), r("5"), r("6")]);
+    assert_eq!(got, (names(&[(LostWrite, "4"), (SplitBrain, "5"), (StaleRead, "6")]), 2));
+    // Те же три истории списком: потерь столько же.
+    let got = judged(vec![a("1"), a("2"), l("1"), a("3"), l("1 3"), l("1 2"), l("1 3")]);
+    assert_eq!(got, (names(&[(SplitBrain, "2"), (StaleRead, "3")]), 1));
+    let all = "1 2 3 4 5";
+    let got = judged(vec![a("1"), a("2"), a("3"), a("4"), a("5"), l(all), l("1"), a("6"), l("1 6"), l(all), l("1 6")]);
+    assert_eq!(got.1, 4);
+    let got = judged(vec![
+        a("1"),
+        a("2"),
+        a("3"),
+        l("1 2 3"),
+        a("4"),
+        a("5"),
+        l("1 2 3"),
+        a("6"),
+        l("1 2 3 6"),
+        l(all),
+        l("1 2 3 6"),
+    ]);
+    assert_eq!(got.1, 2);
+}
+
+#[test]
+fn long_read_happened_after_the_write_it_returned() {
+    let ok = |op, call, ret| rec(op, call, ret, Outcome::Ok);
+    // Чтение четвёрки начато до записи 3, но случилось после неё: тройка записана поверх двойки, и двойка цела.
+    let h = [
+        ok(w("1"), 1, 5),
+        ok(w("2"), 11, 15),
+        ok(r("4"), 16, 55),
+        ok(w("3"), 21, 25),
+        ok(r("1"), 31, 35),
+        ok(w("4"), 41, 45),
+        ok(r("3"), 61, 65),
+    ];
+    let report = run(&h, &[], &[]);
+    let got: Vec<_> = report.violations.iter().map(|v| (v.kind, v.value.clone())).collect();
+    assert_eq!((got, report.lost_acked(false)), (names(&[(Kind::StaleRead, "3"), (Kind::Rollback, "4")]), 1));
+    // Список с двойкой, записанной после единицы, обязан содержать и единицу, когда бы чтение ни началось.
+    let report = run(&[ok(a("1"), 1, 5), ok(a("2"), 11, 15), ok(l("2"), 0, 55)], &[], &[]);
+    assert_eq!((report.violations[0].kind, report.lost_acked(false)), (Kind::LostWrite, 1));
+}
+
+#[test]
+fn read_that_overlaps_the_next_write_does_not_vouch_for_it() {
+    // После старого ответа двойка прочитана снова. Если уже во время записи 3, то на чьём состоянии тройка — неизвестно.
+    let h = |ret| {
+        let mut h = seq(vec![w("1"), w("2"), r("1"), r("2"), w("3"), r("3")]);
+        h[3].return_us = Some(ret);
+        h
     };
-    let (two, three) = ("2".to_string(), "3".to_string());
-    let (names, count) = lost(vec![w("1"), w("2"), r("1"), w("3"), r("3")]);
-    assert_eq!((names, count), (vec![(Kind::LostWrite, two.clone())], 1));
-    let (names, count) = lost(vec![w("1"), w("2"), w("3"), r("3"), r("1"), w("4"), r("4")]);
-    assert_eq!((names, count), (vec![(Kind::LostWrite, two.clone()), (Kind::Rollback, three.clone())], 2));
-    let (names, count) = lost(vec![w("1"), w("2"), w("3"), r("3"), r("1"), r("3"), r("1")]);
-    assert_eq!((names, count), (vec![(Kind::LostWrite, two), (Kind::SplitBrain, three)], 2));
+    let report = run(&h(35), &[], &[]);
+    assert_eq!((report.violations[0].kind, report.lost_acked(false)), (Kind::StaleRead, 0));
+    let report = run(&h(43), &[], &[]);
+    assert_eq!((report.violations[0].kind, report.lost_acked(false)), (Kind::SplitBrain, 1));
+}
+
+#[test]
+fn window_of_the_second_fault_does_not_excuse_the_first() {
+    // Отказ вне окна стёр 2 и 3; старый primary ответил тройкой; отказ в окне стёр остальное.
+    let ops = vec![w("1"), w("2"), w("3"), r("3"), r("1"), w("4"), r("4"), r("3"), r("4"), r("")];
+    let report = run(&seq(ops), &[at(38), at(88)], &[Window { from_us: 85, to_us: Some(91) }]);
+    let lost =
+        |window| -> Vec<&str> { report.violations_in(window).filter(|v| v.lost).map(|v| v.value.as_str()).collect() };
+    // Мимо четвёрки старый primary уже ответил: её пропажу от двух primary не отличить.
+    assert_eq!((lost(false), lost(true)), (vec!["2", "3", "4"], vec!["1"]));
+}
+
+#[test]
+fn long_history_with_many_losses_is_judged_at_once() {
+    // Перебор всех чтений для каждой пропавшей записи считал бы это минутами.
+    let (mut ops, mut state, mut lost) = (Vec::new(), Vec::new(), 0);
+    for i in 0..12_000 {
+        state.push(i.to_string());
+        ops.extend([w(&state[state.len() - 1]), r(&state[state.len() - 1])]);
+        match i % 3_000 {
+            1_000 => ops.extend([r(&state[state.len() / 2]), r(&state[state.len() - 1])]),
+            2_000 => {
+                // Половина состояния потеряна, старый primary отвечает вперемешку с новым.
+                let old = state[state.len() - 1].clone();
+                lost += state.len() - state.len() / 2;
+                state.truncate(state.len() / 2);
+                ops.push(r(&state[state.len() - 1]));
+                for j in 0..100 {
+                    state.push(format!("{i}-{j}"));
+                    ops.extend([
+                        w(&state[state.len() - 1]),
+                        r(&state[state.len() - 1]),
+                        r(&old),
+                        r(&state[state.len() - 1]),
+                    ]);
+                }
+            }
+            2_999 => {
+                lost += state.len();
+                state.clear();
+                ops.push(r(""));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(judged(ops).1, lost);
 }
 
 #[test]
@@ -226,6 +346,15 @@ fn only_faults_between_the_last_sighting_and_the_loss_are_suspects() {
 }
 
 #[test]
+fn read_hanging_across_two_faults_does_not_hide_that_the_first_was_survived() {
+    let ok = |op, call, ret| rec(op, call, ret, Outcome::Ok);
+    // Первый отказ (вне окна) запись пережила: её прочитали. Долгое чтение началось ещё до этого, а вернуло пустоту.
+    let h = [ok(w("1"), 1, 5), ok(r(""), 9, 40), ok(r("1"), 11, 15), ok(r(""), 35, 38)];
+    let report = run(&h, &[at(7), at(30)], &[Window { from_us: 27, to_us: Some(33) }]);
+    assert_eq!((report.lost_acked(true), report.lost_acked(false)), (1, 0));
+}
+
+#[test]
 fn survived_faults_do_not_drag_old_writes_out_of_the_window() {
     // Пятьдесят отказов, после каждого всё на месте; память стёр только последний, целиком в окне.
     for list in [false, true] {
@@ -264,6 +393,10 @@ fn key_not_read_after_the_last_fault_is_unverified() {
     let sum = seq(vec![Op::Fund(5), Op::Total(5), Op::Total(5)]);
     assert_eq!(run(&sum, &[at(17)], &[]).unverified, 0);
     assert_eq!(run(&sum, &[at(17), at(28)], &[]).unverified, 1);
+    // Чтение без ответа ничего не проверило.
+    let mut silent = sum;
+    silent[2].outcome = Outcome::Unknown;
+    assert_eq!(run(&silent, &[at(17)], &[]).unverified, 1);
 }
 
 #[test]
