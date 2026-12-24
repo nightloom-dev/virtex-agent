@@ -77,6 +77,12 @@ pub fn no_free_port(address: Option<String>) -> Status {
     typed(Code::ResourceExhausted, "no port is free", "cluster.NoFreePort", &detail)
 }
 
+/// `block` — диапазон сети, свободных адресов в котором нет.
+pub fn no_address_free(block: &str) -> Status {
+    let detail = virtax_cluster_proto::NoAddressFree { block: block.to_owned() };
+    typed(Code::ResourceExhausted, "no address of the machines' block is free", "cluster.NoAddressFree", &detail)
+}
+
 pub fn no_device(name: &str) -> Status {
     missing(
         "the machine has no block or net of this name",
@@ -101,6 +107,11 @@ pub fn wrong_phase(phase: model::Phase) -> Status {
 pub fn address_taken(address: &str) -> Status {
     let detail = model::AddressTaken { address: address.to_owned() };
     conflict("another net in the cluster has the address", "machine.AddressTaken", &detail)
+}
+
+pub fn not_of_the_network(address: &str, range: &str) -> Status {
+    let detail = model::NotOfTheNetwork { address: address.to_owned(), range: range.to_owned() };
+    invalid("the address is not one of the network's range", "machine.NotOfTheNetwork", &detail)
 }
 
 pub fn disk_in_use(disk: &str, machine: &str) -> Status {

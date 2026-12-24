@@ -991,3 +991,57 @@ async fn disks_are_listed_by_label_freshness_and_use() {
     assert_eq!((all, unused.len()), (3, 2));
     assert!(unused.iter().any(|disk| disk.id == copy.id));
 }
+
+#[tokio::test]
+async fn a_network_with_a_range_gives_out_addresses_that_cannot_be_named() {
+    let (_fake, client) = start().await;
+    let made = client.networks().create().name("own").range("10.140.0.0/24").await.expect("сеть");
+    assert_eq!(client.network(made.id.clone()).get().await.expect("сеть").range.as_deref(), Some("10.140.0.0/24"));
+    let create = async |at: Option<&str>| {
+        let net = Net::new("net0", made.id.clone());
+        let net = match at {
+            Some(at) => net.address(at),
+            None => net,
+        };
+        let boot = disk(&client).await;
+        client.machines().create_oci(&boot.id, Size::default()).net(net).await
+    };
+    assert_eq!(address(&create(Some("10.140.0.2")).await.expect("названный адрес")), "10.140.0.2");
+    // Сам virtax берёт наименьший свободный, начиная с первого.
+    for given in ["10.140.0.0", "10.140.0.1", "10.140.0.3"] {
+        assert_eq!(address(&create(None).await.expect("машина")), given);
+    }
+    for refused in ["10.140.0.0", "10.140.0.1", "10.140.0.255", "10.141.0.7"] {
+        let refused = create(Some(refused)).await;
+        assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NotOfTheNetwork { .. }))), "{refused:?}");
+    }
+
+    let tiny = client.networks().create().name("tiny").range("10.141.0.0/30").await.expect("сеть");
+    let create = async || {
+        let boot = disk(&client).await;
+        client.machines().create_oci(&boot.id, Size::default()).net(Net::new("net0", tiny.id.clone())).await
+    };
+    for given in ["10.141.0.0", "10.141.0.1", "10.141.0.2", "10.141.0.3"] {
+        assert_eq!(address(&create().await.expect("машина")), given);
+    }
+    let full = create().await;
+    assert!(
+        matches!(&full, Err(Error::Exhausted(virtax::Exhausted::NoAddressFree { block })) if block == "10.141.0.0/30"),
+        "{full:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unplugged_net_frees_its_address_and_hears_nothing() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let at = port(&client, &running.id).await.id.to_string();
+    let missing = client.machine(&running.id).unplug("net9").await;
+    assert!(matches!(missing, Err(Error::Missing(Missing::NoSuchDevice { .. }))), "{missing:?}");
+
+    let bare = client.machine(&running.id).unplug("net0").await.expect("карта снята");
+
+    assert_eq!((bare.phase, bare.shape.nets().count()), (Phase::Running, 0));
+    assert_eq!(fake.reach(&at), Some(Reach::Silent));
+    assert_eq!(address(&machine(&client).await), address(&running));
+}

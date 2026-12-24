@@ -231,6 +231,10 @@ impl World {
         let socket = {
             let mut state = self.lock();
             state.running(id)?;
+            // Для узла управления она работает, а на воркере её нет.
+            if state.stranded(id) {
+                return Err(refusal::no_caller(id));
+            }
             let inside = state.machines.get(id).and_then(|machine| machine.inside.as_ref());
             let inside = inside.ok_or_else(|| refusal::no_init(id))?;
             if !inside.services.iter().any(|used| used.service == service) {

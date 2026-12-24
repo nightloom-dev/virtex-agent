@@ -8,7 +8,7 @@ use contracts::lazarus::{
 };
 use contracts::virtax_init::{self as init, guest_server};
 use contracts::{GUEST_SERVICE, GuardCall, lazarus as l};
-use lazarus_fake_virtax::{Delays, Fake, NETWORK};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach};
 use prost::Message;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
@@ -16,11 +16,14 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Code, Request, Response, Status};
-use virtax::{Arrival, Client, Error, MachineId, Missing, Net, PointId, Size, UsesService};
+use virtax::{
+    Arrival, Client, Conflict, Error, MachineId, Missing, Net, Phase, PointId, PointState, Size, UsesService,
+};
 use virtax_cluster_proto::hosted_client::HostedClient;
 use virtax_cluster_proto::{
     HostedCallRequest, HostedCallStart, HostedChunk, WhoIsRequest, hosted_call_request as hosted,
 };
+use virtax_control_api::cluster::{EventsRequest, changed::Of, event::What};
 
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -417,4 +420,102 @@ async fn what_the_agent_releases_on_a_cut_off_worker_is_lost() {
     fake.return_worker("worker-1");
     assert_eq!(status(&client, &id).await.released, 1);
     assert!(fake.sent(id.as_ref()).is_empty());
+}
+
+/// События после `after`: номер и что случилось.
+async fn events_after(client: &Client, after: u64) -> Vec<(u64, Option<What>)> {
+    let request = EventsRequest { after: Some(after), follow: Some(false), machine: None, node: None };
+    let mut told = client.services().cluster.clone().events(request).await.expect("события").into_inner();
+    let mut events = Vec::new();
+    while let Some(event) = told.message().await.expect("поток событий") {
+        events.push((event.at, event.what));
+    }
+    events
+}
+
+fn no_caller(refused: Result<Vec<u8>, Error>) {
+    assert!(
+        matches!(refused, Err(Error::Missing(Missing::Other { ref name, .. })) if name == "virtax.cluster.NoSuchCaller"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stranded_machine_is_replaced_once_its_net_is_unplugged() {
+    let (fake, client) = start().await;
+    let mut host = worker(&fake, "worker-1").await;
+    let (id, address) = guarded(&client).await;
+    let kept = client.machine(&id).capture().await.expect("снимок");
+    client.point(&kept).ready().await.expect("точка");
+    let target = |id: &MachineId| virtax::Target::new(id.clone(), "net0", 6379);
+    let allocating = client.ports().allocate("public", virtax::PortProtocol::Tcp).to(target(&id));
+    let public = allocating.await.expect("порт").id.to_string();
+    fake.set_delays(Delays { ready: HOUR, dead: HOUR, ..Delays::default() });
+    let lost = client.machine(&id).capture().await.expect("снимок");
+    // Память снята, слой диска ещё в пути.
+    pass(Duration::from_secs(1)).await;
+    let before = events_after(&client, 0).await.last().expect("события были").0;
+    assert!(fake.strand(id.as_ref()).is_err(), "воркер с питанием");
+
+    fake.kill_worker("worker-1");
+    fake.strand(id.as_ref()).expect("застрянет");
+    fake.return_worker("worker-1");
+    pass(HOUR * 2).await;
+
+    let stuck = client.machine(&id).get().await.expect("машина");
+    assert_eq!((stuck.phase, stuck.wanted), (Phase::Running, Phase::Running));
+    assert_eq!(stuck.on.as_ref().map(ToString::to_string).as_deref(), Some("worker-1"));
+    let waiting = stuck.waiting.expect("почему не запускается");
+    assert!(waiting.contains("is not whole in the pool") && waiting.contains(&lost.id.to_string()), "{waiting}");
+    assert!(!fake.alive(id.as_ref()));
+    assert!(events_after(&client, before).await.is_empty(), "ни о машине, ни об узле событий нет");
+    assert_eq!(fake.reach(&public), Some(Reach::Silent));
+    let named = host.who_is(WhoIsRequest { address: address.clone() }).await.expect("WhoIs");
+    assert_eq!(named.into_inner().id, id.to_string());
+    let refused = hosted_call(&mut host, &id, StatusRequest::METHOD, Vec::new()).await.expect_err("нет машины");
+    assert_eq!((refused.code(), refused.message()), (Code::NotFound, "no machine on this worker has this address"));
+    no_caller(inside_call(&client, &id, StatusRequest::METHOD, Vec::new()).await);
+
+    let taken = client.machine(&id).capture().await.expect("принят");
+    pass(HOUR * 2).await;
+    for point in [&lost.id, &taken.id] {
+        assert_eq!(client.point(point).get().await.expect("точка").state, PointState::Keeping);
+    }
+
+    client.machine(&id).stop().force().await.expect("принят");
+    for wait in [Duration::from_secs(1), Duration::from_secs(60)] {
+        pass(wait).await;
+        let refused = client.machine(&id).remove().await;
+        assert!(
+            matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Running, .. }))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(client.machine(&id).get().await.expect("машина").wanted, Phase::Stopped);
+
+    let before = events_after(&client, 0).await.last().expect("события были").0;
+    let bare = client.machine(&id).unplug("net0").await.expect("карта снята");
+    assert!(bare.shape.nets().next().is_none());
+    let told = events_after(&client, before).await;
+    assert!(
+        matches!(&told[..], [(_, Some(What::Changed(c)))] if c.of() == Of::Machine && c.id == id.to_string()),
+        "{told:?}"
+    );
+    host.who_is(WhoIsRequest { address: address.clone() }).await.expect_err("адрес свободен");
+    let disk = client.point(&kept.id).get().await.expect("точка").disk("boot").expect("диск точки").clone();
+    let copy = client.disk(&disk).copy().await.expect("копия");
+    let net = Net::new("net0", NETWORK).address(address.clone());
+    let arriving = client.machines().create_from_point(&kept.id, &copy.id).net(net).on("worker-2").wait();
+    let Arrival::Arrived(new) = arriving.await.expect("машина") else { panic!("машина не дошла") };
+    assert_eq!(new.shape.nets().next().and_then(|net| net.address.clone()), Some(address));
+    assert!(fake.alive(new.id.as_ref()));
+    client.port(public.as_str()).point(Some(target(&new.id))).await.expect("порт уводится");
+    assert_eq!(fake.reach(&public), Some(Reach::Machine(new.id.to_string())));
+
+    // Воркер стал dead — старая удаляется, как любая.
+    fake.kill_worker("worker-1");
+    pass(HOUR * 2).await;
+    client.machine(&id).remove().await.expect("удаление");
+    let gone = inside_call(&client, &id, StatusRequest::METHOD, Vec::new()).await;
+    assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchMachine { .. }))), "{gone:?}");
 }
