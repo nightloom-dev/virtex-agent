@@ -7,7 +7,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 use crate::check::{Class, Failures, Fault, Offset, Violation, Window, check};
-use crate::history::{Op, Outcome, Record, parse};
+use crate::history::{Op, Outcome, Record, jsonl, parse};
 use crate::summary::{Group, Summary, percentile};
 
 /// Файлы одной папки: имя -> содержимое.
@@ -125,9 +125,19 @@ pub struct Spontaneous {
     pub term: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Excluded {
+    pub folder: usize,
+    pub kind: String,
+    pub from_us: i64,
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Connections {
     pub total: usize,
+    /// Из них заставшие отказ критерия и порвавшиеся без отказа: знаменатель критерия.
+    pub judged: usize,
     pub never_connected: usize,
     /// Вид последнего отказа перед обрывом -> сколько оборвалось.
     pub closed: BTreeMap<String, usize>,
@@ -137,7 +147,7 @@ pub struct Connections {
 pub struct Rto {
     pub fault: String,
     pub stage: &'static str,
-    /// `нагрузка/группа` у клиентских строк.
+    /// `вид нагрузки/группа` у клиентских строк.
     pub clients: Option<String>,
     pub n: usize,
     pub p50_us: i64,
@@ -154,11 +164,13 @@ pub struct Report {
     pub spontaneous: Vec<Spontaneous>,
     /// Failover, не дошедшие до PROMOTED.
     pub unfinished: usize,
-    /// `нагрузка/группа` -> соединения.
+    /// `вид нагрузки/группа` -> соединения.
     pub connections: BTreeMap<String, Connections>,
     pub rto: Vec<Rto>,
-    /// `нагрузка/группа` -> сколько раз живой клиент не получил ответа после PROMOTED до следующего отказа.
+    /// `вид нагрузки/группа` -> сколько раз живой клиент не получил ответа после PROMOTED до следующего отказа.
     pub unanswered: BTreeMap<String, usize>,
+    /// Отказы, для которых нет ни одного замера «всего».
+    pub excluded: Vec<Excluded>,
     pub clock_error_us: Option<i64>,
     pub protected_share: Option<f64>,
     pub recreated: usize,
@@ -171,8 +183,7 @@ type Samples = BTreeMap<(String, usize, Option<String>), Vec<i64>>;
 
 fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, String> {
     let text = folder.get(name).ok_or_else(|| format!("нет файла {name}"))?;
-    let line = |(n, l): (usize, &str)| serde_json::from_str(l).map_err(|e| format!("{name}, строка {}: {e}", n + 1));
-    text.lines().enumerate().map(line).collect()
+    jsonl(text).map_err(|e| format!("{name}, {e}"))
 }
 
 fn meta(folder: &Folder) -> Result<Meta, String> {
@@ -237,21 +248,79 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
     done
 }
 
+/// Шаги одного `term` — один failover, какие бы запуски контроллера их ни писали; повторённый шаг — первый по времени.
 fn failovers(events: &[Event]) -> Vec<Failover> {
-    let mut all: Vec<Failover> = Vec::new();
+    let mut terms: BTreeMap<u64, BTreeMap<String, i64>> = BTreeMap::new();
     for e in events {
         let Some(Step { step, term }) = &e.failover else { continue };
-        match all.iter_mut().rev().find(|f| f.term == *term) {
-            Some(f) if !f.steps.contains_key(step) => {
-                f.steps.insert(step.clone(), e.time_us);
-            }
-            _ => {
-                let steps = BTreeMap::from([(step.clone(), e.time_us)]);
-                all.push(Failover { term: *term, steps, first_us: e.time_us });
-            }
-        }
+        let time = terms.entry(*term).or_default().entry(step.clone()).or_insert(e.time_us);
+        *time = (*time).min(e.time_us);
     }
+    let first = |(term, steps): (u64, BTreeMap<String, i64>)| {
+        let first_us = steps.values().copied().min().unwrap_or_default();
+        Failover { term, steps, first_us }
+    };
+    let mut all: Vec<Failover> = terms.into_iter().map(first).collect();
+    all.sort_by_key(|f| f.first_us);
     all
+}
+
+/// Журнал помнит все машины запуска контроллера: нужна та одна, чьи события идут во время нагрузок папки. События без
+/// машины (`Missed`) остаются.
+fn one_unit(mut events: Vec<Event>, offset: Offset, lives: &[(i64, i64)]) -> Result<Vec<Event>, String> {
+    let during = |e: &&Event| {
+        let (earliest, latest) = (e.time_us - offset.max_us, e.time_us - offset.min_us);
+        lives.iter().any(|&(from, to)| earliest <= to && latest >= from)
+    };
+    let mut units: BTreeSet<&str> = events.iter().filter(during).map(|e| e.unit.as_str()).collect();
+    units.remove("");
+    let unit = match (units.pop_first(), units.is_empty()) {
+        (Some(unit), true) => unit.to_owned(),
+        (None, _) => return Err("events.jsonl: нет событий защищённой машины во время нагрузок".into()),
+        _ => return Err("events.jsonl: во время нагрузок несколько защищённых машин".into()),
+    };
+    events.retain(|e| e.unit.is_empty() || e.unit == unit);
+    Ok(events)
+}
+
+/// Вид нагрузки: имя без номера на конце (`redis-2` -> `redis`).
+fn kind_of(name: &str) -> &str {
+    match name.rsplit_once('-') {
+        Some((kind, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => kind,
+        _ => name,
+    }
+}
+
+struct Load<'a> {
+    name: &'a str,
+    history: Vec<Record>,
+    summary: Summary,
+    /// От первой операции клиентов на `seconds` из сводки, часы bench.
+    life: Option<(i64, i64)>,
+}
+
+fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
+    let names: BTreeSet<&str> = folder
+        .keys()
+        .filter_map(|n| {
+            let history = n.strip_prefix("history-").and_then(|n| n.strip_suffix(".jsonl"));
+            history.or_else(|| n.strip_prefix("load-").and_then(|n| n.strip_suffix(".json")))
+        })
+        .collect();
+    if names.is_empty() {
+        return Err("нет ни одной нагрузки: history-<имя>.jsonl и load-<имя>.json".into());
+    }
+    let load = |name| {
+        let file = |f: String| folder.get(&f).ok_or_else(|| format!("нет файла {f}"));
+        let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("история {name}: {e}"))?;
+        let summary: Summary =
+            serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
+        let of_client = |r: &&Record| summary.clients.iter().any(|c| c.client == r.client);
+        let start = history.iter().filter(of_client).map(|r| r.call_us).min();
+        let life = start.map(|from| (from, from + (summary.seconds * 1e6) as i64));
+        Ok(Load { name, history, summary, life })
+    };
+    names.into_iter().map(load).collect()
 }
 
 /// Время под окнами внутри нагрузки `load` по часам bench. Окно берётся по самым широким краям ошибки часов.
@@ -319,16 +388,15 @@ fn one(
     if let Some(c) = cuts.iter().find(|c| c.to_us < c.from_us || c.kind.is_empty()) {
         return Err(format!("faults.jsonl: отказ с {}: пустой kind или to_us раньше from_us", c.from_us));
     }
+    let loads = loads(folder)?;
     // Контрольный прогон: ни журнала, ни окон, и часы сверять не с чем.
     let (events, offset) = if meta.protected {
-        (lines::<Event>(folder, "events.jsonl")?, offset(folder)?)
+        let offset = offset(folder)?;
+        let lives: Vec<(i64, i64)> = loads.iter().filter_map(|l| l.life).collect();
+        (one_unit(lines(folder, "events.jsonl")?, offset, &lives)?, offset)
     } else {
         (Vec::new(), Offset::default())
     };
-    let units: BTreeSet<&str> = events.iter().map(|e| e.unit.as_str()).filter(|u| !u.is_empty()).collect();
-    if units.len() > 1 {
-        return Err("events.jsonl: несколько защищённых машин, окна одной извиняли бы потери другой".into());
-    }
     if meta.protected {
         let width = offset.max_us - offset.min_us;
         report.clock_error_us = report.clock_error_us.max(Some(width));
@@ -336,25 +404,6 @@ fn one(
     let windows = windows(&events, number, &mut report.notes);
     let faults: Vec<Fault> = cuts.iter().map(|c| Fault { from_us: c.from_us, to_us: c.to_us }).collect();
     let failures = Failures { faults: &faults, windows: &windows, offset };
-
-    let names: BTreeSet<&str> = folder
-        .keys()
-        .filter_map(|n| {
-            let history = n.strip_prefix("history-").and_then(|n| n.strip_suffix(".jsonl"));
-            history.or_else(|| n.strip_prefix("load-").and_then(|n| n.strip_suffix(".json")))
-        })
-        .collect();
-    if names.is_empty() {
-        return Err("нет ни одной нагрузки: history-<имя>.jsonl и load-<имя>.json".into());
-    }
-    let mut loads: Vec<(&str, Vec<Record>, Summary)> = Vec::new();
-    for name in names {
-        let file = |f: String| folder.get(&f).ok_or_else(|| format!("нет файла {f}"));
-        let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("история {name}: {e}"))?;
-        let summary =
-            serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
-        loads.push((name, history, summary));
-    }
 
     // Failover принадлежит последнему отказу, начавшемуся не позже вердикта, и у отказа он один.
     let mut own: Vec<Option<Failover>> = faults.iter().map(|_| None).collect();
@@ -381,7 +430,9 @@ fn one(
     }
 
     let (mut start, mut end) = (i64::MAX, i64::MIN);
-    for (name, history, summary) in &loads {
+    // По отказам: застала ли его хоть одна нагрузка и есть ли замер «всего».
+    let (mut under_load, mut measured) = (vec![false; cuts.len()], vec![false; cuts.len()]);
+    for Load { name, history, summary, life } in &loads {
         let found = check(history, failures).map_err(|e| format!("история {name}: {e}"))?;
         report.losses.outside += found.lost_acked(false);
         report.losses.in_window += found.lost_acked(true);
@@ -390,13 +441,15 @@ fn one(
         report.losses.unread += summary.unread;
         let of_name = |violation| Found { folder: number, load: (*name).to_owned(), violation };
         report.violations.extend(found.violations.into_iter().map(of_name));
+        let hit: Vec<bool> =
+            cuts.iter().map(|c| life.is_some_and(|(from, to)| from <= c.to_us && to >= c.from_us)).collect();
         for client in &summary.clients {
             let group = match client.group {
                 Group::Plain => "plain",
                 Group::Capped => "capped",
                 Group::NoKeepalive => "no-keepalive",
             };
-            let key = format!("{name}/{group}");
+            let key = format!("{}/{group}", kind_of(name));
             let mine = || history.iter().filter(|r| r.client == client.client);
             for r in mine() {
                 (start, end) = (start.min(r.call_us), end.max(r.return_us.unwrap_or(r.call_us)));
@@ -408,15 +461,20 @@ fn one(
                 continue;
             }
             row.total += 1;
+            let alive = |cut: &Cut| client.closed.as_ref().is_none_or(|c| c.at_us >= cut.from_us);
+            let mut judged = cuts.iter().zip(&hit).any(|(c, &h)| h && alive(c) && !APART.contains(&c.kind.as_str()));
             if let Some(closed) = &client.closed {
-                let after = cuts.iter().rev().find(|c| c.from_us <= closed.at_us);
-                *row.closed.entry(after.map_or(NO_FAULT, |c| c.kind.as_str()).to_owned()).or_default() += 1;
+                let after = cuts.iter().zip(&hit).rev().find(|(c, h)| **h && c.from_us <= closed.at_us);
+                judged |= after.is_none();
+                *row.closed.entry(after.map_or(NO_FAULT, |(c, _)| c.kind.as_str()).to_owned()).or_default() += 1;
             }
+            row.judged += usize::from(judged);
             for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
-                let Some(&promoted) = failover.as_ref().and_then(|f| f.steps.get("PROMOTED")) else { continue };
-                if client.closed.as_ref().is_some_and(|c| c.at_us < cut.from_us) {
+                if !hit[at] || !alive(cut) {
                     continue;
                 }
+                under_load[at] = true;
+                let Some(&promoted) = failover.as_ref().and_then(|f| f.steps.get("PROMOTED")) else { continue };
                 let next = cuts.get(at + 1).map_or(i64::MAX, |c| c.from_us);
                 let earliest = promoted - offset.max_us;
                 let answer = mine()
@@ -428,6 +486,7 @@ fn one(
                     *report.unanswered.entry(key.clone()).or_default() += 1;
                     continue;
                 };
+                measured[at] = true;
                 for (stage, value) in [(STAGES.len(), answer - earliest), (STAGES.len() + 1, answer - cut.from_us)] {
                     samples.entry((cut.kind.clone(), stage, Some(key.clone()))).or_default().push(value);
                 }
@@ -435,7 +494,16 @@ fn one(
         }
     }
 
-    for (cut, failover) in cuts.iter().zip(&own) {
+    for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
+        if meta.protected && !measured[at] {
+            let reason = match failover {
+                None => "failover не было",
+                Some(f) if !f.steps.contains_key("PROMOTED") => "не дошёл до PROMOTED",
+                _ if !under_load[at] => "нагрузки не было",
+                _ => "клиент не получил ответа",
+            };
+            report.excluded.push(Excluded { folder: number, kind: cut.kind.clone(), from_us: cut.from_us, reason });
+        }
         let Some(f) = failover else { continue };
         for (stage, step) in STEPS.iter().enumerate() {
             let Some(&to) = f.steps.get(*step) else { continue };
@@ -530,7 +598,7 @@ impl Report {
             let closed = if closed.is_empty() { "0".into() } else { closed.join(", ") };
             writeln!(out, "| {key} | {} | {} | {closed} |", c.total, c.never_connected)?;
             if !key.ends_with("/no-keepalive") {
-                kept += c.total;
+                kept += c.judged;
                 for (kind, n) in &c.closed {
                     match APART.iter().position(|a| a == kind) {
                         Some(i) => apart[i] += n,
@@ -539,7 +607,10 @@ impl Report {
                 }
             }
         }
-        writeln!(out, "\n- клиенты с keepalive, без быстрого возврата и vmm: оборвалось {cut} из {kept}")?;
+        writeln!(
+            out,
+            "\n- клиенты с keepalive, без быстрого возврата и vmm: оборвалось {cut} из {kept} заставших отказ критерия или порвавшихся без отказа"
+        )?;
         for (kind, n) in APART.iter().zip(apart) {
             writeln!(out, "- отдельно от критерия, {kind}: {n}")?;
         }
@@ -560,6 +631,9 @@ impl Report {
                 let clients = r.clients.as_deref().unwrap_or("—");
                 let (fault, stage, n) = (&r.fault, r.stage, r.n);
                 writeln!(out, "| {fault} | {stage} | {clients} | {n} | {} | {} | {} |", r.p50_us, r.p95_us, r.p99_us)?;
+            }
+            for Excluded { folder, kind, from_us, reason } in &self.excluded {
+                writeln!(out, "\n- не вошёл в «всего»: {kind} (папка {folder}, {from_us}): {reason}")?;
             }
             for (key, n) in &self.unanswered {
                 writeln!(out, "\n- {key}: без ответа после PROMOTED {n} раз, в RTO этих случаев нет")?;

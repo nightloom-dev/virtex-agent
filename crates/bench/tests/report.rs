@@ -48,6 +48,10 @@ fn closed(client: u32, at: i64) -> Value {
 }
 
 fn load(clients: &[(u32, &str, Option<i64>)], unread: usize) -> String {
+    load_for(100.0, clients, unread)
+}
+
+fn load_for(seconds: f64, clients: &[(u32, &str, Option<i64>)], unread: usize) -> String {
     let clients: Vec<Value> = clients
         .iter()
         .map(|(client, group, at)| {
@@ -55,7 +59,7 @@ fn load(clients: &[(u32, &str, Option<i64>)], unread: usize) -> String {
             json!({"client": client, "group": group, "acked": 1, "closed": closed, "longest_us": 1})
         })
         .collect();
-    json!({"clients": clients, "acked": 1, "seconds": 1.0, "rps": 1.0, "p50_us": 1, "p95_us": 1, "p99_us": 1,
+    json!({"clients": clients, "acked": 1, "seconds": seconds, "rps": 1.0, "p50_us": 1, "p95_us": 1, "p99_us": 1,
         "capped_refused": null, "refused": {"count": 0, "first": null}, "unread": unread})
     .to_string()
 }
@@ -66,6 +70,11 @@ fn event(run: &str, time: i64, what: &str, body: Value) -> Value {
 
 fn step(term: u64, name: &str, time: i64) -> Value {
     event("r1", time, "failover", json!({"step": name, "term": term, "epoch": 7, "machine": ""}))
+}
+
+fn of(unit: &str, mut event: Value) -> Value {
+    event["unit"] = json!(unit);
+    event
 }
 
 struct Dir(PathBuf);
@@ -224,6 +233,7 @@ fn a_series_of_two_folders_is_told_truthfully() {
         "отдельно от критерия, vmm: 0",
         "Ширина ошибки часов: 120 мкс",
         "redis/capped: без ответа после PROMOTED 1 раз",
+        "не вошёл в «всего»: vmm (папка 1, 30000000): failover не было",
         "машину пересоздавали: 1",
         "папка 2: окно с 10000000 пересекло разрыв журнала и закрыто первой базовой точкой после него (13000000)",
         "папка 2: окно с 25000000 без WindowClosed тянется до конца серии",
@@ -310,6 +320,9 @@ fn an_empty_or_broken_input_writes_nothing() {
         ("meta.json", no_layout.to_string()),
         ("meta.json", meta(false).to_string()),
         ("events.jsonl", "не json\n".into()),
+        ("events.jsonl", String::new()),
+        // Две защищённые машины во время нагрузок.
+        ("events.jsonl", lines(&[step(2, "VERDICT", 22_000_000), of("mch_b", step(2, "FENCED", 23_000_000))])),
         ("clock.jsonl", String::new()),
     ]
     .into_iter()
@@ -321,4 +334,132 @@ fn an_empty_or_broken_input_writes_nothing() {
         let (code, written) = dir.report(&[dir.folder("ok", &good), bad]);
         assert_eq!((code, written), (2, None), "случай {i}");
     }
+}
+
+/// Обвязка заводит на отказ свою нагрузку: отказ не касается нагрузки, которая его не застала.
+#[test]
+fn loads_one_after_another_are_told_apart() {
+    let dir = Dir::new("sequence");
+    let mut files = machine(
+        &[
+            step(2, "VERDICT", 22_000_000),
+            step(2, "PROMOTED", 24_000_000),
+            step(3, "VERDICT", 72_000_000),
+            step(3, "PROMOTED", 74_000_000),
+        ],
+        &[fault("vmm", 10_000_000), fault("reboot", 70_000_000)],
+        &[],
+        String::new(),
+    );
+    files.truncate(4);
+    let first = [write(1, "a", 1_000_000, 1_100_000), write(1, "a2", 25_000_000, 25_100_000)];
+    // Началась после vmm, соединение 2 порвалось само; reboot застала.
+    let second = [
+        write(1, "b", 60_000_000, 60_100_000),
+        write(2, "c", 60_000_000, 60_100_000),
+        closed(2, 65_000_000),
+        write(1, "b2", 75_000_000, 75_100_000),
+    ];
+    files.extend([
+        ("history-redis-1.jsonl", lines(&first)),
+        ("load-redis-1.json", load_for(30.0, &[(1, "plain", None)], 0)),
+        ("history-redis-2.jsonl", lines(&second)),
+        ("load-redis-2.json", load_for(20.0, &[(1, "plain", None), (2, "plain", Some(65_000_000))], 0)),
+    ]);
+    let (code, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        report["connections"]["redis/plain"],
+        json!({"total": 3, "judged": 2, "never_connected": 0, "closed": {"без отказа": 1}})
+    );
+    assert!(text.contains("оборвалось 1 из 2"), "{text}");
+    assert_eq!(report["unanswered"], json!({}));
+    assert_eq!(report["excluded"], json!([]));
+    let totals: Vec<(&str, i64, i64)> = report["rto"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["stage"] == "всего")
+        .map(|r| (r["fault"].as_str().unwrap(), r["n"].as_i64().unwrap(), r["p99_us"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(totals, [("reboot", 1, 5_100_000), ("vmm", 1, 15_100_000)]);
+}
+
+/// Журнал, снятый после пересоздания машины тем же контроллером, помнит обе.
+#[test]
+fn a_journal_with_the_previous_machine_is_read_for_this_one() {
+    let dir = Dir::new("journal");
+    let history = [write(1, "a", 100_000_000, 100_100_000), gone("a", 110_000_000)];
+    let events = [
+        // Прежняя машина, до нагрузок: её незакрытое окно эту потерю не извиняет.
+        of("mch_old", event("r1", 50_000_000, "window_opened", json!({"kind": "FULL"}))),
+        of("mch_old", step(2, "VERDICT", 60_000_000)),
+        event("r1", 101_000_000, "epoch", json!({"base": false})),
+    ];
+    let second = machine(&events, &[fault("reboot", 105_000_000)], &history, load(&[(1, "plain", None)], 0));
+    let folders = [dir.folder("1", &first_machine()), dir.folder("2", &second)];
+    let (_, written) = dir.report(&folders);
+    let (report, _) = written.unwrap();
+    assert_eq!(report["faults"][4]["class"], "Outside");
+    assert_eq!(report["spontaneous"], json!([{"folder": 1, "term": 4}]));
+    assert_eq!(report["notes"], json!([]));
+}
+
+/// Пропуск журнала: конец окна мог пропасть, и его кончает базовая точка. Failover, не дошедший до PROMOTED, назван, а
+/// ответ после следующего отказа за этот не считается.
+#[test]
+fn a_gap_and_an_unfinished_failover_are_named() {
+    let dir = Dir::new("gap");
+    let history = [
+        write(1, "a", 1_000_000, 1_100_000),
+        write(1, "b", 19_000_000, 19_100_000),
+        gone("b", 25_000_000),
+        // Первый ответ после обоих PROMOTED — уже после следующего отказа.
+        write(1, "c", 45_000_000, 45_100_000),
+    ];
+    let missed = of("", event("r1", 5_000_000, "missed", json!({"first": 9})));
+    let events = [
+        event("r1", 3_000_000, "window_opened", json!({"kind": "GENERATION"})),
+        missed,
+        event("r1", 8_000_000, "epoch", json!({"base": true})),
+        step(2, "VERDICT", 22_000_000),
+        step(2, "PROMOTED", 24_000_000),
+        step(3, "VERDICT", 32_000_000),
+        step(3, "FENCED", 33_000_000),
+    ];
+    let faults = [fault("reboot", 20_000_000), fault("vmm", 30_000_000), fault("reboot", 40_000_000)];
+    let files = machine(&events, &faults, &history, load(&[(1, "plain", None)], 0));
+    let (code, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!((code, &report["losses"]["outside"], &report["losses"]["in_window"]), (1, &json!(1), &json!(0)));
+    for line in [
+        "закрыто первой базовой точкой после него (13000000)",
+        "не вошёл в «всего»: reboot (папка 1, 20000000): клиент не получил ответа",
+        "не вошёл в «всего»: vmm (папка 1, 30000000): не дошёл до PROMOTED",
+        "redis/plain: без ответа после PROMOTED 1 раз",
+    ] {
+        assert!(text.contains(line), "нет «{line}» в\n{text}");
+    }
+}
+
+/// Новый запуск контроллера продолжил failover с тем же term и повторил шаг.
+#[test]
+fn a_failover_resumed_by_a_new_run_is_one() {
+    let dir = Dir::new("resumed");
+    let history = [write(1, "a", 1_000_000, 1_100_000), write(1, "b", 30_000_000, 30_100_000)];
+    let resumed = |name: &str, time| event("r2", time, "failover", json!({"step": name, "term": 2}));
+    let events = [
+        step(2, "VERDICT", 22_000_000),
+        step(2, "FENCED", 23_000_000),
+        resumed("FENCED", 26_000_000),
+        resumed("DISKS", 27_000_000),
+        resumed("PROMOTED", 28_000_000),
+    ];
+    let files = machine(&events, &[fault("reboot", 20_000_000)], &history, load(&[(1, "plain", None)], 0));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, _) = written.unwrap();
+    assert_eq!((&report["spontaneous"], &report["unfinished"]), (&json!([]), &json!(0)));
+    let stage = |name: &str| report["rto"].as_array().unwrap().iter().find(|r| r["stage"] == name).unwrap().clone();
+    assert_eq!((&stage("диски")["p50_us"], &stage("всего")["n"]), (&json!(4_000_000), &json!(1)));
 }
