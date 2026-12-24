@@ -64,6 +64,15 @@ impl Attached {
         }
     }
 
+    /// Ждёт, пока хост не отдаст поток в `Door`: `Attach` доходит до контроллера раньше, чем ответ на него — до хоста.
+    /// Первый heartbeat уходит вместе с запросом, а второй — уже после того, как поток отдан.
+    async fn opened(&mut self) {
+        for _ in 0..2 {
+            let said = self.said().await;
+            assert!(matches!(said, Said::Heartbeat(_)), "до команд пришло {said:?}");
+        }
+    }
+
     /// Следующий `OutputDirty`, мимо heartbeat.
     async fn dirty(&mut self) -> OutputDirty {
         loop {
@@ -382,6 +391,7 @@ async fn dirty_reaches_the_controller_only_under_the_name_who_is_gave() {
     let neighbour = stand.addressed_machine("worker-1", "127.0.0.3").await;
     stand.addressed_machine("worker-2", "127.0.0.4").await;
     let mut link = stand.controller.attached().await;
+    link.opened().await;
 
     stand.dirty("127.0.0.2", 7).await.expect("своя машина");
     let said = link.dirty().await;
@@ -408,7 +418,8 @@ async fn dirty_reaches_the_controller_only_under_the_name_who_is_gave() {
 async fn dirty_is_refused_while_there_is_no_stream() {
     let mut stand = Stand::new().await;
     let machine = stand.addressed_machine("worker-1", "127.0.0.2").await;
-    let link = stand.controller.attached().await;
+    let mut link = stand.controller.attached().await;
+    link.opened().await;
     stand.dirty("127.0.0.2", 1).await.expect("поток есть");
 
     let at = stand.controller.at;
