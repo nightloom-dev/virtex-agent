@@ -184,12 +184,17 @@ power_on() {
     local node=$1 dir=$LAB/$1 mode
     alive "$node" && return
     mode=$(accel)
+    # Не -daemonize: он закрывает stderr, и причина внезапной смерти QEMU пропадает.
     # shellcheck disable=SC2086 # слова ускорителя
-    qemu-system-x86_64 $mode -machine q35 -smp "${LAB_CPUS:-2}" -m "$(memory "$node")" -display none -daemonize \
-        -pidfile "$dir/pid" -serial "file:$dir/console.log" \
+    setsid qemu-system-x86_64 $mode -machine q35 -smp "${LAB_CPUS:-2}" -m "$(memory "$node")" -display none \
+        -serial "file:$dir/console.log" \
         -drive "file=$dir/disk.qcow2,if=virtio,discard=unmap" -drive "file=$dir/seed.iso,if=virtio,format=raw,readonly=on" \
         -netdev "tap,id=lan,ifname=$(tap "$node"),script=no,downscript=no" \
-        -device "virtio-net-pci,netdev=lan,mac=$(mac "$node")" -device virtio-rng-pci
+        -device "virtio-net-pci,netdev=lan,mac=$(mac "$node")" -device virtio-rng-pci \
+        </dev/null >"$dir/qemu.log" 2>&1 &
+    echo $! >"$dir/pid"
+    sleep 1
+    alive "$node" || die "$node: QEMU не запустился: $(tail -n 3 "$dir/qemu.log")"
 }
 
 power_off() {
@@ -300,7 +305,7 @@ cmd_env() {
 wipe() {
     local node file
     for node in control worker1 worker2; do
-        for file in disk.qcow2 disk.qcow2.part seed.iso user-data meta-data network-config console.log; do
+        for file in disk.qcow2 disk.qcow2.part seed.iso user-data meta-data network-config console.log qemu.log; do
             rm -f "${LAB:?}/${node:?}/${file:?}"
         done
         rmdir "${LAB:?}/${node:?}" 2>/dev/null || true
