@@ -110,12 +110,14 @@ impl Fleet {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
         let standby = standby.to_owned();
-        // Журнал раньше приёма: после записи о FENCING исполнитель уже ничего не разберёт.
+        // Сначала приём, потом журнал: приём закрывается после записи о FENCING, и закрытый значит, что она уже видна.
+        // Наоборот исполнитель успеет закончить между чтениями, и защита заведётся заново.
+        let open = units.get(machine).filter(|unit| !unit.inbox.is_closed());
         let fenced = self.common.journal.unit(machine).filter(|unit| unit.state() == proto::State::Fencing);
         if let Some(unit) = fenced {
             let refusal = || Status::failed_precondition("машина в FENCING: резервный воркер уже не сменить");
             let _ = reply.try_send(if unit.standby == standby { Ok(()) } else { Err(refusal()) });
-        } else if let Some(unit) = units.get(machine).filter(|unit| !unit.inbox.is_closed()) {
+        } else if let Some(unit) = open {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
         } else {
