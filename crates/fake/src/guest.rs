@@ -29,7 +29,11 @@ const INIT_WAITS: Duration = Duration::from_secs(5);
 pub(crate) struct Memory {
     /// Всё, что приложение выдавало наружу, выпущено оно или ещё удержано.
     pub(crate) written: Vec<String>,
+    /// Ядро создаёт его при первом чтении; живёт, пока жива память машины.
+    boot_id: Option<String>,
     agent: Option<Agent>,
+    /// Агент уже слушает сокет.
+    listens: bool,
 }
 
 #[derive(Clone, Default)]
@@ -161,29 +165,30 @@ impl State {
     pub(crate) fn run_agent(&mut self, id: &str) -> bool {
         let wanted = self.guest_service(id).is_some();
         let fresh = wanted && self.memory.get(id).is_some_and(|memory| memory.agent.is_none());
-        let agent = fresh.then(|| Agent { boot_id: self.new_id("boot"), run: self.new_id("run"), ..Agent::default() });
+        let ids = fresh.then(|| (self.new_id("boot"), self.new_id("run")));
         if let Some(memory) = self.memory.get_mut(id) {
             if !wanted {
-                memory.agent = None;
-            } else if agent.is_some() {
-                memory.agent = agent;
+                (memory.agent, memory.listens) = (None, false);
+            } else if let Some((boot, run)) = ids {
+                let boot_id = memory.boot_id.get_or_insert(boot).clone();
+                memory.agent = Some(Agent { boot_id, run, ..Agent::default() });
             }
         }
         fresh
     }
 
-    /// Машина запустилась: из памяти точки или с нуля. Отвечает, что сказать агенту.
-    pub(crate) fn boot(&mut self, id: &str) -> Option<Told> {
+    /// Машина запустилась: из памяти точки или с нуля. `Some`, если есть агент; `true` — init зовёт у него хук:
+    /// он из точки и уже слушал. Иначе — `Configure`.
+    pub(crate) fn boot(&mut self, id: &str) -> Option<bool> {
         let restored = self.memory.contains_key(id);
         self.memory.entry(id.to_owned()).or_default();
         let fresh = self.run_agent(id);
-        let service = self.guest_service(id)?;
-        Some(if restored && !fresh {
-            let moment = init::Hook::AfterStartFromPoint.into();
-            (HOOK, init::HookRequest { moment }.encode_to_vec())
-        } else {
-            configure(id, service, init::Why::Started)
-        })
+        self.guest_service(id)?;
+        Some(restored && !fresh && self.memory.get(id).is_some_and(|memory| memory.listens))
+    }
+
+    pub(crate) fn listens(&self, id: &str) -> bool {
+        self.memory.get(id).is_some_and(|memory| memory.listens)
     }
 
     /// Снимает память машины в точку, если этого ещё не сделано.
@@ -225,10 +230,14 @@ impl World {
             let mut state = self.lock();
             state.running(id)?;
             let inside = state.machines.get(id).and_then(|machine| machine.inside.as_ref());
-            if !inside.is_some_and(|inside| inside.services.iter().any(|used| used.service == service)) {
+            let inside = inside.ok_or_else(|| refusal::no_init(id))?;
+            if !inside.services.iter().any(|used| used.service == service) {
                 return Err(refusal::no_service(service));
             }
             if service != GUEST_SERVICE {
+                return Err(refusal::nothing_listens());
+            }
+            if !state.memory.get(id).is_some_and(|memory| memory.listens) {
                 return Err(refusal::nothing_listens());
             }
             match state.agent_socket.clone() {
@@ -242,6 +251,31 @@ impl World {
             }
         };
         over_socket(&socket, method, said).await
+    }
+
+    /// init здоровается с агентом: новый слушает только через `Delays::guest`, поднятый из точки — сразу. `Configure`
+    /// несёт конфиг на тот момент, когда агент начал слушать.
+    pub(crate) fn greet(self: &Arc<Self>, state: &State, id: String, hook: bool) {
+        let Some(memory) = state.memory.get(&id) else { return };
+        let Some(run) = memory.agent.as_ref().map(|agent| agent.run.clone()) else { return };
+        let after = if memory.listens { Duration::ZERO } else { state.delays.guest };
+        let world = self.clone();
+        self.later(after, move |state| {
+            let Some(service) = state.guest_service(&id) else { return };
+            let told = if hook {
+                let moment = init::Hook::AfterStartFromPoint.into();
+                (HOOK, init::HookRequest { moment }.encode_to_vec())
+            } else {
+                configure(&id, service, init::Why::Started)
+            };
+            // Агента за это время могли перезапустить: у нового свой срок.
+            let memory = state.memory.get_mut(&id);
+            let Some(memory) = memory.filter(|m| m.agent.as_ref().is_some_and(|agent| agent.run == run)) else {
+                return;
+            };
+            memory.listens = true;
+            tokio::spawn(world.tell(id, told));
+        });
     }
 
     /// Слово init агенту. Не ответил или отказал — virtax идёт дальше без него.

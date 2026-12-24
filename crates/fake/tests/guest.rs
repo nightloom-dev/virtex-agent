@@ -8,7 +8,7 @@ use contracts::lazarus::{
 };
 use contracts::virtax_init::{self as init, guest_server};
 use contracts::{GUEST_SERVICE, GuardCall, lazarus as l};
-use lazarus_fake_virtax::{Fake, NETWORK};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use prost::Message;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
@@ -23,6 +23,7 @@ use virtax_cluster_proto::{
 };
 
 const WITHIN: Duration = Duration::from_secs(20);
+const HOUR: Duration = Duration::from_secs(3600);
 
 fn path(fake: &Fake, name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("fake-{}-{}-{name}.sock", std::process::id(), fake.ip()));
@@ -51,14 +52,36 @@ async fn machine(client: &Client) -> (MachineId, String) {
 async fn guarded(client: &Client) -> (MachineId, String) {
     let (id, address) = machine(client).await;
     client.machine(&id).add_service(UsesService::new(GUEST_SERVICE)).await.expect("сервис");
+    listening(client, &id).await;
     (id, address)
+}
+
+/// Ждёт агента, как его ждёт контроллер: сервис стартует не сразу.
+async fn listening(client: &Client, id: &MachineId) {
+    let up = async {
+        while let Err(refused) = ask(client, id, StatusRequest {}).await {
+            assert!(matches!(refused, Error::Missing(Missing::NothingListens)), "{refused:?}");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(WITHIN, up).await.expect("агент");
+}
+
+/// Проматывает часы: всё, что отложено не дольше, случается.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
 }
 
 async fn worker(fake: &Fake, name: &str) -> HostedClient<tonic::transport::Channel> {
     let socket = path(fake, name);
     fake.serve_worker(name, &socket).expect("сокет воркера");
     let endpoint = Endpoint::from_shared(format!("unix://{}", socket.display())).expect("путь");
-    HostedClient::new(endpoint.connect().await.expect("соединение"))
+    let channel = endpoint.connect().await.expect("соединение");
+    // Соединение уже есть: файл сокета больше не нужен.
+    std::fs::remove_file(socket).expect("уборка");
+    HostedClient::new(channel)
 }
 
 async fn hosted_call(
@@ -241,11 +264,16 @@ async fn a_real_agent_is_configured_hooked_and_asked() {
     let mut next = async || tokio::time::timeout(WITHIN, heard.recv()).await.expect("вовремя").expect("агент");
 
     let (id, address) = machine(&client).await;
-    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("раз")).await.expect("сервис");
+    // Конфиг сменился, пока агент не слушал: первым словом он получает уже новый.
+    fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("ноль")).await.expect("сервис");
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("раз")).await.expect("конфиг");
+    pass(HOUR).await;
     assert_eq!(next().await, format!("configure {id} раз 0"));
     client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("два")).await.expect("конфиг");
     assert_eq!(next().await, format!("configure {id} два 1"));
 
+    listening(&client, &id).await;
     assert_eq!(status(&client, &id).await.term, 42);
     let mut host = worker(&fake, "worker-1").await;
     let refused = hosted_call(&mut host, &id, SealRequest::METHOD, Vec::new()).await.expect_err("отказ агента");
@@ -255,6 +283,7 @@ async fn a_real_agent_is_configured_hooked_and_asked() {
     let point = client.machine(&id).capture().wait().await.expect("точка");
     restore(&client, &point.id, &id, &address).await;
     assert_eq!(next().await, "hook 1");
+    std::fs::remove_file(socket).expect("уборка");
 }
 
 #[tokio::test]
@@ -277,4 +306,77 @@ async fn the_binary_serves_the_api_and_the_worker_sockets() {
     tokio::net::UnixStream::connect(dir.join("worker-2.sock")).await.expect("сокет воркера");
     child.kill().await.expect("остановка");
     std::fs::remove_dir_all(dir).expect("уборка");
+}
+
+#[tokio::test]
+async fn the_guest_keeps_the_guard_rules() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    let mut host = worker(&fake, "worker-1").await;
+    let code = |refused: Result<Vec<u8>, Status>| refused.map_err(|status| status.code());
+    let mut call = async |method: &str, said: Vec<u8>| code(hosted_call(&mut host, &id, method, said).await);
+    fake.packet(id.as_ref(), "a").expect("пакет");
+    let sealed = seal(&client, &id, 5).await;
+    // Повтор Seal границу не двигает.
+    fake.packet(id.as_ref(), "b").expect("пакет");
+    assert_eq!(seal(&client, &id, 5).await.held, 1);
+    let behind = SealRequest { term: 1, epoch: 4 }.encode_to_vec();
+    assert_eq!(call(SealRequest::METHOD, behind).await, Err(Code::FailedPrecondition));
+    let release = |term, epoch| ReleaseRequest { term, epoch, run: sealed.run.clone() }.encode_to_vec();
+    assert_eq!(call(ReleaseRequest::METHOD, release(1, 6)).await, Err(Code::FailedPrecondition));
+    assert_eq!(call(ReleaseRequest::METHOD, release(2, 5)).await, Err(Code::FailedPrecondition));
+    let promote = PromoteRequest { term: 3, epoch: 5 };
+    assert_eq!(ask(&client, &id, promote).await.expect("Promote").released, 1);
+    assert_eq!(ask(&client, &id, promote).await.expect("повтор").released, 0);
+    assert_eq!(call(ReleaseRequest::METHOD, release(1, 5)).await, Err(Code::Aborted));
+    assert_eq!(fake.sent(id.as_ref()), ["a"]);
+    let after = status(&client, &id).await;
+    assert_eq!((after.term, after.unsealed_packets), (3, 1));
+}
+
+#[tokio::test]
+async fn a_restarted_agent_forgets_epochs_but_not_the_boot() {
+    let (_fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    let sealed = seal(&client, &id, 3).await;
+    client.machine(&id).remove_service(GUEST_SERVICE).await.expect("снять");
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE)).await.expect("вернуть");
+    listening(&client, &id).await;
+    let after = status(&client, &id).await;
+    assert_eq!((after.sealed, &after.boot_id), (0, &sealed.boot_id));
+    assert_ne!(seal(&client, &id, 4).await.run, sealed.run);
+}
+
+#[tokio::test]
+async fn the_snapshot_is_taken_after_the_answer_and_the_agent_starts_after_the_service() {
+    let (fake, client) = start().await;
+    let (id, address) = machine(&client).await;
+    fake.set_delays(Delays { guest: HOUR, taken: HOUR, ..Delays::default() });
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE)).await.expect("сервис");
+    let early = ask(&client, &id, StatusRequest {}).await;
+    assert!(matches!(early, Err(Error::Missing(Missing::NothingListens))), "{early:?}");
+    pass(HOUR).await;
+    listening(&client, &id).await;
+
+    let point = client.machine(&id).capture().await.expect("снимок принят");
+    fake.packet(id.as_ref(), "до снимка").expect("пакет");
+    pass(HOUR).await;
+    client.point(&point.id).ready().await.expect("точка");
+    fake.packet(id.as_ref(), "после").expect("пакет");
+    let new = restore(&client, &point.id, &id, &address).await;
+    assert!(fake.written(id.as_ref()).is_empty());
+    assert_eq!(fake.written(new.as_ref()), ["до снимка"]);
+
+    client.machine(&new).stop().force().wait().await.expect("остановка");
+    let stopped = ask(&client, &new, StatusRequest {}).await;
+    assert!(matches!(stopped, Err(Error::Conflict(virtax::Conflict::WrongPhase { .. }))), "{stopped:?}");
+    // Память стирает сама остановка: машина ещё не удалена.
+    assert!(fake.written(new.as_ref()).is_empty());
+    let boot = client.disks().from_image("library/debian:13").wait().await.expect("диск");
+    let Arrival::Arrived(efi) = client.machines().create_efi(&boot.id, Size::default()).wait().await.expect("efi")
+    else {
+        panic!("не дошла")
+    };
+    let refused = ask(&client, &efi.id, StatusRequest {}).await;
+    assert!(matches!(refused, Err(Error::Conflict(virtax::Conflict::NoInit { .. }))), "{refused:?}");
 }

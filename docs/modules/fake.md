@@ -20,7 +20,8 @@
   тот же сигнал без ожидания. Мир новой подделки пуст.
 - `Fake::set_delays(Delays{..})` — действует на следующие вызовы; по умолчанию каждая задержка 20 мс: `taken` (от ответа
   `Capture` до снимка), `ready` (от снимка до `Ready`), `empty`, `image` и `copy` (до `Ready` пустого диска, диска из
-  образа и копии), `stop` и `start` (до фазы `stopped` после `Stop` и `running` после `Create`).
+  образа и копии), `stop` и `start` (до фазы `stopped` после `Stop` и `running` после `Create`), `guest` (от запуска
+  guest-сервиса до того, как он слушает; `Inside/Services` этого не ждёт).
 - `NETWORK` — единственная сеть (`default`), `WORKERS` — `worker-1`, `worker-2`.
 
 - `Fake::serve_worker(worker, путь)` — unix-сокет воркера `virtax.cluster.Hosted` (`WhoIs`, `Call`).
@@ -39,7 +40,7 @@
   `Inside/Services`, `Inside/Call`.
 - Гость — только `lazarus-guest`. Его запускает сервис в списке работающей машины; init зовёт `Configure`, а после старта из
   точки — `Hook{AFTER_START_FROM_POINT}`. Без сокета это гость в памяти: правила `Guard` по
-  `guard-guest-host-ctrl.proto`, свой `boot_id`. Память снимается через `taken` после `Capture`, стирается остановкой;
+  `guard-guest-host-ctrl.proto`; `boot_id` живёт вместе с памятью машины, `run` — вместе с агентом. Память снимается через `taken` после `Capture`, стирается остановкой;
   у настоящего агента её не снимают. `Door.Dirty` гость в памяти не зовёт, хука `BEFORE_CAPTURE` нет.
 - `Disk`: `FromImage`, `Create`, `Copy`, `Get`, `Ready`, `Remove`. `Point`: `Get`, `List`, `Ready`, `Update`, `Pin`, `Unpin`,
   `Remove`.
@@ -49,6 +50,9 @@
   `running` — позже, своим событием; `Capture` отвечает сразу неготовой точкой; снимок приходит с `DiskCreated` своих дисков одним номером, удаление точки — с
   `DiskRemoved`; карту сети точки `Create` требует явно (`Mismatch`), и это проверяется раньше занятого адреса.
 - Остальное отвечает `Unimplemented`. Пределы имён, меток и правил egress и диапазон адресов не проверяются.
+
+Отказы по источникам: `NoSuchCaller` у `WhoIs` и `Call` — `hosted.proto` из `virtax-cluster-proto`; у вызова гостя
+неработающей машины `WrongPhase`, у `efi`-машины `NoInit` — отказы машины из SDK (`machines.rs`, `exec` и `call`).
 
 ## Зависит от
 
@@ -82,8 +86,10 @@
 - `Pin` проваленной точки — `PointFailed` (в npm `NotReady`).
 - Машину, которая ещё не запустилась, можно остановить (тогда не запустится) и удалить.
 - `Events` без `follow` следит дальше; без `after` отдаёт только новые.
-- `Hosted`: отказы `WhoIs` и `Call` — `NoSuchCaller`, `NotFound`; `WhoIs` фазу машины не смотрит. В вызове ровно одно
+- `Hosted`: код gRPC у отказа `NoSuchCaller` — `NotFound`; `WhoIs` фазу машины не смотрит. В вызове ровно одно
   сообщение.
-- Вызов гостя неработающей машины — `WrongPhase`; чужой guest-сервис или молчащий сокет — `NothingListens`.
-- Новый `Configure` (`why = 1`) — только когда сменился конфиг; снятый с машины сервис забывает эпохи и удержанное.
+- Чужой guest-сервис, молчащий сокет и ещё не слушающий агент — `NothingListens`.
+- Сколько сервис стартует в работающей машине (`Delays::guest`); агент из памяти точки слушает сразу.
+- Новый `Configure` (`why = 1`) — только когда сменился конфиг у слушающего агента; снятый с машины сервис забывает эпохи и
+  удержанное, `boot_id` остаётся.
 - Неизвестный `on` у `Create` и имя гостевого сервиса принимаются как есть.

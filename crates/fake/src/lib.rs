@@ -56,12 +56,23 @@ pub struct Delays {
     pub stop: Duration,
     /// От ответа `Create` до фазы `running`.
     pub start: Duration,
+    /// От запуска guest-сервиса до того, как он слушает сокет.
+    pub guest: Duration,
 }
 
 impl Default for Delays {
     fn default() -> Self {
         let small = Duration::from_millis(20);
-        Self { taken: small, ready: small, empty: small, image: small, copy: small, stop: small, start: small }
+        Self {
+            taken: small,
+            ready: small,
+            empty: small,
+            image: small,
+            copy: small,
+            stop: small,
+            start: small,
+            guest: small,
+        }
     }
 }
 

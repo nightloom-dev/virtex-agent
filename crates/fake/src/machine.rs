@@ -10,7 +10,7 @@ use virtax_control_api::inside::{self, ServicesRequest, inside_server::Inside};
 use virtax_control_api::machine::{self as api, machine_server::Machine};
 use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_ready, start::From};
 
-use crate::guest::{Told, configure};
+use crate::guest::configure;
 use crate::{Api, NETWORK, State, WORKERS, describe, hosted, matches, now, refusal};
 
 const STOPPED: &str = "its machine stopped before the point's state was kept";
@@ -165,8 +165,8 @@ impl State {
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
 
-    /// Машина доходит до того, чего от неё хотят, если её за это время не удалили. Отвечает, что сказать агенту.
-    fn arrive(&mut self, id: &str) -> Option<Told> {
+    /// Машина доходит до того, чего от неё хотят, если её за это время не удалили. Ответ — как у `boot`.
+    fn arrive(&mut self, id: &str) -> Option<bool> {
         let machine = self.machines.get_mut(id).filter(|m| m.phase != m.wanted)?;
         let (from, to) = (machine.phase, machine.wanted);
         machine.phase = to;
@@ -240,8 +240,8 @@ impl Machine for Api {
         let id = machine.id.clone();
         let world = self.0.clone();
         self.0.later(delay, move |state| {
-            if let Some(told) = state.arrive(&id) {
-                tokio::spawn(world.tell(id, told));
+            if let Some(hook) = state.arrive(&id) {
+                world.greet(state, id, hook);
             }
         });
         Ok(Response::new(machine))
@@ -287,7 +287,9 @@ impl Machine for Api {
         let wanted = self.0.change(|state| state.stop(&request.into_inner().machine))?;
         let id = wanted.machine.clone();
         // Остановившейся машине говорить нечего.
-        self.0.later(delay, move |state| drop(state.arrive(&id)));
+        self.0.later(delay, move |state| {
+            let _ = state.arrive(&id);
+        });
         Ok(Response::new(wanted))
     }
 
@@ -322,25 +324,26 @@ impl Machine for Api {
 impl Inside for Api {
     async fn services(&self, request: Request<ServicesRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        let (machine, told) = self.0.change(|state| {
+        let machine = self.0.change(|state| {
             let machine = state.machine(&request.machine)?;
             let inside = machine.inside.as_mut().ok_or_else(|| refusal::no_init(&request.machine))?;
             let before = std::mem::replace(&mut inside.services, request.services);
             let machine = machine.clone();
-            let fresh = state.run_agent(&machine.id);
-            let services = machine.inside.iter().flat_map(|inside| &inside.services);
-            let told = services
-                .filter(|used| used.service == contracts::GUEST_SERVICE && state.memory.contains_key(&machine.id))
-                .find(|used| fresh || !before.contains(used))
-                .map(|used| {
-                    let why = if fresh { Why::Started } else { Why::ConfigChanged };
-                    configure(&machine.id, used, why)
-                });
-            Ok::<_, Status>((machine, told))
+            // Ответа агента `Services` не ждёт.
+            if state.run_agent(&machine.id) {
+                self.0.greet(state, machine.id.clone(), false);
+            } else if state.listens(&machine.id) {
+                let services = machine.inside.iter().flat_map(|inside| &inside.services);
+                let changed = services
+                    .filter(|used| used.service == contracts::GUEST_SERVICE)
+                    .find(|used| !before.contains(used));
+                if let Some(used) = changed {
+                    let told = configure(&machine.id, used, Why::ConfigChanged);
+                    tokio::spawn(self.0.clone().tell(machine.id.clone(), told));
+                }
+            }
+            Ok::<_, Status>(machine)
         })?;
-        if let Some(told) = told {
-            self.0.clone().tell(machine.id.clone(), told).await;
-        }
         Ok(Response::new(machine))
     }
 
