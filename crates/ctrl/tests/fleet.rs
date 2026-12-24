@@ -67,8 +67,8 @@ struct Wrapped {
     deaf: Arc<AtomicBool>,
     /// Эту машину остановить, когда подготовка читает её точки: саму машину она уже прочитала.
     stops: Arc<Mutex<Option<(Client, String)>>>,
-    /// Следующее удаление точки не кончается.
-    stalls: Arc<AtomicBool>,
+    /// Чтения точек этой машины не кончаются; второе — было ли уже такое.
+    stalls: Arc<Mutex<(Option<String>, bool)>>,
     /// Следующее чтение узлов столько ждёт.
     slow_nodes: Arc<Mutex<Option<Duration>>>,
     /// Следующее чтение этой машины ждёт сигнала.
@@ -103,6 +103,15 @@ impl Cloud for Wrapped {
     }
 
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
+        let stalled = {
+            let mut stalls = self.stalls.lock().unwrap();
+            let stalled = stalls.0.as_deref() == Some(machine);
+            stalls.1 |= stalled;
+            stalled
+        };
+        if stalled {
+            std::future::pending::<()>().await;
+        }
         let stops = self.stops.lock().unwrap().take_if(|(_, stopped)| stopped == machine);
         if let Some((client, stopped)) = stops {
             client.machine(stopped.as_str()).stop().force().wait().await.expect("остановка");
@@ -127,9 +136,6 @@ impl Cloud for Wrapped {
     }
 
     async fn remove_point(&self, point: &str) -> Result<(), Failure> {
-        if self.stalls.swap(false, Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
         self.real.remove_point(point).await
     }
 
@@ -1876,16 +1882,18 @@ async fn protection_of_a_raised_machine_ends_with_nothing_left_of_the_old_one() 
     let mut rig = rig(settings()).await;
     let (unit, _hosts, _port) = served(&mut rig).await;
     let old = rig.record(&unit).await;
-    rig.cloud.stalls.store(true, Ordering::SeqCst);
+    // Уборка старой машины виснет на чтении её точек.
+    rig.cloud.stalls.lock().unwrap().0 = Some(unit.clone());
     rig.stop(&unit).await;
     rig.failed_over(&unit).await;
     tokio::time::timeout(WITHIN, async {
-        while rig.cloud.stalls.load(Ordering::SeqCst) {
+        while !rig.cloud.stalls.lock().unwrap().1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("уборка старой машины начата");
+    rig.cloud.stalls.lock().unwrap().0 = None;
     let new = rig.unit().machine;
     let labels = rig.record(&new).await.labels;
     rig.switch_off(&new).await;
