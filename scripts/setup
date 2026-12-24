@@ -1,9 +1,9 @@
 #!/bin/sh
 # Tools a cloud VM does not have: bd (tasks) and gitleaks (secrets in commits) → ~/.local/bin, versions and sha256 pinned;
-# ip and shellcheck from apt. Idempotent: the SessionStart hook runs it; pasted into the Setup script of the cloud
+# the rest from apt. Idempotent: the SessionStart hook runs it; pasted into the Setup script of the cloud
 # environment it gets cached. Never fails: a Setup script with a non-zero exit may keep the session from starting.
 bin="$HOME/.local/bin"
-PATH="$bin:$PATH"
+PATH="$bin:$PATH:/usr/sbin"
 
 get() { # name url sha256
   command -v "$1" >/dev/null && { echo "ok $1"; return; }
@@ -31,16 +31,16 @@ Linux-x86_64)
   done
   ;;
 esac
-# apt packages: the guest tests call ip, scripts/verify calls shellcheck
+# apt, command:package: the guest tests call ip, scripts/verify calls shellcheck, the bench tests run sshd and vim
+tools="ip:iproute2 shellcheck:shellcheck sshd:openssh-server ssh-keygen:openssh-client vim:vim"
 apt=
-command -v ip >/dev/null || apt="iproute2"
-command -v shellcheck >/dev/null || apt="$apt shellcheck"
+for t in $tools; do command -v "${t%:*}" >/dev/null || apt="$apt ${t#*:}"; done
 if [ -n "$apt" ] && command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
   # a third-party source that is out of reach fails update, though the lists needed here have arrived
   # shellcheck disable=SC2086 # a list of packages
   { timeout 120 apt-get -qq update; DEBIAN_FRONTEND=noninteractive timeout 150 apt-get -qq install -y --no-install-recommends $apt; } >/dev/null 2>&1
 fi
-for t in ip:iproute2 shellcheck:shellcheck; do
+for t in $tools; do
   command -v "${t%:*}" >/dev/null && echo "ok ${t%:*}" || echo "⚠ ${t%:*} не установлен: apt-get install ${t#*:}"
 done
 # the image has rustc and cargo, clippy may be missing
