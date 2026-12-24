@@ -474,7 +474,7 @@ fn a_read_before_the_base_point_pins_the_value_too() {
 /// ни шли.
 #[test]
 fn the_strictest_of_the_windows_around_a_fault_judges() {
-    let h = seq(vec![w("1"), Op::Read(None)]);
+    let h = [rec(w("1"), 101, 105, Outcome::Ok), rec(r(""), 301, 305, Outcome::Ok)];
     let (full, generation) = (
         Window { from_us: 0, to_us: None, keeps: Keeps::Nothing },
         Window { from_us: 0, to_us: None, keeps: Keeps::Until(400) },
