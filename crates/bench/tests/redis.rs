@@ -2,9 +2,10 @@
 //! остановка по сигналу. Времена настоящие: ждём чужой процесс, фейковым часам тут нечего двигать.
 
 use std::io::Read as _;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -20,9 +21,11 @@ fn within(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// Слушателя уже нет, когда функция вернулась: порт свободен для redis-server.
+/// Свой порт на каждый вызов, вне диапазона, из которого порты раздаёт ядро. Взять порт у ядра и закрыть слушателя мало:
+/// процесс, который в этот миг порождает соседний тест, держит копию слушателя до exec, и порт ещё отвечает.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    u16::try_from(10_000 + std::process::id() * 16 % 20_000).unwrap() + NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// redis-server без записи на диск; убивается при выходе из теста.
