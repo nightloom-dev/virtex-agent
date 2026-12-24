@@ -6,7 +6,6 @@
 PATH=$PATH:$ROOT/target/release # lazarus и lazarus-bench: cargo build --release
 DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml
 : "${E2E_MEMORY:=512M}"
-: "${E2E_CPUS:=1}"
 : "${E2E_WAIT_S:=300}"  # срок любого ожидания
 : "${E2E_QUIET_S:=5}"   # столько без новых эпох — машина замолчала
 : "${E2E_SETTLE_S:=2}"  # столько даём уже начатому Release, прежде чем трогать агента
@@ -33,7 +32,7 @@ machine_up() {
     net=$(net_create)
     template=$(disk_template)
     disk=$(disk_copy "$template")
-    out=$(make machine create "$disk" --name lazarus-e2e --on "$PLACE" --cpus "$E2E_CPUS" --memory "$E2E_MEMORY" \
+    out=$(make machine create "$disk" --name lazarus-e2e --on "$PLACE" --cpus 1 --memory "$E2E_MEMORY" \
         --net "eth0=$net" --egress eth0=none \
         --service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}" \
         --command redis-server --wait "${MADE[@]}" -- --save '' --appendonly no --protected-mode no)
