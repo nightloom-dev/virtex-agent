@@ -139,6 +139,16 @@ why() {
 # result_cleanup ФУНКЦИЯ — вызвать при выходе, до итога (убрать машины опыта и т. п.).
 result_cleanup() { CLEANUPS+=("$1"); }
 
+# Строки в файл результата: текст, строка таблицы, её шапка, вывод команды.
+say() { printf '%s\n' "$*" >>"$RESULT"; }
+row() {
+    local cell line='|'
+    for cell; do line+=" $cell |"; done
+    say "$line"
+}
+head_row() { say ""; row "$@"; row "${@//*/---}"; }
+block() { say '```'; say "$1"; say '```'; }
+
 result_finish() {
     local code=$? cleanup rc failed
     trap - ERR
