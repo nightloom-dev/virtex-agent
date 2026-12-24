@@ -473,8 +473,9 @@ def worker_pack(t, note=None):
         out.append(f"`{module}`: пути {' '.join(paths)}" if paths
                    else f"`{module}` нет в MODULES — остановись и создай задачу decision для лида.")
         if full:
-            out.append(clip(read(DOCS / "modules" / f"{module}.md") or f"(нет docs/modules/{module}.md)", 12000,
-                            f"docs/modules/{module}.md"))
+            pages = [DOCS / "modules" / f"{module}.md", *sorted((DOCS / "modules").glob(f"{module}-*.md"))]
+            for page in (p.relative_to(ROOT) for p in pages):
+                out.append(clip(read(ROOT / page) or f"(нет {page})", 12000, str(page)))
     else:
         out.append("У задачи нет метки module:<имя> — это не задача воркера.")
 
