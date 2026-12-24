@@ -106,7 +106,7 @@ pub trait Cloud: Inside {
     async fn remove_point(&self, point: &str) -> Result<(), Failure>;
     /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
     async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
-    /// Машины под защитой: те, что помечены [`Cloud::set_standby`].
+    /// Машины под защитой, помеченные [`Cloud::set_standby`], и те, где защиту кончил человек (ADR-0021).
     async fn protected(&self) -> Result<Vec<Machine>, Failure>;
     /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются.
     async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure>;
@@ -196,7 +196,7 @@ impl Cloud for Virtax {
 
     async fn protected(&self) -> Result<Vec<Machine>, Failure> {
         let mut machines = self.client.machines().list().await?;
-        machines.retain(|machine| machine.labels.contains_key(STANDBY));
+        machines.retain(|machine| machine.labels.contains_key(STANDBY) || unprotected(Some(machine)).is_some());
         Ok(machines)
     }
 

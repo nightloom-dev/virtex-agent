@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{self, Cloud, CloudEvent, Node, STANDBY};
+use crate::cloud::{self, Cloud, CloudEvent, Mark, Node, STANDBY};
 use crate::failover;
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
@@ -156,6 +156,8 @@ fn begin(
     standby: String,
     reply: Option<Reply>,
 ) {
+    // Закончившая запись держит id своей последней машины и перехватила бы события новой.
+    units.retain(|_, unit| !unit.inbox.is_closed());
     let (inbox, received) = mpsc::unbounded_channel();
     let place = Arc::new(Mutex::new(Place { machine: machine.to_owned(), worker: None }));
     units.insert(machine.to_owned(), Unit { inbox, place: place.clone() });
@@ -173,13 +175,13 @@ async fn restore(common: Arc<Common>, units: Units) {
     };
     let mut ended = JoinSet::new();
     for machine in machines {
-        let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
         let id = machine.id.to_string();
-        // Защиту кончили без нас или не доделали: остались только точки. С решением на них failover не окончен.
+        // Защиту кончили без нас или не доделали: остались только точки. Метка `lazarus.standby` могла уже пропасть.
         if cloud::unprotected(Some(&machine)).is_some() {
             ended.spawn(discard_undecided(common.clone(), id));
             continue;
         }
+        let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
         // Сначала журнал, потом приём: помеченная видна в `Status`, чем бы ни кончилась уже идущая подготовка. Знакомую
         // журналу подготовил `protect` оператора.
         let new = common.journal.expect(&id, &machine.name, cloud::term(&machine.labels), &standby);
@@ -199,7 +201,10 @@ async fn discard_undecided(common: Arc<Common>, id: String) {
         }
         tokio::time::sleep(common.settings.machine.retry).await;
     };
-    if points.iter().all(|point| failover::decided(&point.labels).is_none()) {
+    // Метку могли поставить и на машину, которую мы не защищали: там наших точек нет, чужие не трогаем. С решением на
+    // точке failover не окончен.
+    let ours = points.iter().any(|point| Mark::read(&point.labels).is_some());
+    if ours && points.iter().all(|point| failover::decided(&point.labels).is_none()) {
         unit::discard(&common, &[(id, Vec::new())]).await;
     }
 }

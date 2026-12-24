@@ -78,8 +78,8 @@ enum Done {
     Machine(String, Option<Box<virtax::Machine>>),
     Polled(Option<StatusAnswer>),
     Restored(Box<Raised>),
-    /// Точки старых машин удалены.
-    Cleaned,
+    /// Точки и диски этих старых машин удалены.
+    Cleaned(Vec<String>),
     /// Защиту кончили до решения о failover: почему.
     Unprotected(&'static str),
 }
@@ -142,7 +142,7 @@ struct Runner {
     alarms: Alarms,
     /// Идущий failover.
     failover: Option<Arc<Recovery>>,
-    /// Машины прошлых поколений и их диски: удаляются вместе с точками.
+    /// Машины прошлых поколений и их диски, пока не удалены вместе с точками.
     old: Vec<(String, Vec<DiskId>)>,
     term: u64,
     /// `None` — ещё не подготовлена.
@@ -285,7 +285,7 @@ impl Runner {
             Done::Checked(..) | Done::Captured(..) | Done::Machine(..) | Done::Restored(_) if past => {}
             Done::Machine(id, _) if id != self.id => {}
             Done::Polled(_) if past => self.polling = false,
-            Done::Cleaned => {}
+            Done::Cleaned(gone) => self.old.retain(|(id, _)| !gone.contains(id)),
             Done::Unprotected(why) => self.ended = Some(why),
             Done::Restored(raised) => self.restored(*raised),
             // Выпустить что-то после перезагрузки без контроллера может решить только оператор.
@@ -438,14 +438,15 @@ impl Runner {
 
     /// Удаляет все точки и диски старых машин: новая базовая подтверждена, поднимать из них больше нечего.
     fn clean(&mut self) {
-        let old = std::mem::take(&mut self.old);
+        // Из `self.old` они уходят только удалёнными: конец защиты обрывает эту задачу и доделывает сам.
+        let old = self.old.clone();
         if old.is_empty() {
             return;
         }
         let common = self.common.clone();
         self.spawn(async move {
             discard(&common, &old).await;
-            Done::Cleaned
+            Done::Cleaned(old.into_iter().map(|(id, _)| id).collect())
         });
     }
 
