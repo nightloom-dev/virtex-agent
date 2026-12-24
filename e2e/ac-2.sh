@@ -24,7 +24,7 @@ e2e_start ac-2
 machine_up
 wire_start
 protect
-load_start --clients 4
+load_start redis --to "$TARGET" --clients 4
 epoch_reach 5
 lazarus status --json >"$RUN/before.json"
 
