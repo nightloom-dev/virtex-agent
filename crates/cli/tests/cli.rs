@@ -19,6 +19,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
+mod support;
+use support::unit;
+
 const TOKEN: &str = "operator-secret-0123";
 
 #[derive(Default)]
@@ -127,21 +130,6 @@ impl Stand {
 fn said(output: Output) -> (bool, String, String) {
     let text = |bytes| String::from_utf8(bytes).unwrap();
     (output.status.success(), text(output.stdout), text(output.stderr))
-}
-
-fn unit(state: State) -> Unit {
-    Unit {
-        unit: "mch_a".into(),
-        machine: "mch_a".into(),
-        name: "redis".into(),
-        state: state.into(),
-        worker: "worker-1".into(),
-        standby: "worker-2".into(),
-        term: 2,
-        epoch: 40,
-        chain: 7,
-        ..Unit::default()
-    }
 }
 
 fn answer(units: Vec<Unit>) -> Result<UnitsAnswer, Status> {

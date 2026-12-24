@@ -10,21 +10,12 @@ use ratatui::widgets::Paragraph;
 
 use super::*;
 
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
 fn unit(state: State) -> Unit {
     let counters = Counters { epochs: 4, packets_released: 12, windows: 1, window_us: 500_000, ..Counters::default() };
-    Unit {
-        unit: "mch_a".into(),
-        machine: "mch_a".into(),
-        name: "redis".into(),
-        state: state.into(),
-        worker: "worker-1".into(),
-        standby: "worker-2".into(),
-        term: 1,
-        epoch: 4,
-        chain: 23,
-        counters: Some(counters),
-        ..Unit::default()
-    }
+    Unit { term: 1, epoch: 4, chain: 23, counters: Some(counters), ..support::unit(state) }
 }
 
 fn status(unit: Unit) -> UnitsAnswer {
