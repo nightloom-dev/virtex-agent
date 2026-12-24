@@ -9,6 +9,9 @@ use virtax_machine::proto::{self as model, Disk, Point, not_ready};
 
 use crate::{Api, CONTROL, State, WORKERS, describe, matches, now, refusal};
 
+/// `PATH` образа, увиденный на virtax 0.1.18 в эмуляции.
+const IMAGE_PATH: &str = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 impl State {
     fn disk(&self, id: &str) -> Result<&Disk, Status> {
         self.disks.get(id).ok_or_else(|| refusal::no_disk(id))
@@ -18,10 +21,10 @@ impl State {
         self.points.get_mut(id).ok_or_else(|| refusal::no_point(id))
     }
 
-    /// Новый диск, ещё не готовый.
+    /// Новый диск. Готовым появляется только копия.
     fn new_disk(&mut self, mut disk: Disk, described: Option<model::Described>) -> Disk {
         describe(&mut disk.name, &mut disk.labels, &mut disk.tags, described);
-        (disk.id, disk.ready, disk.made) = (self.new_id("dsk"), false, now());
+        (disk.id, disk.made) = (self.new_id("dsk"), now());
         self.disks.insert(disk.id.clone(), disk.clone());
         self.happen(What::DiskCreated(events::DiskCreated { disk: disk.id.clone() }));
         disk
@@ -42,7 +45,7 @@ impl State {
         if !source.ready {
             return Err(refusal::not_ready(not_ready::What::Disk(source.id.clone())));
         }
-        // Имя копии не переходит, метки и теги переходят.
+        // Имя копии не переходит, метки и теги переходят. Готова она сразу, события `DiskReady` о ней нет.
         let copy = Disk { name: String::new(), frozen: false, ..source.clone() };
         Ok(self.new_disk(copy, request.described))
     }
@@ -73,8 +76,7 @@ impl State {
             ..Point::default()
         };
         describe(&mut point.name, &mut point.labels, &mut point.tags, described);
-        let mut happened =
-            vec![What::PointCaptured(events::PointCaptured { point: point.id.clone(), of: point.of.clone() })];
+        let mut happened = Vec::new();
         for device in machine.shape.iter().flat_map(|shape| &shape.devices) {
             let Some(model::device::Kind::Block(block)) = &device.kind else { continue };
             let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
@@ -84,6 +86,8 @@ impl State {
             self.disks.insert(frozen.id.clone(), frozen);
         }
         self.points.insert(point.id.clone(), point.clone());
+        // Диски в коммите раньше точки, и при удалении тоже.
+        happened.push(What::PointCaptured(events::PointCaptured { point: point.id.clone(), of: point.of.clone() }));
         self.happen_together(happened);
         point
     }
@@ -134,25 +138,21 @@ impl State {
         let on = if on.is_empty() { WORKERS.map(str::to_owned).to_vec() } else { on };
         let workers = u32::try_from(on.len()).unwrap_or(u32::MAX);
         point.pinned = Some(model::Pinned { to, on, workers, waiting: None });
-        Ok(public(point))
+        Ok(point.clone())
     }
 
     fn remove_point(&mut self, id: &str) -> Result<points::RemoveAnswer, Status> {
         let point = self.points.remove(id).ok_or_else(|| refusal::no_point(id))?;
         self.snapshots.remove(id);
-        let mut happened = vec![What::PointRemoved(events::PointRemoved { point: point.id, of: point.of })];
+        let mut happened = Vec::new();
         for held in point.disks {
             self.disks.remove(&held.disk);
             happened.push(What::DiskRemoved(events::DiskRemoved { disk: held.disk }));
         }
+        happened.push(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));
         self.happen_together(happened);
         Ok(points::RemoveAnswer { removed: id.to_owned() })
     }
-}
-
-/// Точка, как её отдаёт API: без того, что внутри машины.
-pub(crate) fn public(point: &Point) -> Point {
-    Point { inside: None, ..point.clone() }
 }
 
 #[tonic::async_trait]
@@ -173,16 +173,19 @@ impl Disks for Api {
         let says = model::ImageSays {
             command: vec![format!("/usr/bin/{name}")],
             image: request.image.clone(),
+            args: vec![name.to_owned()],
+            env: [("PATH".to_owned(), IMAGE_PATH.to_owned())].into(),
+            workdir: Some("/".to_owned()),
             ..model::ImageSays::default()
         };
-        // Размер диска из образа известен, только когда он готов.
-        let disk = Disk { says: Some(says), ..Disk::default() };
+        // Размер и `says` диска из образа известны, только когда он готов.
+        let disk = Disk::default();
         let delay = self.0.lock().delays.image;
         let disk = self.0.change(|state| state.new_disk(disk, request.described));
         let id = disk.id.clone();
         self.0.later(delay, move |state| {
             if let Some(disk) = state.disks.get_mut(&id) {
-                disk.size = 1 << 30;
+                (disk.size, disk.says) = (10 << 30, Some(says));
             }
             state.ready_disk(&id);
         });
@@ -190,11 +193,7 @@ impl Disks for Api {
     }
 
     async fn copy(&self, request: Request<disks::CopyRequest>) -> Result<Response<Disk>, Status> {
-        let delay = self.0.lock().delays.copy;
-        let disk = self.0.change(|state| state.copy(request.into_inner()))?;
-        let id = disk.id.clone();
-        self.0.later(delay, move |state| state.ready_disk(&id));
-        Ok(Response::new(disk))
+        self.0.change(|state| state.copy(request.into_inner())).map(Response::new)
     }
 
     async fn get(&self, request: Request<disks::GetRequest>) -> Result<Response<Disk>, Status> {
@@ -216,7 +215,7 @@ impl Disks for Api {
 #[tonic::async_trait]
 impl Points for Api {
     async fn get(&self, request: Request<points::GetRequest>) -> Result<Response<Point>, Status> {
-        let point = public(self.0.lock().point(&request.into_inner().point)?);
+        let point = self.0.lock().point(&request.into_inner().point)?.clone();
         Ok(Response::new(point))
     }
 
@@ -227,7 +226,7 @@ impl Points for Api {
             asked.of.as_ref().is_none_or(|of| p.of == *of)
                 && matches(asked.matching.as_ref(), &p.name, &p.labels, &p.tags)
         });
-        Ok(Response::new(points::ListAnswer { points: points.map(public).collect() }))
+        Ok(Response::new(points::ListAnswer { points: points.cloned().collect() }))
     }
 
     async fn update(&self, request: Request<points::UpdateRequest>) -> Result<Response<Point>, Status> {
@@ -235,7 +234,7 @@ impl Points for Api {
         let point = self.0.change(|state| {
             let point = state.point(&request.point)?;
             describe(&mut point.name, &mut point.labels, &mut point.tags, request.described);
-            Ok::<_, Status>(public(point))
+            Ok::<_, Status>(point.clone())
         })?;
         Ok(Response::new(point))
     }
@@ -244,7 +243,7 @@ impl Points for Api {
         let id = request.into_inner().point;
         let settled = |state: &State| {
             let point = state.points.get(&id).ok_or_else(|| refusal::no_point(&id))?;
-            Ok((point.ready || point.failed.is_some()).then(|| public(point)))
+            Ok((point.ready || point.failed.is_some()).then(|| point.clone()))
         };
         self.0.clone().wait(settled).await.map(Response::new)
     }
@@ -259,7 +258,7 @@ impl Points for Api {
         let point = self.0.change(|state| {
             let point = state.point(&id)?;
             point.pinned = None;
-            Ok::<_, Status>(public(point))
+            Ok::<_, Status>(point.clone())
         })?;
         Ok(Response::new(point))
     }

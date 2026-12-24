@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use virtax::{
-    Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, Error, Machine, MachineId, Missing, Net,
-    Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
+    Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, EnvValue, Error, Machine, MachineId, Missing,
+    Net, Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
 };
 use virtax_control_api::cluster::{EventsRequest, event::What};
 
@@ -128,7 +128,6 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
     let point = client.machine(&old.id).capture().await.expect("снимок");
     assert_eq!(point.state, PointState::Keeping);
-    assert!(point.inside.is_none());
     let frozen = point.disk("boot").expect("диск точки").clone();
     let refused = client.disk(&frozen).copy().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
@@ -181,12 +180,11 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
         format!("disk ready {}", boot.id),
         format!("created {}", old.id),
         format!("phase {}", old.id),
-        format!("captured {}", point.id),
         format!("disk {frozen}"),
+        format!("captured {}", point.id),
         format!("disk ready {frozen}"),
         format!("ready {}", point.id),
         format!("disk {}", copy.id),
-        format!("disk ready {}", copy.id),
         format!("phase {}", old.id),
         format!("removed {}", old.id),
         format!("created {}", new.id),
@@ -195,13 +193,13 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(told, expected);
     assert_eq!(all[4].0, all[5].0, "снимок и его диск — один коммит");
     assert_eq!(events(&client, all[7].0, None).await, all[8..]);
-    assert_eq!(events(&client, 0, Some(&new.id)).await, all[12..]);
+    assert_eq!(events(&client, 0, Some(&new.id)).await, all[11..]);
 
     client.point(&point.id).remove().await.expect("удаление точки");
-    let removed = events(&client, all[13].0, None).await;
+    let removed = events(&client, all[12].0, None).await;
     assert_eq!(
         removed.iter().map(|(_, what)| what.clone()).collect::<Vec<_>>(),
-        [format!("point gone {}", point.id), format!("disk gone {frozen}"),]
+        [format!("disk gone {frozen}"), format!("point gone {}", point.id)]
     );
     assert_eq!(removed[0].0, removed[1].0);
 }
@@ -326,20 +324,17 @@ async fn a_disk_is_not_ready_when_the_call_answers() {
     fake.set_delays(Delays { image: HOUR, ..Delays::default() });
     let image = client.disks().from_image("library/redis:8").await.expect("диск из образа");
     a_second_later().await;
-    assert_eq!(client.disk(&image.id).get().await.expect("диск").size, virtax::Bytes::new(0));
-    let refused = client.machines().create_oci(&image.id, Size::default()).await;
+    let early = client.disk(&image.id).get().await.expect("диск");
+    assert_eq!((early.size, early.says), (virtax::Bytes::new(0), None));
+    let refused = client.machines().create_oci(&image.id, Size::default()).command(["/bin/true"]).await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
+    // Догадка подделки: без своей команды отказ про то, что запускать нечего.
+    let refused = client.machines().create_oci(&image.id, Size::default()).await;
+    assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NothingToRun { .. }))), "{refused:?}");
     an_hour_later().await;
     let ready = client.disk(&image.id).get().await.expect("диск");
-    assert_eq!((ready.state, ready.size), (DiskState::Ready, virtax::Bytes::gib(1)));
-
-    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-    let copy = client.disk(&image.id).copy().await.expect("копия");
-    a_second_later().await;
-    let refused = client.machines().create_oci(&copy.id, Size::default()).await;
-    assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
-    an_hour_later().await;
-    client.machines().create_oci(&copy.id, Size::default()).await.expect("машина на готовой копии");
+    assert_eq!((ready.state, ready.size), (DiskState::Ready, virtax::Bytes::gib(10)));
+    assert!(ready.says.is_some(), "слова образа приходят с готовностью");
 
     fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
     let empty = client.disks().create(virtax::Bytes::gib(1)).await.expect("пустой диск");
@@ -350,6 +345,74 @@ async fn a_disk_is_not_ready_when_the_call_answers() {
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
     an_hour_later().await;
     assert_eq!(client.disk(&empty.id).get().await.expect("диск").state, DiskState::Ready);
+}
+
+#[tokio::test]
+async fn a_copy_of_a_ready_disk_is_ready_in_the_answer() {
+    let (_fake, client) = start().await;
+    let source = disk(&client).await;
+    let before = events(&client, 0, None).await.last().expect("события были").0;
+
+    let copy = client.disk(&source.id).copy().await.expect("копия");
+    assert_eq!((copy.state.clone(), &copy.says, copy.size), (DiskState::Ready, &source.says, source.size));
+    let waited = client.disk(&source.id).copy().wait().await.expect("копия с ожиданием");
+    assert_eq!(waited.state, DiskState::Ready);
+    client.machines().create_oci(&copy.id, Size::default()).await.expect("машина на копии сразу");
+
+    a_second_later().await;
+    let told = events(&client, before, None).await;
+    let of_disks: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).filter(|w| w.starts_with("disk")).collect();
+    assert_eq!(of_disks, [format!("disk {}", copy.id), format!("disk {}", waited.id)]);
+}
+
+#[tokio::test]
+async fn a_stopped_machine_is_on_no_worker() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
+    client.machine(&running.id).stop().await.expect("остановка");
+    let stopping = client.machine(&running.id).get().await.expect("машина");
+    assert_eq!(stopping.on, running.on, "пока машина не остановилась, воркер у неё есть");
+    assert!(stopping.on.is_some());
+    an_hour_later().await;
+    assert_eq!(client.machine(&running.id).get().await.expect("машина").on, None);
+    let listed = client.machines().list().await.expect("список");
+    assert_eq!(listed.first().map(|m| m.on.clone()), Some(None));
+
+    // Не успевшая запуститься останавливается сразу.
+    let made = unstarted(&fake, &client).await;
+    assert!(made.on.is_some());
+    client.machine(&made.id).stop().await.expect("остановка");
+    assert_eq!(client.machine(&made.id).get().await.expect("машина").on, None);
+}
+
+#[tokio::test]
+async fn a_point_tells_what_is_inside_the_machine() {
+    let (_fake, client) = start().await;
+    let boot = disk(&client).await;
+    let making = client.machines().create_oci(&boot.id, Size::default()).command(["/main.sh"]).env("ROLE", "primary");
+    let running = arrived(making.wait()).await;
+    client.machine(&running.id).add_service(UsesService::new("lazarus-guest")).await.expect("сервис");
+    let inside = client.machine(&running.id).get().await.expect("машина").inside.expect("внутри");
+    assert_eq!(inside.services.len(), 1);
+    // Названное при `Create` вместе с тем, что не названо и взято из образа.
+    assert_eq!(
+        (inside.run.command.as_slice(), inside.run.args.as_slice()),
+        (&["/main.sh".into()][..], &["redis".into()][..])
+    );
+    assert_eq!(inside.run.workdir.as_deref(), Some("/"));
+    let env = &inside.environment.env;
+    assert_eq!(env.get("ROLE"), Some(&EnvValue::Text("primary".into())));
+    let path = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    assert_eq!(env.get("PATH"), Some(&EnvValue::Text(path.into())));
+
+    let captured = client.machine(&running.id).capture().await.expect("снимок");
+    assert_eq!(captured.inside.as_ref(), Some(&inside));
+    assert_eq!(settled(&client, &captured.id).await.inside.as_ref(), Some(&inside));
+    let got = client.point(&captured.id).get().await.expect("точка");
+    assert_eq!(got.inside.as_ref(), Some(&inside));
+    let listed = client.points().list().await.expect("точки");
+    assert_eq!(listed.first().and_then(|point| point.inside.as_ref()), Some(&inside));
 }
 
 #[tokio::test]
@@ -417,8 +480,8 @@ async fn capture_answers_before_the_point_is_taken() {
 
 #[test]
 fn no_delay_is_zero_by_default() {
-    let Delays { taken, ready, empty, image, copy, stop, start, guest } = Delays::default();
-    for delay in [taken, ready, empty, image, copy, stop, start, guest] {
+    let Delays { taken, ready, empty, image, stop, start, guest } = Delays::default();
+    for delay in [taken, ready, empty, image, stop, start, guest] {
         assert!(!delay.is_zero() && delay < Duration::from_secs(1), "{delay:?}");
     }
 }
