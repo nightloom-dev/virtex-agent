@@ -11,6 +11,6 @@ API и типы на стыках модулей (OpenAPI, `.d.ts`, Rust traits)
 | `door-guest-host.proto` | агент сообщает хосту, что есть удержанные пакеты | ADR-0013 |
 | `link-host-ctrl.proto` | поток хост → контроллер | SPEC §3.6 + ADR-0013 |
 | `virtax-init-guest.proto` | init virtax зовёт агента: конфиг и хуки | чужой, из virtax 0.1.18 |
-| `operator-ctrl-cli-bench.proto` | контроллер отвечает CLI, дашборду и bench | ADR-0014 |
+| `operator-ctrl-cli-bench.proto` | контроллер отвечает CLI, дашборду и bench | ADR-0014, ADR-0017 |
 
 Имена сервисов, сокет и подключение к кластеру (`cluster.toml`) — SPEC §3.7, владелец — модуль `deploy`.
