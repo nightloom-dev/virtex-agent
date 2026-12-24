@@ -11,7 +11,7 @@ IPTABLES_SHA256=d87303d55ef8c92bcad4dd3f978b26d272013642b029425775f5bad1009fe7b2
 TARGET=x86_64-unknown-linux-musl
 
 need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE
-# Воркер не берёт новый образ под старым тегом (проверено в эмуляции), поэтому тег — коммит.
+# До перезапуска virtax-worker новый образ под старым тегом не берётся (проверено в эмуляции): тег — коммит.
 for name in LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE; do
     ref=${!name}
     [[ ${ref##*/} == *:* && $ref != *:latest ]] || die "$name: нужен свой тег, не latest (например, коммит)"
@@ -24,9 +24,10 @@ mkdir -p "$out"
 work=$(mktemp -d "$out/work-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+IPTABLES_URL=https://www.netfilter.org/projects/iptables/files/iptables-$IPTABLES_VERSION.tar.xz
 build_iptables() {
     local tar=$work/iptables.tar.xz src=$work/iptables-$IPTABLES_VERSION headers=$work/include
-    curl -fsSL -o "$tar" "https://www.netfilter.org/projects/iptables/files/iptables-$IPTABLES_VERSION.tar.xz"
+    curl -fsSL -o "$tar" "$IPTABLES_URL"
     sha256sum --quiet -c <<<"$IPTABLES_SHA256  $tar" || die "iptables: контрольная сумма исходников не совпала"
     tar -x -J -f "$tar" -C "$work"
     # musl-gcc не видит заголовков ядра; весь /usr/include ему давать нельзя — там glibc.
@@ -39,11 +40,12 @@ build_iptables() {
         make -j"$(nproc)" LDFLAGS=-all-static
         strip iptables/xtables-legacy-multi
     ) >"$work/iptables.log" 2>&1 || { tail -n 30 "$work/iptables.log" >&2; die "iptables не собрался"; }
+    mv "$src/COPYING" "$multi.COPYING"
     mv "$src/iptables/xtables-legacy-multi" "$multi"
 }
 
 multi=$out/xtables-legacy-multi-$IPTABLES_VERSION-${IPTABLES_SHA256:0:12}
-[[ -x $multi ]] || build_iptables
+[[ -x $multi && -f $multi.COPYING ]] || build_iptables
 
 (cd "$ROOT" && cargo build --release --locked --target $TARGET --target-dir "$ROOT/target" \
     -p lazarus-guest -p lazarus-host)
@@ -60,6 +62,12 @@ for file in "$work"/guest/* "$work"/host/*; do
     elf=$(LC_ALL=C readelf -W -l -d "$file")
     [[ $elf != *INTERP* && $elf != *"(NEEDED)"* ]] || die "${file##*/}: есть динамические зависимости"
 done
+
+# iptables под GPL-2.0: вместе с бинарником отдаём текст лицензии и адрес исходников.
+mkdir "$work/guest/licenses"
+cp "$multi.COPYING" "$work/guest/licenses/iptables.COPYING"
+printf 'iptables %s, GPL-2.0, без правок. Исходники: %s\nsha256: %s\nСборка: deploy/images/build.sh\n' \
+    "$IPTABLES_VERSION" "$IPTABLES_URL" "$IPTABLES_SHA256" >"$work/guest/licenses/iptables.SOURCE"
 
 for service in guest host; do
     name=LAZARUS_${service^^}_IMAGE
