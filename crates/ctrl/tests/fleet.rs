@@ -16,7 +16,7 @@ use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
     Alarm, Answered, CtrlSaid, EpochDone, Event, EventsRequest, FailoverStep, Heartbeat, HostSaid, OutputDirty,
     PromoteRequest, ProtectRequest, ReleaseRequest, State, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
-    UnitsRequest, WindowKind, WindowReason,
+    UnitsRequest, WindowKind, WindowOpened, WindowReason,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
@@ -1614,24 +1614,32 @@ async fn idle_opens_one_window() {
     rig.quiet().await;
 }
 
+/// Открытое окно поколения из двух эпох с долгой выдержкой.
+async fn window_of_two(rig: &mut Rig, host: &Host, machine: &str) -> WindowOpened {
+    for n in 0..2 {
+        rig.dirty(host, machine, &format!("p{n}")).await;
+        rig.released(machine).await;
+    }
+    rig.told(|what| match what {
+        What::WindowOpened(opened) => Some(opened),
+        _ => None,
+    })
+    .await
+}
+
+fn two() -> machine::Settings {
+    let merge = Duration::from_secs(3);
+    machine::Settings { generation: 2, merge, idle: Duration::MAX, ..Default::default() }
+}
+
 /// Окно поколения оставляет базовую точку и снятые позже окна, остальные удаляет.
 #[tokio::test]
 async fn generation_window_removes_all_points_but_the_base_and_later_ones() {
-    let merge = Duration::from_secs(3);
-    let two = machine::Settings { generation: 2, merge, idle: Duration::MAX, ..Default::default() };
-    let (mut rig, machine, host) = brisk_guarded(two).await;
+    let (mut rig, machine, host) = brisk_guarded(two()).await;
     // Такую оставил бы снимок, сделанный после окна, когда до него доходит опоздавший повтор удаления.
     let boot_id = rig.status(&machine).await.boot_id;
     rig.cloud.capture(&machine, &Mark { term: 1, epoch: 1000, boot_id }).await.expect("точка");
-    for n in 0..2 {
-        rig.dirty(&host, &machine, &format!("p{n}")).await;
-        rig.released(&machine).await;
-    }
-    let opened = rig.told(|what| match what {
-        What::WindowOpened(opened) => Some(opened),
-        _ => None,
-    });
-    let base = opened.await.base_epoch;
+    let base = window_of_two(&mut rig, &host, &machine).await.base_epoch;
     assert_eq!(rig.unit().epoch, base);
     rig.points_settle(&machine, 2).await;
     // Удалять больше нечего, а новая базовая ещё не снята: выдержка на слияние.
@@ -1731,12 +1739,18 @@ async fn protect_of_a_switched_off_machine_is_refused_and_ends_the_protection() 
     rig.state(&machine, State::Unspecified).await;
 }
 
+/// Как [`served`], но события кластера контроллер дальше не видит.
+async fn served_deaf() -> (Rig, String, [Option<Host>; 2]) {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    (rig, unit, hosts)
+}
+
 /// Событие о метке прошло мимо: её видит первый шаг failover, до решения.
 #[tokio::test]
 async fn dead_node_of_a_switched_off_machine_is_not_failed_over() {
-    let mut rig = rig(settings()).await;
-    let (unit, _hosts, _port) = served(&mut rig).await;
-    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    let (mut rig, unit, _hosts) = served_deaf().await;
     rig.switch_off(&unit).await;
     rig.fake.kill_worker(WORKERS[0]);
     rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
@@ -1748,9 +1762,7 @@ async fn dead_node_of_a_switched_off_machine_is_not_failed_over() {
 #[tokio::test]
 async fn machine_removed_by_a_human_before_the_verdict_is_not_raised() {
     for dead_node in [false, true] {
-        let mut rig = rig(settings()).await;
-        let (unit, _hosts, _port) = served(&mut rig).await;
-        rig.cloud.deaf.store(true, Ordering::SeqCst);
+        let (mut rig, unit, _hosts) = served_deaf().await;
         rig.stop(&unit).await;
         rig.client.machine(unit.as_str()).remove().await.expect("удаление");
         rig.inject(match dead_node {
@@ -1774,9 +1786,7 @@ async fn machine_stopped_without_the_label_is_failed_over() {
 
 #[tokio::test]
 async fn label_set_after_the_verdict_does_not_stop_the_failover() {
-    let mut rig = rig(settings()).await;
-    let (unit, _hosts, _port) = served(&mut rig).await;
-    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    let (mut rig, unit, _hosts) = served_deaf().await;
     let point = rig.unit().point;
     rig.cloud.failover().decide(&point, 2).await.expect("решение");
     rig.switch_off(&unit).await;
@@ -1787,18 +1797,8 @@ async fn label_set_after_the_verdict_does_not_stop_the_failover() {
 
 #[tokio::test]
 async fn window_open_when_protection_ends_is_closed() {
-    let merge = Duration::from_secs(3);
-    let two = machine::Settings { generation: 2, merge, idle: Duration::MAX, ..Default::default() };
-    let (mut rig, machine, host) = brisk_guarded(two).await;
-    for n in 0..2 {
-        rig.dirty(&host, &machine, &format!("p{n}")).await;
-        rig.released(&machine).await;
-    }
-    let opened = rig.told(|what| match what {
-        What::WindowOpened(opened) => Some(opened),
-        _ => None,
-    });
-    let opened = opened.await;
+    let (mut rig, machine, host) = brisk_guarded(two()).await;
+    let opened = window_of_two(&mut rig, &host, &machine).await;
     rig.switch_off(&machine).await;
     rig.stop(&machine).await;
     let closed = rig.told(|what| match what {
