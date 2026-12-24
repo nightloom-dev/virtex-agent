@@ -215,11 +215,11 @@ async fn route_link(common: Arc<Common>, units: Units, mut heard: mpsc::Unbounde
             }
             LinkEvent::HeartbeatLost { worker } => {
                 lock(&common.silent).insert(worker.clone());
-                tell_worker(&units, &worker, &Input::HeartbeatLost);
+                tell_worker(&units, &worker, &Input::HeartbeatLost { worker: worker.clone() });
             }
             LinkEvent::HeartbeatBack { worker } => {
                 lock(&common.silent).remove(&worker);
-                tell_worker(&units, &worker, &Input::HeartbeatBack);
+                tell_worker(&units, &worker, &Input::HeartbeatBack { worker: worker.clone() });
             }
         }
     }
@@ -241,7 +241,7 @@ async fn route_cloud(mut events: mpsc::Receiver<CloudEvent>, units: Units, stale
             CloudEvent::Machine { machine } => tell_machine(&units, &machine, Input::Look),
             CloudEvent::NodeHealth { node, alive } => {
                 if !alive {
-                    tell_worker(&units, &node, &Input::NodeDead);
+                    tell_worker(&units, &node, &Input::NodeDead { worker: node.clone() });
                 }
                 stale.notify_one();
             }
@@ -267,7 +267,7 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
             Err(why) => tracing::error!(why, "список воркеров не принят"),
         }
         for node in nodes.iter().filter(|node| !node.alive) {
-            tell_worker(&units, &node.name, &Input::NodeDead);
+            tell_worker(&units, &node.name, &Input::NodeDead { worker: node.name.clone() });
         }
         *lock(&common.nodes) = nodes;
     }

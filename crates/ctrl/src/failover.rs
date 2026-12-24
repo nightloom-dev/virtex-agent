@@ -51,7 +51,7 @@ pub trait Failover: Send + Sync {
     async fn stop(&self, machine: &str) -> Result<(), Failure>;
     /// Пока живой воркер машину не остановил — `Retry`. Диски остаются.
     async fn remove(&self, machine: &str) -> Result<(), Failure>;
-    /// Диск старой машины. Звать после `Promote`.
+    /// Диск старой машины. Звать, когда из её точек поднимать больше нечего.
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
     /// Готовые копии всех дисков точки по именам блоков.
     async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure>;

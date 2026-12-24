@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tonic::{Code, Status};
-use virtax::{Kind, Phase, Point, PointState};
+use virtax::{DiskId, Kind, Phase, Point, PointState};
 
 use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Cloud, Failure, Mark};
@@ -30,13 +30,20 @@ pub(crate) enum Input {
     Dirty {
         boot_id: String,
     },
-    HeartbeatLost,
-    HeartbeatBack,
+    /// Вести о воркере несут его имя: к разбору машина могла переехать.
+    HeartbeatLost {
+        worker: String,
+    },
+    HeartbeatBack {
+        worker: String,
+    },
     /// Точки машины могли измениться.
     Points,
     /// Сама машина могла измениться.
     Look,
-    NodeDead,
+    NodeDead {
+        worker: String,
+    },
     /// Повторный `Protect`.
     Protect {
         standby: String,
@@ -61,14 +68,15 @@ struct Armed {
 /// Чем кончилась задача.
 enum Done {
     Prepared(Result<Armed, Status>),
-    /// Годен ли новый резервный воркер.
-    Standby(String, Reply, Result<(), Status>),
+    /// Годен ли новый резервный воркер; первым — машина, на которую писали метку.
+    Standby(String, String, Reply, Result<(), Status>),
     /// `Status` после `PointReady` этой эпохи.
     Checked(u64, StatusAnswer),
     Event(Event),
     Captured(u64, Box<Point>),
     Points(Vec<Point>),
-    Machine(Option<Box<virtax::Machine>>),
+    /// Прочитанная машина и её id: пока читали, она могла смениться.
+    Machine(String, Option<Box<virtax::Machine>>),
     Polled(Option<StatusAnswer>),
     Restored(Box<Raised>),
     /// Точки старых машин удалены.
@@ -133,8 +141,8 @@ struct Runner {
     alarms: Alarms,
     /// Идущий failover.
     failover: Option<Arc<Recovery>>,
-    /// Машины прошлых поколений, чьи точки ещё не удалены.
-    old: Vec<String>,
+    /// Машины прошлых поколений и их диски: удаляются вместе с точками.
+    old: Vec<(String, Vec<DiskId>)>,
     term: u64,
     /// `None` — ещё не подготовлена.
     boot_id: Option<String>,
@@ -221,12 +229,15 @@ impl Runner {
         }
         match input {
             Input::Dirty { boot_id } => self.apply(Event::Dirty { boot_id }, ""),
-            Input::HeartbeatLost => self.apply(Event::HeartbeatLost, ""),
-            Input::HeartbeatBack => self.apply(Event::HeartbeatBack, "heartbeat вернулся"),
-            Input::NodeDead => {
-                let why = format!("узел {} мёртв", self.worker);
+            Input::HeartbeatLost { worker } if worker == self.worker => self.apply(Event::HeartbeatLost, ""),
+            Input::HeartbeatBack { worker } if worker == self.worker => {
+                self.apply(Event::HeartbeatBack, "heartbeat вернулся");
+            }
+            Input::NodeDead { worker } if worker == self.worker => {
+                let why = format!("узел {worker} мёртв");
                 self.apply(Event::NodeDead, &why);
             }
+            Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } => {}
             Input::Points => self.read_points(),
             Input::Look => self.look(),
             Input::Protect { .. } => unreachable!("разобран выше"),
@@ -247,7 +258,8 @@ impl Runner {
         let past = term != self.machine.term();
         match done {
             Done::Event(event) if self.machine.stale(term, &event) => {}
-            Done::Checked(..) | Done::Captured(..) | Done::Machine(_) | Done::Restored(_) if past => {}
+            Done::Checked(..) | Done::Captured(..) | Done::Machine(..) | Done::Restored(_) if past => {}
+            Done::Machine(id, _) if id != self.id => {}
             Done::Polled(_) if past => self.polling = false,
             Done::Cleaned => {}
             Done::Restored(raised) => self.restored(*raised),
@@ -270,17 +282,17 @@ impl Runner {
                 self.settle(armed.worker);
                 self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
                 if self.common.silent(&self.worker) {
-                    self.heard(Input::HeartbeatLost);
+                    self.apply(Event::HeartbeatLost, "");
                 }
                 // Машина могла остановиться после того, как подготовка её прочитала: событие об этом уже отброшено.
                 self.look();
                 self.stand_by();
             }
             Done::Prepared(Err(refusal)) => self.refuse(&refusal),
-            Done::Standby(standby, reply, fit) => {
+            Done::Standby(id, standby, reply, fit) => {
                 self.checking = false;
-                // Пока проверяли, начался failover: куда поднимать, уже решено.
-                if self.failing_over() {
+                // Пока проверяли, начался failover: куда поднимать, уже решено. Прошёл — метка на прежней машине.
+                if self.failing_over() || id != self.id {
                     self.waiting.push_front((standby, reply));
                 } else {
                     if fit.is_ok() {
@@ -306,12 +318,12 @@ impl Runner {
             }
             Done::Points(points) => self.points(points),
             // Мы машину не останавливали и не удаляли: остановленная или пропавшая потеряна.
-            Done::Machine(None) => self.apply(Event::NodeDead, "записи о машине нет"),
-            Done::Machine(Some(now)) if now.phase == Phase::Stopped => {
+            Done::Machine(_, None) => self.apply(Event::NodeDead, "записи о машине нет"),
+            Done::Machine(_, Some(now)) if now.phase == Phase::Stopped => {
                 let why = format!("машина остановилась на {}", self.worker);
                 self.apply(Event::NodeDead, &why);
             }
-            Done::Machine(Some(now)) => {
+            Done::Machine(_, Some(now)) => {
                 if let Some(worker) = now.on {
                     self.settle(worker.to_string());
                 }
@@ -331,21 +343,29 @@ impl Runner {
         }
     }
 
-    /// Новая машина поднята и выпустила удержанное: дальше защищается она, а прежний воркер — резервный.
-    fn restored(&mut self, Raised { machine, status }: Raised) {
+    /// Поднята новая машина: дальше защита о ней. Годится ли она, решает автомат: перезагрузившуюся или
+    /// остановившуюся он поднимет заново следующим поколением.
+    fn restored(&mut self, Raised { machine, disks, status }: Raised) {
         let Some(failover) = self.failover.take() else { return };
-        self.old.push(std::mem::replace(&mut self.id, machine));
-        self.standby.clone_from(&failover.from);
-        self.boot_id = Some(status.boot_id.clone());
-        self.dropped = status.dropped;
+        self.old.push((std::mem::replace(&mut self.id, machine), disks));
+        self.standby.clone_from(&failover.standby);
         // Тревоги были о старой машине.
         self.alarms.clear();
         self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
         self.settle(failover.to.clone());
-        let why = format!("машина поднята из E_last на {}", self.worker);
-        self.apply(Event::Restored { boot_id: status.boot_id }, &why);
+        match status {
+            Some(status) => {
+                self.dropped = status.dropped;
+                let why = format!("машина поднята из E_last на {}", self.worker);
+                self.apply(Event::Restored { boot_id: status.boot_id }, &why);
+            }
+            None => {
+                let why = format!("новая машина остановилась на {}", self.worker);
+                self.apply(Event::RestoredLost, &why);
+            }
+        }
         if self.common.silent(&self.worker) {
-            self.heard(Input::HeartbeatLost);
+            self.apply(Event::HeartbeatLost, "");
         }
         // События о новой машине могли пройти, пока автомат их не слушал.
         self.look();
@@ -360,11 +380,17 @@ impl Runner {
         self.trace = Trace::default();
         self.alarms.clear();
         self.common.journal.update(&self.unit, |unit, _| unit.term = term);
+        // Неслышному резервному машину не отдать: тогда поднимаем там же, если слышен её воркер.
+        let heard = |worker: &str| self.common.link.heard(worker).0 && !self.common.silent(worker);
+        let here = !heard(&self.standby) && heard(&self.worker);
+        let to = if here { self.worker.clone() } else { self.standby.clone() };
+        let standby = if to == self.worker { self.standby.clone() } else { self.worker.clone() };
         let failover = Arc::new(Recovery {
             unit: self.unit.clone(),
             old: self.id.clone(),
-            from: self.worker.clone(),
-            to: self.standby.clone(),
+            to,
+            standby,
+            boot_id: self.boot_id.clone().unwrap_or_default(),
             term,
             epoch,
             point,
@@ -376,15 +402,18 @@ impl Runner {
         self.failover = Some(failover);
     }
 
-    /// Удаляет все точки старых машин: новая базовая подтверждена, поднимать из них больше нечего.
+    /// Удаляет все точки и диски старых машин: новая базовая подтверждена, поднимать из них больше нечего.
     fn clean(&mut self) {
-        for old in std::mem::take(&mut self.old) {
+        for (old, disks) in std::mem::take(&mut self.old) {
             let common = self.common.clone();
-            self.reread("старые точки не удалены", move || {
-                let (common, old) = (common.clone(), old.clone());
+            self.reread("старые точки и диски не удалены", move || {
+                let (common, old, disks) = (common.clone(), old.clone(), disks.clone());
                 async move {
                     for point in common.cloud.points(&old).await? {
                         common.cloud.remove_point(point.id.as_ref()).await?;
+                    }
+                    for disk in disks {
+                        common.cloud.failover().remove_disk(disk.as_ref()).await?;
                     }
                     Ok(Done::Cleaned)
                 }
@@ -445,7 +474,7 @@ impl Runner {
                     Failure::Refused(why) => Status::failed_precondition(why),
                     Failure::Retry(why) => Status::unavailable(format!("резервный воркер не записан: {why}")),
                 });
-                Done::Standby(standby, reply, fit)
+                Done::Standby(id, standby, reply, fit)
             });
         }
     }
@@ -475,9 +504,10 @@ impl Runner {
             self.common.journal.update(&self.unit, |_, counters| counters.captures_refused += 1);
         }
         let rebooted = match &event {
-            Event::Dirty { boot_id } | Event::Sealed { boot_id, .. } | Event::Status { boot_id, .. } => {
-                self.boot_id.as_ref() != Some(boot_id)
-            }
+            Event::Dirty { boot_id }
+            | Event::Sealed { boot_id, .. }
+            | Event::Status { boot_id, .. }
+            | Event::Restored { boot_id } => self.boot_id.as_ref() != Some(boot_id),
             _ => false,
         };
         let released = matches!(event, Event::Released { epoch } if epoch == self.trace.epoch);
@@ -510,7 +540,7 @@ impl Runner {
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
                 _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
                 _ if self.state() == proto::State::Restoring => "старая машина удалена".to_owned(),
-                "" if rebooted => "машина перезагрузилась: другой boot_id".to_owned(),
+                _ if rebooted => "машина перезагрузилась: другой boot_id".to_owned(),
                 "" => "базовая точка подтверждена".to_owned(),
                 why => why.to_owned(),
             };
@@ -610,7 +640,10 @@ impl Runner {
         let (common, id) = (self.common.clone(), self.id.clone());
         self.reread("машина не прочитана", move || {
             let (common, id) = (common.clone(), id.clone());
-            async move { common.cloud.machine(&id).await.map(|now| Done::Machine(now.map(Box::new))) }
+            async move {
+                let now = common.cloud.machine(&id).await?;
+                Ok(Done::Machine(id, now.map(Box::new)))
+            }
         });
     }
 

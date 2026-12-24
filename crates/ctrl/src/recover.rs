@@ -8,8 +8,8 @@ use contracts::lazarus::event::What;
 use contracts::lazarus::failover_step::Step;
 use contracts::lazarus::{FailoverStep, PromoteRequest, StatusAnswer, StatusRequest};
 use tokio::time::Instant;
-use tonic::Code;
-use virtax::{DiskId, PublicPort};
+use tonic::{Code, Status};
+use virtax::{DiskId, Phase, PublicPort};
 
 use crate::alarms::{Alarms, Cause};
 use crate::cloud::{Failure, STANDBY};
@@ -20,11 +20,14 @@ use crate::unit::within;
 /// Один failover: что решено и что уже сделано.
 pub(crate) struct Recovery {
     pub(crate) unit: String,
-    /// Старая машина и её воркер.
+    /// Старая машина.
     pub(crate) old: String,
-    pub(crate) from: String,
-    /// Резервный воркер.
+    /// Воркер, на котором поднимать.
     pub(crate) to: String,
+    /// Резервный воркер после подъёма.
+    pub(crate) standby: String,
+    /// `boot_id` машины в `E_last`: поднятая из неё помнит тот же.
+    pub(crate) boot_id: String,
     pub(crate) term: u64,
     /// E_last и её точка.
     pub(crate) epoch: u64,
@@ -55,7 +58,10 @@ struct Record {
 /// Поднятая машина.
 pub(crate) struct Raised {
     pub(crate) machine: String,
-    pub(crate) status: StatusAnswer,
+    /// Диски машины, на смену которой она поднята.
+    pub(crate) disks: Vec<DiskId>,
+    /// Ответ её агента; `None` — машина остановилась, не дождавшись его.
+    pub(crate) status: Option<StatusAnswer>,
 }
 
 impl Recovery {
@@ -135,13 +141,14 @@ impl Recovery {
         Ok(())
     }
 
-    /// Диски, машина, порты, агент, `Promote`, старые диски.
+    /// Диски, машина, порты, агент, `Promote`. Поднятая машина, потерянная до конца, тоже результат: что с ней делать,
+    /// решает автомат.
     pub(crate) async fn restore(&self, common: &Common) -> Result<Raised, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let record = self.lost(common).await?;
         let copies: BTreeMap<_, _> = within(limit, cloud.copy_disks(&self.point, self.term)).await?;
         self.tell(common, Step::Disks);
-        let marks = [(STANDBY, self.from.as_str()), (UNIT, self.unit.as_str())];
+        let marks = [(STANDBY, self.standby.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
         let raised = cloud.raise(&self.point, &copies, &how);
         let machine = within(limit, raised).await?;
@@ -153,19 +160,25 @@ impl Recovery {
             within(limit, cloud.move_port(port, &machine)).await?;
         }
         self.tell(common, Step::Ports);
-        self.start(common, &machine, &record.ports).await?;
-        let status = self.agent(common, &machine).await?;
-        self.tell(common, Step::Running);
-        self.promote(common, &machine).await?;
-        self.tell(common, Step::Promoted);
-        for disk in &record.disks {
-            within(limit, cloud.remove_disk(disk.as_ref())).await?;
+        let raised = |status| Raised { machine: machine.clone(), disks: record.disks.clone(), status };
+        if !self.start(common, &machine, &record.ports).await? {
+            return Ok(raised(None));
         }
-        Ok(Raised { machine, status })
+        let status = self.agent(common, &machine).await?;
+        if status.boot_id != self.boot_id {
+            return Ok(raised(Some(status)));
+        }
+        self.tell(common, Step::Running);
+        if let Some(rebooted) = self.promote(common, &machine).await? {
+            return Ok(raised(Some(rebooted)));
+        }
+        self.tell(common, Step::Promoted);
+        Ok(raised(Some(status)))
     }
 
-    /// Ждёт `running`. Отменённый кластером старт — машину удалить: иначе повтор найдёт её же.
-    async fn start(&self, common: &Common, machine: &str, ports: &[PublicPort]) -> Result<(), Failure> {
+    /// Ждёт `running`. `false` — машина остановилась: её не запускают и не запустят. Отменённый кластером старт — машину
+    /// удалить: иначе повтор найдёт её же.
+    async fn start(&self, common: &Common, machine: &str, ports: &[PublicPort]) -> Result<bool, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let start_within = common.settings.start_within;
         let started = within(start_within + limit, cloud.running(machine, start_within)).await;
@@ -178,8 +191,14 @@ impl Recovery {
             // Удаление сняло бы у портов цель.
             self.park(common, ports).await;
             within(limit, cloud.remove(machine)).await?;
+        } else if started.is_err() {
+            // Ещё не запущенная тоже `stopped`, но хотят от неё `running`.
+            let now = within(limit, common.cloud.machine(machine)).await?;
+            if now.is_some_and(|now| now.phase == Phase::Stopped && now.wanted == Phase::Stopped) {
+                return Ok(false);
+            }
         }
-        started
+        started.map(|()| true)
     }
 
     /// Даёт новой машине агента и дожидается его ответа.
@@ -204,15 +223,20 @@ impl Recovery {
         answered.map_err(|_| Failure::Retry(last))
     }
 
-    /// Выпускает удержанное в `E_last`. Отказ «эпоха не та» значит, что выпускать нечего: агента перезапускали между
-    /// `Seal` и снимком, и очередь той эпохи пропала вместе с ним (ADR-0016). Точка при этом годна.
-    async fn promote(&self, common: &Common, machine: &str) -> Result<(), Failure> {
+    /// Выпускает удержанное в `E_last`. Отказ «эпоха не та» при том же `boot_id` значит, что выпускать нечего: агента
+    /// перезапускали между `Seal` и снимком, и очередь той эпохи пропала вместе с ним (ADR-0016). `Some` — ответ агента с
+    /// другим `boot_id`: машина успела перезагрузиться.
+    async fn promote(&self, common: &Common, machine: &str) -> Result<Option<StatusAnswer>, Failure> {
+        let limit = common.settings.agent_timeout;
         let asked = PromoteRequest { term: self.term, epoch: self.epoch };
-        match common.link.call(&self.to, machine, &asked, common.settings.agent_timeout).await {
-            Err(status) if status.code() != Code::FailedPrecondition => {
-                Err(Failure::Retry(format!("Promote не прошёл: {}", status.message())))
+        let failed = |status: Status| Failure::Retry(format!("Promote не прошёл: {}", status.message()));
+        match common.link.call(&self.to, machine, &asked, limit).await {
+            Ok(_) => Ok(None),
+            Err(refusal) if refusal.code() == Code::FailedPrecondition => {
+                let now = common.link.call(&self.to, machine, &StatusRequest {}, limit).await.map_err(failed)?;
+                Ok((now.boot_id != self.boot_id).then_some(now))
             }
-            _ => Ok(()),
+            Err(status) => Err(failed(status)),
         }
     }
 }

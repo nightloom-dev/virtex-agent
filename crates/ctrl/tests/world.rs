@@ -59,6 +59,9 @@ struct Seen {
     again: u32,
     promoted: u32,
     aborted: u32,
+    /// Поднятая машина до ответа агента перезагрузилась или остановилась.
+    rebooted_raised: u32,
+    lost_raised: u32,
 }
 
 struct World {
@@ -288,6 +291,7 @@ impl World {
                 Event::Fenced
             }
             Action::Restore { term, epoch, point } => {
+                let remembered = self.points.iter().find(|p| p.id == point).expect("E_last есть").memory.boot;
                 if self.raised.as_ref().is_none_or(|(raised, _)| *raised != term) {
                     let kept = self.points.iter().find(|p| p.id == point).expect("E_last есть");
                     assert_eq!(kept.state, Kept::Ready, "поднимают не из готовой точки");
@@ -296,6 +300,21 @@ impl World {
                     (self.memory, self.packets) = (kept.memory, kept.packets);
                     (self.dead, self.removed, self.silent) = (false, false, false);
                     self.raised = Some((term, point));
+                    // До ответа агента с новой машиной может случиться то же, что с любой.
+                    if self.chance(15) {
+                        seen.rebooted_raised += 1;
+                        self.reboot();
+                    }
+                    if self.chance(10) {
+                        seen.lost_raised += 1;
+                        self.removed = true;
+                    }
+                }
+                if self.removed {
+                    return Some(Event::RestoredLost);
+                }
+                if self.memory.boot != remembered {
+                    return Some(Event::Restored { boot_id: self.boot_id() });
                 }
                 // Promote: выпускает только названную эпоху, если она запечатана последней.
                 self.memory.term = self.memory.term.max(term);
@@ -394,11 +413,12 @@ impl World {
 #[test]
 fn released_output_is_always_in_the_last_point() {
     let mut seen = Seen::default();
-    for seed in 0..5000 {
+    for seed in 0..10_000 {
         let mut world = World::new(seed);
         world.live(&mut seen);
     }
-    let Seen { releases, refused, late_seals, restored, again, promoted, aborted } = seen;
+    let Seen { releases, refused, late_seals, restored, again, promoted, aborted, rebooted_raised, lost_raised } = seen;
     assert!(releases > 20_000 && refused > 500 && late_seals > 100, "тест пустой: {seen:?}");
     assert!(restored > 500 && again > 10 && promoted > 100 && aborted > 20, "failover не испытан: {seen:?}");
+    assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
 }

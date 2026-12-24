@@ -315,6 +315,21 @@ fn until_the_new_base_point_a_loss_raises_from_the_same_e_last() {
 }
 
 #[test]
+fn raised_machine_that_rebooted_or_stopped_is_failed_over_from_the_same_e_last() {
+    for lost in [Event::Restored { boot_id: "boot-2".into() }, Event::RestoredLost] {
+        let mut m = with_last();
+        m.handle(ms(0), Event::NodeDead);
+        // Пока новой машины нет, терять нечего.
+        assert_eq!(m.handle(ms(0), Event::RestoredLost), []);
+        m.handle(ms(0), Event::Fenced);
+        assert_eq!(m.handle(ms(0), lost), [fence(TERM + 2, 2, "p2")]);
+        assert_eq!((m.state(), m.e_last()), (State::Fencing, Some((2, &point("p2")))));
+        m.handle(ms(0), Event::Fenced);
+        assert_eq!(m.handle(ms(0), restored()), [Action::Seal { term: TERM + 2, epoch: 3 }], "boot_id тот же");
+    }
+}
+
+#[test]
 fn answers_of_the_old_term_are_stale_except_a_failed_removal() {
     let mut m = with_last();
     m.handle(ms(0), Event::NodeDead);

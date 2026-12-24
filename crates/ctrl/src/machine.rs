@@ -65,7 +65,7 @@ pub enum Action {
         epoch: u64,
         point: PointId,
     },
-    /// Новая машина из `E_last` на резервном воркере: диски, порты, `Promote`, старые диски удалены.
+    /// Новая машина из `E_last`: диски, порты, агент, `Promote`.
     Restore {
         term: u64,
         epoch: u64,
@@ -124,10 +124,13 @@ pub enum Event {
     NodeDead,
     /// [`Action::Fence`] выполнено.
     Fenced,
-    /// [`Action::Restore`] выполнено: агент новой машины ответил с этим `boot_id`, удержанное выпущено.
+    /// [`Action::Restore`] кончилось: агент новой машины ответил с этим `boot_id`. Тот же, что у `E_last`, — удержанное
+    /// выпущено; другой — машина перезагрузилась, и поднимать заново.
     Restored {
         boot_id: String,
     },
+    /// Поднятая машина остановилась, не дождавшись ответа агента.
+    RestoredLost,
 }
 
 #[derive(Debug)]
@@ -240,7 +243,7 @@ impl Machine {
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
         let failing = matches!(self.step, Step::Fence | Step::Restore);
         // О старой машине во время failover слушать нечего: только сроки и ответы на свои действия.
-        let own = matches!(event, Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. });
+        let own = matches!(event, Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. } | Event::RestoredLost);
         if self.failed || failing && !own {
             return Vec::new();
         }
@@ -350,13 +353,16 @@ impl Machine {
             Event::NodeDead => return self.lose_machine(),
             Event::Fenced if matches!(self.step, Step::Fence) => return self.go(Step::Restore),
             Event::Restored { boot_id } if matches!(self.step, Step::Restore) => {
-                self.boot_id = Some(boot_id);
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
                 // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21).
                 (self.base, self.silent) = (None, false);
                 self.epoch = self.last.as_ref().map_or(self.epoch, |(epoch, _)| *epoch);
                 return self.seal();
             }
-            Event::Fenced | Event::Restored { .. } => {}
+            Event::RestoredLost if matches!(self.step, Step::Restore) => return self.lose_machine(),
+            Event::Fenced | Event::Restored { .. } | Event::RestoredLost => {}
             Event::Prepared { .. } | Event::Rejected => {}
         }
         Vec::new()
