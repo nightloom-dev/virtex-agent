@@ -649,11 +649,12 @@ def verdict(task_id, kind, sha, notes):
             return 1
     labels = [l for l in t.get("labels") or [] if l.startswith("module:")] + ["review-tail"]
     known = re.compile(rf"\b{re.escape(task_id.rsplit('-', 1)[0])}-[a-z0-9]+(\.\d+)*\b")
+    named = lambda text: any(show(m.group())[0] for m in known.finditer(text))  # lazarus-host looks like an id too
     found, tails = TAIL.findall(notes), []
     have = open_tails(task_id) if found else []  # a second reject repeats the tails of the first one
     for text in found:
         dup = next((i for i, old in have if same_tail(text, old)), "")
-        if known.search(text) or TAIL_DONE.search(text) or dup:
+        if dup or TAIL_DONE.search(text) or named(text):
             tails.append(f"не завожу (уже есть{' ' + dup if dup else ''}): {text.strip()[:60]}")
             continue
         deps = f"discovered-from:{task_id}" + (f",parent-child:{t['parent']}" if t.get("parent") else "")
