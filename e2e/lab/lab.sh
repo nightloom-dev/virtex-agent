@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 LAB=${LAB_DIR:-$ROOT/.lazarus-state/lab}   # диски, ключ ssh, pid; каталог в .gitignore
-NET=${LAB_NET:-10.77.0}                    # первые три числа частной сети; .1 — эта машина
+NET=${LAB_NET:-10.21.77}                   # первые три числа частной сети; .1 — эта машина. Не из 10.64.0.0/10: там машины virtax
 BRIDGE=lzlab
 IMAGE_URL=https://cloud-images.ubuntu.com/minimal/releases/resolute/release-20261215/ubuntu-26.04-minimal-cloudimg-amd64.img
 IMAGE_SHA=6276f470cea9c21de7398fddc0bc4fece670cded8b054792a797e5f80586fd2b
