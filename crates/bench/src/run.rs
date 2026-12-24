@@ -65,6 +65,31 @@ pub async fn stopped(mut stop: watch::Receiver<bool>, grace: Duration) {
     sleep(grace).await;
 }
 
+/// Ответ на команду клиента: ждём, пока прогон идёт, и ещё `grace` после.
+pub struct Waited<T> {
+    /// `None` — не дождались.
+    pub reply: Option<T>,
+    pub call_us: i64,
+    pub took_us: i64,
+}
+
+pub async fn wait_reply<T>(
+    history: &History,
+    me: &mut Client,
+    stop: &watch::Receiver<bool>,
+    grace: Duration,
+    command: impl Future<Output = T>,
+) -> Waited<T> {
+    let call_us = history.now();
+    let reply = tokio::select! {
+        reply = command => Some(reply),
+        () = stopped(stop.clone(), grace) => None,
+    };
+    let took_us = history.now() - call_us;
+    me.longest_us = me.longest_us.max(took_us);
+    Waited { reply, call_us, took_us }
+}
+
 /// SIGTERM и SIGINT. Заводить до первой операции: bash запускает фоновые команды с игнорируемым SIGINT.
 pub struct Signals {
     term: Signal,

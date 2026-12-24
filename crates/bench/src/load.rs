@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::conn::{Conn, Reply};
-use crate::run::{self, CONNECT, DRAIN, History, Signals, stopped};
+use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited, stopped};
 
 const READ_BATCH: usize = 500;
 
@@ -115,13 +115,8 @@ impl Load {
             let key = if write { self.new_key(me.client) } else { self.pick_key(me.client) };
             let value = payload(&key, bytes);
             let command: &[&[u8]] = if write { &[b"SET", key.as_bytes(), &value] } else { &[b"GET", key.as_bytes()] };
-            let call = self.history.now();
-            let reply = tokio::select! {
-                reply = conn.call(command) => Some(reply),
-                () = stopped(stop.clone(), grace) => None,
-            };
-            let waited = self.history.now() - call;
-            me.longest_us = me.longest_us.max(waited);
+            let Waited { reply, call_us: call, took_us: waited } =
+                run::wait_reply(&self.history, &mut me, &stop, grace, conn.call(command)).await;
             let (op, outcome, broken) = match reply {
                 Some(Ok(Reply::Status)) if write => (Op::Write(key.clone()), Outcome::Ok, None),
                 Some(Ok(Reply::Bulk(data))) if !write => (seen(&key, bytes, data), Outcome::Ok, None),
