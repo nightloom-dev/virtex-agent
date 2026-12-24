@@ -55,6 +55,8 @@ impl Sshd {
         let (host, key, port) = (dir.join("host"), dir.join("client"), free_port() + 1000);
         keygen(&host);
         keygen(&key);
+        let vim = Command::new("vim").arg("--version").stdout(Stdio::null()).status();
+        assert!(vim.unwrap_or_else(|e| panic!("тесту нужна программа vim: {e}")).success());
         let mut config = format!(
             "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}.pub\nPidFile none\n\
              StrictModes no\nUsePAM no\nPasswordAuthentication no\nPermitRootLogin prohibit-password\n",
@@ -109,7 +111,7 @@ fn records(history: &Path) -> Vec<Record> {
     parse(&std::fs::read_to_string(history).unwrap()).unwrap()
 }
 
-/// Сессии открыты и все три шагают; иначе названо, почему какая-то кончилась (например, нет vim).
+/// Ждёт, пока в истории станет больше `history_lines` строк.
 fn started(bench: &Bench, history_lines: usize) {
     within("нагрузка пошла", || bench.lines() > history_lines);
 }
@@ -156,7 +158,8 @@ fn killed_server_closes_every_session_with_the_time() {
     sshd.signal("-KILL");
     // Все сессии оборваны — команда кончает сама.
     let (summary, history) = bench.summary();
-    assert_eq!((closed(&summary), &summary["unread"]), (3, &Value::from(3)), "{summary}");
+    // Оборванная сессия видна в `closed`, а не в `unread`.
+    assert_eq!((closed(&summary), &summary["unread"]), (3, &Value::from(0)), "{summary}");
     for client in summary["clients"].as_array().unwrap() {
         let at = client["closed"]["at_us"].as_i64().unwrap();
         // Секунда — расхождение системных часов с монотонными.
@@ -216,6 +219,72 @@ fn rolled_back_memory_of_a_live_session_is_found() {
         let found = |v: &Value| v["key"].as_str().unwrap().ends_with(key) && v["value"] == value;
         assert!(violations.iter().any(found), "{key}: {report}");
     }
+}
+
+/// Оболочка выходит на последнем чтении (вторая команда без записи), `vim` — с ошибкой после `:wq`: оба обрыва видны
+/// только после конца прогона.
+const DIES_AT_THE_END: &str = r#"case $SSH_ORIGINAL_COMMAND in
+"exec sh") n=0; while IFS= read -r line; do
+    case $line in 'o=$v; read'*) n=$((n+1)); [ $n = 2 ] && exit 3 ;; esac
+    eval "$line"
+  done ;;
+*vim*) sh -c "$SSH_ORIGINAL_COMMAND"; exit 7 ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+#[test]
+fn a_session_found_broken_after_the_stop_is_closed() {
+    let sshd = Sshd::start("at-the-end", Some(DIES_AT_THE_END));
+    let (summary, history) = sshd.load("ssh-at-the-end", &["--seconds", "1", "--pause-ms", "600000"]).summary();
+    assert_eq!((closed(&summary), &summary["unread"]), (3, &Value::from(0)), "{summary}");
+    for (client, status) in summary["clients"].as_array().unwrap().iter().zip([3, 7, 3]) {
+        let why = client["closed"]["why"].as_str().unwrap();
+        assert!(why.contains(&format!("exit status: {status}")), "{summary}");
+    }
+    assert_eq!(records(&history).iter().filter(|r| matches!(r.op, Op::Closed(_))).count(), 3);
+}
+
+/// Оболочка на команде, подходящей под `when`, отвечает не своим PID.
+fn other_pid(when: &str) -> String {
+    format!(
+        r#"case $SSH_ORIGINAL_COMMAND in
+"exec sh") n=0; while IFS= read -r line; do
+    n=$((n+1))
+    {when} && line=$(printf '%s' "$line" | sed 's/\$\$/1/')
+    eval "$line"
+  done ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#
+    )
+}
+
+#[test]
+fn another_shell_in_a_live_session_is_not_the_same() {
+    // Четвёртая команда — посреди прогона.
+    let midway = Sshd::start("other-pid", Some(&other_pid("[ $n = 4 ]")));
+    let (summary, _) = midway.load("ssh-other-pid", &["--seconds", "2", "--pause-ms", "100"]).summary();
+    assert_eq!((closed(&summary), &summary["same"]), (0, &Value::from(false)), "{summary}");
+    // Вторая без записи — последнее чтение.
+    let last = r#"case $line in 'o=$v; read'*) [ $n -gt 1 ] ;; *) false ;; esac"#;
+    let at_the_end = Sshd::start("other-pid-last", Some(&other_pid(last)));
+    let (summary, _) = at_the_end.load("ssh-other-pid-last", &["--seconds", "1", "--pause-ms", "100"]).summary();
+    assert_eq!((closed(&summary), &summary["same"]), (0, &Value::from(false)), "{summary}");
+}
+
+#[test]
+fn vim_that_does_not_open_is_named_by_what_it_said() {
+    let script = r#"case $SSH_ORIGINAL_COMMAND in
+*vim*) echo 'sh: 1: exec: vim: not found'; exit 127 ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+    let sshd = Sshd::start("no-vim", Some(script));
+    let (summary, _) = sshd.load("ssh-no-vim", &["--seconds", "1", "--pause-ms", "100"]).summary();
+    assert_eq!(closed(&summary), 1, "{summary}");
+    let why = summary["clients"][1]["closed"]["why"].as_str().unwrap();
+    assert!(why.ends_with("на экране: sh: 1: exec: vim: not found"), "{why}");
 }
 
 #[test]

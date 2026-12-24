@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::conn::{Conn, Reply};
-use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited, stopped};
+use crate::run::{self, CONNECT, History, Signals, Waited};
 
 const READ_BATCH: usize = 500;
 
@@ -108,7 +108,6 @@ impl Load {
 
     /// Пишет и читает, пока прогон идёт и соединение цело. `Err` — не записалась история.
     async fn client(&self, mut me: Client, mut conn: Conn, stop: watch::Receiver<bool>) -> io::Result<Client> {
-        let grace = if me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
         let bytes = self.args.value_bytes;
         let mut write = true;
         while !*stop.borrow() {
@@ -116,7 +115,7 @@ impl Load {
             let value = payload(&key, bytes);
             let command: &[&[u8]] = if write { &[b"SET", key.as_bytes(), &value] } else { &[b"GET", key.as_bytes()] };
             let Waited { reply, call_us: call, took_us: waited } =
-                run::wait_reply(&self.history, &mut me, &stop, grace, conn.call(command)).await;
+                run::wait_reply(&self.history, &mut me, &stop, conn.call(command)).await;
             let (op, outcome, broken) = match reply {
                 Some(Ok(Reply::Status)) if write => (Op::Write(key.clone()), Outcome::Ok, None),
                 Some(Ok(Reply::Bulk(data))) if !write => (seen(&key, bytes, data), Outcome::Ok, None),
@@ -148,13 +147,7 @@ impl Load {
             // За записью с вероятностью 1/2 идёт чтение.
             write = !write || fastrand::bool();
             if write && self.args.pause_ms > 0 {
-                // Обрыв виден и в паузе: иначе он остался бы незамеченным до следующей команды или конца прогона.
-                let broken = tokio::select! {
-                    biased;
-                    why = conn.broken() => Some(why),
-                    () = stopped(stop.clone(), Duration::ZERO) => None,
-                    () = sleep(Duration::from_millis(self.args.pause_ms)) => None,
-                };
+                let broken = run::pause(conn.broken(), &stop, self.args.pause_ms).await;
                 if let Some(why) = broken {
                     self.history.close(&mut me, why)?;
                     break;

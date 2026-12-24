@@ -1,6 +1,7 @@
 //! Нагрузка `ssh`: живые сессии системного `ssh` без переподключений. В оболочке переменная — регистр, в `vim` каждое
 //! набранное слово — дописывание, а сохранённый файл в конце читается отдельной сессией.
 
+use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited, stopped};
+use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -79,7 +80,8 @@ impl Link {
         }
         command.args(["--", host, remote]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Своя группа: Ctrl-C в терминале останавливает нагрузку, а не рвёт сессии.
-        let mut child = command.process_group(0).kill_on_drop(true).spawn()?;
+        let spawned = command.process_group(0).kill_on_drop(true).spawn();
+        let mut child = spawned.map_err(|e| io::Error::new(e.kind(), format!("программа ssh не запущена: {e}")))?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         Ok(Self {
             child,
@@ -117,16 +119,21 @@ impl Link {
         let mut said = Vec::new();
         let _ = timeout(Duration::from_secs(1), self.stderr.read_to_end(&mut said)).await;
         let said = String::from_utf8_lossy(&said);
-        let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
-        format!("ssh кончил ({status}): {}", nameless(last, &self.host))
+        format!("ssh кончил ({status}): {}", nameless(last_said(&said), &self.host))
     }
+}
+
+/// Последняя непустая строка; стартовое предупреждение о ключе узла причиной не бывает.
+fn last_said(said: &str) -> &str {
+    let tells = |l: &&str| !l.trim().is_empty() && !l.starts_with("Warning: Permanently added");
+    said.lines().rev().find(tells).unwrap_or_default()
 }
 
 /// Строка ssh без адресов и имён: сводка и история идут в `results/` (ADR-0010).
 fn nameless(line: &str, host: &str) -> String {
     let names = |piece: &str| {
         let piece = piece.trim_end_matches([':', '.']);
-        piece == host || piece.parse::<IpAddr>().is_ok() || piece.parse::<SocketAddr>().is_ok()
+        piece.eq_ignore_ascii_case(host) || piece.parse::<IpAddr>().is_ok() || piece.parse::<SocketAddr>().is_ok()
     };
     let hidden = |word: &str| word.contains('@') || word.split(['[', ']', '(', ')', ',', '\'', '"']).any(names);
     line.split_whitespace().map(|w| if hidden(w) { "ХОСТ" } else { w }).collect::<Vec<_>>().join(" ")
@@ -219,7 +226,7 @@ struct Session {
     key: String,
     vim: bool,
     life: Option<Life>,
-    /// Сверять нечего или уже сверено; у vim — файл сохранён.
+    /// Последнее чтение оболочки удалось; у vim — файл сохранён.
     checked: bool,
 }
 
@@ -246,8 +253,15 @@ impl Load {
         let mut life = None;
         if vim {
             // Набирать раньше нельзя: пока vim не взял терминал, ввод отражает сам терминал.
-            link.exchange("", shows("~")).await?;
-            link.exchange("i", shows("INSERT")).await?;
+            let mut entered = link.exchange("", shows("~")).await;
+            if entered.is_ok() {
+                entered = link.exchange("i", shows("INSERT")).await;
+            }
+            // С терминалом ошибка той стороны приходит не в stderr, а на экран.
+            if let Err(why) = entered {
+                let screen = visible(&link.seen);
+                return Err(format!("{why}; на экране: {}", nameless(last_said(&screen), &link.host)));
+            }
         } else {
             follow(&mut life, link.exchange(&command(0, None), |s| answer(s, 0)).await??);
         }
@@ -256,7 +270,6 @@ impl Load {
 
     /// Один шаг сессии и его запись в историю. `Err` внутри — почему сессия оборвана.
     async fn step(&self, session: &mut Session, n: u64, stop: &watch::Receiver<bool>) -> io::Result<Step> {
-        let grace = if session.me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
         let (me, key, vim, link) = (&mut session.me, &session.key, session.vim, &mut session.link);
         let step = async {
             if vim {
@@ -267,8 +280,7 @@ impl Load {
                 link.exchange(&command(n, Some(n)), |s| answer(s, n)).await?.map(Some)
             }
         };
-        let Waited { reply, call_us: call, took_us: waited } =
-            run::wait_reply(&self.history, me, stop, grace, step).await;
+        let Waited { reply, call_us: call, took_us: waited } = run::wait_reply(&self.history, me, stop, step).await;
         let outcome = if matches!(reply, Some(Ok(_))) { Outcome::Ok } else { Outcome::Unknown };
         if session.vim {
             self.history.write(me.client, 1, Op::Append(format!("w{n}.")), key, call, outcome)?;
@@ -300,34 +312,37 @@ impl Load {
             let broken = match self.step(&mut session, n, &stop).await? {
                 Step::Silent => return Ok(session),
                 Step::Broken(why) => Some(why),
-                // Обрыв виден и в паузе.
-                Step::Done => tokio::select! {
-                    biased;
-                    why = session.link.broken() => Some(why),
-                    () = stopped(stop.clone(), Duration::ZERO) => None,
-                    () = sleep(Duration::from_millis(self.args.pause_ms)) => None,
-                },
+                Step::Done => run::pause(session.link.broken(), &stop, self.args.pause_ms).await,
             };
             if let Some(why) = broken {
                 self.history.close(&mut session.me, why)?;
                 return Ok(session);
             }
         }
+        // Обрыв, замеченный только здесь, — тоже обрыв. Молчание до конца `DRAIN` им не считается.
         if session.vim {
             let quit = async {
-                let gone = session.link.exchange("\x1b:wq\r", |_| None::<()>).await;
-                gone.is_err() && session.link.child.wait().await.is_ok_and(|s| s.success())
+                let Err(why) = session.link.exchange("\x1b:wq\r", |_| None::<Infallible>).await;
+                // Сессия кончилась в любом случае; сохранён файл, только если vim и `ssh` вышли с нулём.
+                if session.link.child.wait().await.is_ok_and(|s| s.success()) { Ok(()) } else { Err(why) }
             };
-            session.checked = timeout(DRAIN, quit).await.unwrap_or(false);
+            match timeout(DRAIN, quit).await {
+                Ok(Ok(())) => session.checked = true,
+                Ok(Err(why)) => self.history.close(&mut session.me, why)?,
+                Err(_) => {}
+            }
         } else {
             let call = self.history.now();
             let last = command(n + 1, None);
-            let reply = timeout(DRAIN, session.link.exchange(&last, |s| answer(s, n + 1))).await;
-            if let Ok(Ok(Ok(tick))) = reply {
-                let read = Op::Read(tick.old.clone());
-                self.history.write(session.me.client, 1, read, &session.key, call, Outcome::Ok)?;
-                follow(&mut session.life, tick);
-                session.checked = true;
+            match timeout(DRAIN, session.link.exchange(&last, |s| answer(s, n + 1))).await {
+                Ok(Ok(Ok(tick))) => {
+                    let read = Op::Read(tick.old.clone());
+                    self.history.write(session.me.client, 1, read, &session.key, call, Outcome::Ok)?;
+                    follow(&mut session.life, tick);
+                    session.checked = true;
+                }
+                Ok(Ok(Err(why)) | Err(why)) => self.history.close(&mut session.me, why)?,
+                Err(_) => {}
             }
         }
         Ok(session)
@@ -398,7 +413,8 @@ pub async fn run(args: Args) -> Result<()> {
         } else {
             session.checked
         };
-        unread += usize::from(!read);
+        // Оборванная видна в `closed` и `unverified`, без keepalive обещаний нет.
+        unread += usize::from(!read && session.me.closed.is_none() && session.me.group != Group::NoKeepalive);
         lives.extend(session.life);
         clients.push(session.me);
     }
@@ -461,5 +477,14 @@ mod tests {
         assert_eq!(hidden("connect to host stand-name port 22: refused"), "connect to host ХОСТ port 22: refused");
         assert_eq!(hidden("root@stand: Permission denied (publickey)."), "ХОСТ Permission denied (publickey).");
         assert_eq!(hidden("closed by [fe80::1]:22"), "closed by ХОСТ");
+        // ssh печатает имя строчными, а в --to оно бывает любым.
+        assert_eq!(nameless("host stand.invalid: refused", "Stand.Invalid"), "host ХОСТ refused");
+    }
+
+    #[test]
+    fn the_host_key_warning_is_never_the_reason() {
+        let warning = "Warning: Permanently added '[stand]:22' (ED25519) to the list of known hosts.\r\n";
+        assert_eq!(last_said(warning), "");
+        assert_eq!(last_said(&format!("{warning}Permission denied\n\n")), "Permission denied");
     }
 }

@@ -59,13 +59,24 @@ pub fn client(client: u32, group: Group) -> Client {
 }
 
 /// Ждёт конца прогона и ещё `grace`.
-pub async fn stopped(mut stop: watch::Receiver<bool>, grace: Duration) {
+async fn stopped(mut stop: watch::Receiver<bool>, grace: Duration) {
     // Ошибка — отправителя нет: прогон тоже кончен.
     let _ = stop.wait_for(|s| *s).await;
     sleep(grace).await;
 }
 
-/// Ответ на команду клиента: ждём, пока прогон идёт, и ещё `grace` после.
+/// Пауза клиента между командами; кончается и по концу прогона. Обрыв виден и в ней: иначе он остался бы незамеченным
+/// до следующей команды или конца прогона. `Some` — соединение оборвалось.
+pub async fn pause<T>(broken: impl Future<Output = T>, stop: &watch::Receiver<bool>, ms: u64) -> Option<T> {
+    tokio::select! {
+        biased;
+        why = broken => Some(why),
+        () = stopped(stop.clone(), Duration::ZERO) => None,
+        () = sleep(Duration::from_millis(ms)) => None,
+    }
+}
+
+/// Ответ на команду клиента: ждём, пока прогон идёт, и ещё `DRAIN` после; без keepalive после конца не ждём.
 pub struct Waited<T> {
     /// `None` — не дождались.
     pub reply: Option<T>,
@@ -77,9 +88,9 @@ pub async fn wait_reply<T>(
     history: &History,
     me: &mut Client,
     stop: &watch::Receiver<bool>,
-    grace: Duration,
     command: impl Future<Output = T>,
 ) -> Waited<T> {
+    let grace = if me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
     let call_us = history.now();
     let reply = tokio::select! {
         reply = command => Some(reply),
