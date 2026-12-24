@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::history::{Op, Outcome, Record};
 
 const NEVER: i64 = i64::MAX;
 const ALWAYS: i64 = i64::MIN;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Kind {
     /// Подтверждённой записи нет, и её никто ни разу не прочитал.
     LostWrite,
@@ -27,7 +29,7 @@ pub enum Kind {
     NotLinearizable,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Violation {
     pub kind: Kind,
     pub key: String,
@@ -42,14 +44,14 @@ pub struct Violation {
 }
 
 /// Где отказ относительно окон. `Inside` и `Outside` — только если это верно при любой ошибке часов.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Class {
     Inside,
     Outside,
     Unclear,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Report {
     pub violations: Vec<Violation>,
     /// Подтверждённые записи (и начальные суммы), после которых или после последнего отказа ключ ни разу не прочитан: про
@@ -72,21 +74,21 @@ impl Report {
 }
 
 /// Отказ случился где-то в этом промежутке по часам bench.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Fault {
     pub from_us: i64,
     pub to_us: i64,
 }
 
 /// Окно без гарантии по часам контроллера; `to_us: None` — не закрыто.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Window {
     pub from_us: i64,
     pub to_us: Option<i64>,
 }
 
 /// Расхождение часов: «контроллер минус bench» лежит в `min_us..=max_us`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Offset {
     pub min_us: i64,
     pub max_us: i64,
@@ -99,11 +101,25 @@ impl Offset {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Failures<'a> {
     pub faults: &'a [Fault],
     pub windows: &'a [Window],
     pub offset: Offset,
+}
+
+/// Файл отказов для `lazarus-bench check`: сериализованный [`Failures`].
+#[derive(Debug, Default, Deserialize)]
+pub struct FailuresFile {
+    pub faults: Vec<Fault>,
+    pub windows: Vec<Window>,
+    pub offset: Offset,
+}
+
+impl FailuresFile {
+    pub fn failures(&self) -> Failures<'_> {
+        Failures { faults: &self.faults, windows: &self.windows, offset: self.offset }
+    }
 }
 
 impl Failures<'_> {
@@ -159,7 +175,7 @@ struct Seen<'a> {
 /// Проверяет историю. `Err` — история составлена неверно, судить по ней нельзя.
 pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
     let mut keys: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
-    for r in history {
+    for r in history.iter().filter(|r| !matches!(r.op, Op::Closed(_))) {
         if r.outcome == Outcome::Ok && r.return_us.is_none() {
             return Err(format!("ключ {}: операция ok без времени ответа", r.key));
         }
@@ -172,6 +188,7 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
             Op::Write(_) | Op::Read(_) => 0,
             Op::Append(_) | Op::List(_) => 1,
             Op::Fund(_) | Op::Total(_) => 2,
+            Op::Closed(_) => unreachable!("отброшено выше"),
         };
         let first = family(&ops[0].op);
         if ops.iter().any(|r| family(&r.op) != first) {
