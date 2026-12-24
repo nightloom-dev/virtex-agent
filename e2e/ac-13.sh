@@ -3,7 +3,7 @@
 # shellcheck source=e2e/cost.sh
 . "$(dirname "$0")/cost.sh"
 : "${AC13_MINUTES:=60}"
-: "${AC13_GAP_MS:=2}" # короче трёх таких шагов остановка машины не видна
+: "${AC13_GAP_MS:=1}" # короче трёх таких шагов остановка машины не видна
 
 e2e_start ac-13
 machine_up
@@ -14,4 +14,4 @@ protect
 cost_load $((AC13_MINUTES * 60)) --clients 8 --value-bytes 64 --pause-ms 20
 guest "$(unit .machine)" 'cat /tmp/gaps' >"$RUN/gaps.txt" || rm "$RUN/gaps.txt"
 cost_report soak "$RUN"
-judge AC-13 "${RESULT%.md}.json" --minutes "$AC13_MINUTES"
+judge_report AC-13 "${RESULT%.md}.json" --minutes "$AC13_MINUTES"

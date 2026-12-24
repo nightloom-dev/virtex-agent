@@ -53,4 +53,4 @@ for window in $AC14_WINDOWS; do
     point "$window" true
 done
 cost_report curve "$ALL"/*/
-judge AC-14 "${RESULT%.md}.json"
+judge_report AC-14 "${RESULT%.md}.json"

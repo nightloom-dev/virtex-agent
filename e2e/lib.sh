@@ -253,6 +253,23 @@ losses() {
     return "$code"
 }
 
+# judge_report AC-<n> ОТЧЁТ [АРГУМЕНТЫ series.py…] — вердикт по отчёту lazarus-bench на экран и в .md рядом с ним; код — от
+# вердикта.
+judge_report() {
+    local what=$1 report=$2 out code=0
+    [[ -n $report ]] || die "в results/ нет отчёта серии: сначала just bench"
+    out=$(python3 "$ROOT/e2e/series.py" "$what" "$report" "${@:3}") || code=$?
+    printf '\n## %s\n\n%s\n' "$what" "${out//$'\n'/$'\n\n'}" | tee -a "${report%.json}.md"
+    return "$code"
+}
+
+# series_last — отчёт последней серии `just bench`, пусто — её ещё не было. Имена в results/ начинаются со времени;
+# контрольный прогон лежит рядом: …-bench-control.json.
+series_last() {
+    local all=("$ROOT"/results/*-bench.json)
+    [[ ! -e ${all[-1]} ]] || echo "${all[-1]}"
+}
+
 e2e_cleanup() {
     [[ -z ${PAUSED:-} ]] || ctrl_resume
     # Прогон прерван: без журнала не понять, на чём.

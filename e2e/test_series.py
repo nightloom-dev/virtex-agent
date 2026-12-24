@@ -232,8 +232,7 @@ class Scripts(unittest.TestCase):
 
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (self.root / "deploy/run").mkdir(parents=True)
-        shutil.copy(HERE.parent / "deploy/run/lib.sh", self.root / "deploy/run")
+        shutil.copytree(HERE.parent / "deploy/run", self.root / "deploy/run")
         shutil.copytree(HERE, self.root / "e2e", ignore=shutil.ignore_patterns("__pycache__"))
         self.results = self.root / "results"
         self.results.mkdir()
