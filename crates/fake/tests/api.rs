@@ -417,8 +417,8 @@ async fn capture_answers_before_the_point_is_taken() {
 
 #[test]
 fn no_delay_is_zero_by_default() {
-    let Delays { taken, ready, empty, image, copy, stop, start } = Delays::default();
-    for delay in [taken, ready, empty, image, copy, stop, start] {
+    let Delays { taken, ready, empty, image, copy, stop, start, guest } = Delays::default();
+    for delay in [taken, ready, empty, image, copy, stop, start, guest] {
         assert!(!delay.is_zero() && delay < Duration::from_secs(1), "{delay:?}");
     }
 }

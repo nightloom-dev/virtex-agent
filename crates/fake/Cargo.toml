@@ -5,6 +5,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+contracts.workspace = true
 virtax-control-api.workspace = true
 virtax-cluster-proto.workspace = true
 virtax-machine.workspace = true

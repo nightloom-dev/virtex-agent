@@ -93,6 +93,8 @@ impl State {
         let Some(point) = self.points.get_mut(id).filter(|p| p.failed.is_none()) else { return };
         point.ready = true;
         let (of, held) = (point.of.clone(), point.disks.clone());
+        // При равных сроках этот таймер может опередить таймер снимка.
+        self.snapshot(id);
         for held in held {
             self.ready_disk(&held.disk);
         }
@@ -137,6 +139,7 @@ impl State {
 
     fn remove_point(&mut self, id: &str) -> Result<points::RemoveAnswer, Status> {
         let point = self.points.remove(id).ok_or_else(|| refusal::no_point(id))?;
+        self.snapshots.remove(id);
         let mut happened = vec![What::PointRemoved(events::PointRemoved { point: point.id, of: point.of })];
         for held in point.disks {
             self.disks.remove(&held.disk);

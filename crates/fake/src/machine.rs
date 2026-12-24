@@ -1,13 +1,17 @@
 //! `Machine` и `Inside/Services`.
 
+use contracts::virtax_init::Why;
+use tonic::Streaming;
+use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 use virtax_cluster_proto::{Placed, Wanted};
 use virtax_control_api::cluster::{self as events, event::What};
-use virtax_control_api::inside::{ServicesRequest, inside_server::Inside};
+use virtax_control_api::inside::{self, ServicesRequest, inside_server::Inside};
 use virtax_control_api::machine::{self as api, machine_server::Machine};
 use virtax_machine::proto::{self as model, Phase, device::Kind as Device, not_ready, start::From};
 
-use crate::{Api, NETWORK, State, WORKERS, describe, matches, now, refusal};
+use crate::guest::configure;
+use crate::{Api, NETWORK, State, WORKERS, describe, hosted, matches, now, refusal};
 
 const STOPPED: &str = "its machine stopped before the point's state was kept";
 
@@ -147,6 +151,9 @@ impl State {
         }
         describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
         machine.id = self.new_id("mch");
+        if let Some(memory) = machine.from.as_ref().and_then(|point| self.snapshots.get(point)) {
+            self.memory.insert(machine.id.clone(), memory.clone());
+        }
         // Ответ `Create` — ещё `stopped`; запуск следует за ним.
         self.happen(What::MachineCreated(events::MachineCreated { machine: machine.id.clone() }));
         self.machines.insert(machine.id.clone(), machine.clone());
@@ -158,16 +165,19 @@ impl State {
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
 
-    /// Машина доходит до того, чего от неё хотят, если её за это время не удалили.
-    fn arrive(&mut self, id: &str) {
-        let Some(machine) = self.machines.get_mut(id).filter(|m| m.phase != m.wanted) else { return };
+    /// Машина доходит до того, чего от неё хотят, если её за это время не удалили. Ответ — как у `boot`.
+    fn arrive(&mut self, id: &str) -> Option<bool> {
+        let machine = self.machines.get_mut(id).filter(|m| m.phase != m.wanted)?;
         let (from, to) = (machine.phase, machine.wanted);
         machine.phase = to;
         self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
         if to == i32::from(Phase::Stopped) {
+            self.memory.remove(id);
             // Что не успело стать готовым до самой остановки, уже не станет.
             self.fail_points(id, STOPPED);
+            return None;
         }
+        self.boot(id)
     }
 
     fn remove(&mut self, id: &str) -> Result<api::RemoveAnswer, Status> {
@@ -181,6 +191,7 @@ impl State {
             Device::Net(_) => None,
         });
         let answer = api::RemoveAnswer { removed: id.to_owned(), left: left.collect() };
+        self.memory.remove(id);
         self.happen(What::MachineRemoved(events::MachineRemoved { machine: id.to_owned() }));
         Ok(answer)
     }
@@ -227,7 +238,12 @@ impl Machine for Api {
         let delay = self.0.lock().delays.start;
         let machine = self.0.change(|state| state.create(request.into_inner()))?;
         let id = machine.id.clone();
-        self.0.later(delay, move |state| state.arrive(&id));
+        let world = self.0.clone();
+        self.0.later(delay, move |state| {
+            if let Some(hook) = state.arrive(&id) {
+                world.greet(state, id, hook);
+            }
+        });
         Ok(Response::new(machine))
     }
 
@@ -270,7 +286,10 @@ impl Machine for Api {
         let delay = self.0.lock().delays.stop;
         let wanted = self.0.change(|state| state.stop(&request.into_inner().machine))?;
         let id = wanted.machine.clone();
-        self.0.later(delay, move |state| state.arrive(&id));
+        // Остановившейся машине говорить нечего.
+        self.0.later(delay, move |state| {
+            let _ = state.arrive(&id);
+        });
         Ok(Response::new(wanted))
     }
 
@@ -290,6 +309,8 @@ impl Machine for Api {
         })?;
         // Ответ — это «принято»; сам снимок делается позже и снаружи виден только по `Ready`.
         let id = point.id.clone();
+        let taken = id.clone();
+        self.0.later(delays.taken, move |state| state.snapshot(&taken));
         self.0.later(delays.taken.saturating_add(delays.ready), move |state| state.keep(&id));
         Ok(Response::new(crate::storage::public(&point)))
     }
@@ -306,9 +327,30 @@ impl Inside for Api {
         let machine = self.0.change(|state| {
             let machine = state.machine(&request.machine)?;
             let inside = machine.inside.as_mut().ok_or_else(|| refusal::no_init(&request.machine))?;
-            inside.services = request.services;
-            Ok::<_, Status>(machine.clone())
+            let before = std::mem::replace(&mut inside.services, request.services);
+            let machine = machine.clone();
+            // Ответа агента `Services` не ждёт.
+            if state.run_agent(&machine.id) {
+                self.0.greet(state, machine.id.clone(), false);
+            } else if state.listens(&machine.id) {
+                let services = machine.inside.iter().flat_map(|inside| &inside.services);
+                let changed = services
+                    .filter(|used| used.service == contracts::GUEST_SERVICE)
+                    .find(|used| !before.contains(used));
+                if let Some(used) = changed {
+                    let told = configure(&machine.id, used, Why::ConfigChanged);
+                    tokio::spawn(self.0.clone().tell(machine.id.clone(), told));
+                }
+            }
+            Ok::<_, Status>(machine)
         })?;
         Ok(Response::new(machine))
+    }
+
+    async fn call(
+        &self,
+        request: Request<Streaming<inside::CallRequest>>,
+    ) -> Result<Response<BoxStream<inside::Chunk>>, Status> {
+        hosted::inside_call(&self.0, request.into_inner()).await
     }
 }

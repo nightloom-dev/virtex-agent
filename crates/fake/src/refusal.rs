@@ -4,6 +4,7 @@
 use prost::Message;
 use tonic::{Code, Status};
 use virtax_control_api::cluster as api;
+use virtax_control_api::inside;
 use virtax_machine::proto as model;
 
 #[derive(Clone, PartialEq, Message)]
@@ -132,6 +133,21 @@ pub fn nothing_to_run(disk: &str) -> Status {
 pub fn no_init(machine: &str) -> Status {
     let detail = model::NoInit { machine: machine.to_owned() };
     conflict("nothing of virtax runs inside an efi machine", "machine.NoInit", &detail)
+}
+
+/// `asked` — адрес или машина, которых нет у этого воркера.
+pub fn no_caller(asked: &str) -> Status {
+    let detail = virtax_cluster_proto::NoSuchCaller { address: asked.to_owned() };
+    missing("no machine on this worker has this address", "cluster.NoSuchCaller", &detail)
+}
+
+pub fn no_service(service: &str) -> Status {
+    let detail = inside::NoSuchService { service: service.to_owned() };
+    missing("the machine has no such guest service", "init.NoSuchService", &detail)
+}
+
+pub fn nothing_listens() -> Status {
+    missing("nothing listens there inside the machine", "init.NothingListens", &inside::NothingListens {})
 }
 
 pub fn not_given(field: &str) -> Status {
