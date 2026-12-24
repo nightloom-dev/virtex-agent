@@ -109,6 +109,10 @@ case $what in
                 cable up
                 inside iptables-legacy -w 5 -t mangle -F POSTROUTING
                 while [[ $1 != -- ]]; do [[ $1 != --config ]] || config=$2; shift; done
+                # Предел паузы между повторами соединение берёт у слушающего сокета, поэтому он нужен раньше Redis. Без
+                # него после долгой пересадки пауза — 10 с: повтор пришёл бы уже к новому запуску агента, и утечки не
+                # было бы видно.
+                inside sh -c 'echo 1000 >/proc/sys/net/ipv4/tcp_rto_max_ms'
                 inside redis-server "${@:2}" --daemonize yes --dir "$STUB" --pidfile "$STUB/redis-pid" >/dev/null
                 agent_loop "$(<"$STUB/loop")" </dev/null >/dev/null 2>"$STUB/agent.log" &
                 agent_up
