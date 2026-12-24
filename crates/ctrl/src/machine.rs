@@ -170,6 +170,13 @@ impl Machine {
         }
     }
 
+    /// Что стало известно при подготовке, до [`Event::Prepared`]: поколение машины и номер, выше которого начинать эпохи, —
+    /// прошлый запуск контроллера мог оставить точки и запечатанные агентом эпохи (ADR-0016).
+    pub fn resume(&mut self, term: u64, epoch: u64) {
+        self.term = term;
+        self.epoch = epoch;
+    }
+
     pub fn state(&self) -> State {
         match self.halted {
             Some(state) => state,
