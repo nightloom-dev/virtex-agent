@@ -7,15 +7,16 @@
 DOOR=${LAZARUS_DOOR:-10.64.255.201} # адрес lazarus-host из cluster.toml: к нему агент пропускает без удержания
 # Агент во флагах vx machine create. Пустой массив — та же машина без агента: с ней сравнивают.
 AGENT_SERVICE=(--service lazarus-guest --config "lazarus-guest={\"door\":\"$DOOR:7601\"}")
+REDIS=(--command redis-server -- --save '' --appendonly no --protected-mode no) # голый Redis без записи на диск
 : "${AGENT_MEMORY:=256M}"
 : "${AGENT_WAIT_S:=120}" # срок любого ответа из машины: Redis, агент, очередь
 
-# agent_create СЕТЬ ВОРКЕР [ФЛАГИ vx machine create…] — машина с агентом; без флагов в ней голый Redis без записи на
-# диск. Звать не в $(…): задаёт MACHINE и ADDRESS.
+# agent_create СЕТЬ ВОРКЕР [ФЛАГИ vx machine create…] — машина с агентом; без флагов — REDIS. Звать не в $(…): задаёт
+# MACHINE и ADDRESS.
 agent_create() {
     local net=$1 on=$2 template disk out
     shift 2
-    (($#)) || set -- --command redis-server -- --save '' --appendonly no --protected-mode no
+    (($#)) || set -- "${REDIS[@]}"
     template=$(disk_template)
     disk=$(disk_copy "$template")
     out=$(make machine create "$disk" --name lazarus-agent --on "$on" --cpus 1 --memory "$AGENT_MEMORY" \
