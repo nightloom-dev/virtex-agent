@@ -135,6 +135,16 @@ async fn late_answer_to_the_previous_run_does_not_finish_a_new_call() {
     assert_eq!(call.await.unwrap().unwrap().sealed, 2);
 }
 
+/// Пока `first` бьётся полсекунды, пропажа приходит одна — о `worker-1`.
+async fn only_second_is_lost(first: &Host, events: &mut mpsc::UnboundedReceiver<LinkEvent>) {
+    for _ in 0..5 {
+        first.say(heartbeat());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(events.try_recv(), Ok(LinkEvent::HeartbeatLost { worker: "worker-1".into() }));
+    assert!(events.try_recv().is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_workers_do_not_mix_up() {
     let (link, mut events, _) = link(LOCAL);
@@ -155,26 +165,15 @@ async fn two_workers_do_not_mix_up() {
     assert!(!to_first.is_finished());
 
     // Сосед замолчал: пропажа только о нём.
-    let lost = || Ok(LinkEvent::HeartbeatLost { worker: "worker-1".into() });
     second.say(heartbeat());
-    for _ in 0..5 {
-        first.say(heartbeat());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(events.try_recv(), lost());
-    assert!(events.try_recv().is_err());
+    only_second_is_lost(&first, &mut events).await;
     second.say(heartbeat());
     assert_eq!(events.recv().await, Some(LinkEvent::HeartbeatBack { worker: "worker-1".into() }));
 
     // Сосед оборвался: его вызов завершён, вызов первого ждёт дальше.
     drop(second);
     assert_eq!(to_second.await.unwrap().unwrap_err().code(), Code::Unavailable);
-    for _ in 0..5 {
-        first.say(heartbeat());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(events.try_recv(), lost());
-    assert!(events.try_recv().is_err());
+    only_second_is_lost(&first, &mut events).await;
     assert!(!to_first.is_finished());
     first.say(answered(asked_first.call, 0, 4));
     assert_eq!(to_first.await.unwrap().unwrap().sealed, 4);
