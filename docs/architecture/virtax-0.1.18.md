@@ -201,8 +201,22 @@ ADR-0018. По одному-двум прогонам, без KVM: экспер�
 - На сокете `virtax.cluster.Hosted`: `WhoIs{address}` → `Placed` (машина этого воркера; чужой адрес — ошибка «no machine on
   this worker has this address») и `Call` — поток `HostedCallRequest`: первым `start{machine, service, method}`, потом
   `chunk{bytes}`; ответ — поток `HostedChunk{bytes}`. `method` — полный путь, `/lazarus.v1.Guard/Seal`.
+- **[эмуляция]** Отказы самого virtax несут подробности (`details`), отказы агента — нет, только его код и текст:
+
+  | Что спросили | Код | Подробности |
+  | --- | --- | --- |
+  | `WhoIs`: чужой, незнакомый, кривой адрес | `NOT_FOUND` | `virtax.cluster.NoSuchCaller` |
+  | `Call`: машина на другом воркере, остановлена, не существует | `NOT_FOUND` | `virtax.cluster.NoSuchCaller` |
+  | `Call`: у машины нет такого сервиса | `NOT_FOUND` | `virtax.init.NoSuchService` |
+  | `Call`: машина стоит на паузе своего `Capture` | `FAILED_PRECONDITION`, сразу | `virtax.machine.WrongPhase{PAUSED}` |
+  | `Call`: у агента нет такого метода | `UNIMPLEMENTED` | нет |
+
+  Без разбора подробностей отказ на паузе не отличить от отказа агента (`FAILED_PRECONDITION` — «эпоха не запечатана»).
 - Пакеты машины приходят с её собственным адресом. Правила egress доступ к host-сервису не закрывают. Имени своего воркера
   сервис не узнаёт ниоткуда.
+- **[эмуляция]** Список host-сервисов у каждого узла свой, в `/etc/virtax/worker.toml`; `vx host-service list` показывает то,
+  что записано у узла управления. Новый образ воркер берёт, когда перезапустили `virtax-worker` с новым конфигом; машины при
+  этом работают дальше.
 
 ## Guest-сервис
 
