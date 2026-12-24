@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use virtax::{
-    Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, Error, Machine, MachineId, Missing, Net,
-    Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
+    Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, EnvValue, Error, Machine, MachineId, Missing,
+    Net, Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
 };
 use virtax_control_api::cluster::{EventsRequest, event::What};
 
@@ -333,7 +333,7 @@ async fn a_disk_is_not_ready_when_the_call_answers() {
     assert!(matches!(refused, Err(Error::Invalid(virtax::Invalid::NothingToRun { .. }))), "{refused:?}");
     an_hour_later().await;
     let ready = client.disk(&image.id).get().await.expect("диск");
-    assert_eq!((ready.state, ready.size), (DiskState::Ready, virtax::Bytes::gib(1)));
+    assert_eq!((ready.state, ready.size), (DiskState::Ready, virtax::Bytes::gib(10)));
     assert!(ready.says.is_some(), "слова образа приходят с готовностью");
 
     fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
@@ -395,6 +395,16 @@ async fn a_point_tells_what_is_inside_the_machine() {
     client.machine(&running.id).add_service(UsesService::new("lazarus-guest")).await.expect("сервис");
     let inside = client.machine(&running.id).get().await.expect("машина").inside.expect("внутри");
     assert_eq!(inside.services.len(), 1);
+    // Названное при `Create` вместе с тем, что не названо и взято из образа.
+    assert_eq!(
+        (inside.run.command.as_slice(), inside.run.args.as_slice()),
+        (&["/main.sh".into()][..], &["redis".into()][..])
+    );
+    assert_eq!(inside.run.workdir.as_deref(), Some("/"));
+    let env = &inside.environment.env;
+    assert_eq!(env.get("ROLE"), Some(&EnvValue::Text("primary".into())));
+    let path = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    assert_eq!(env.get("PATH"), Some(&EnvValue::Text(path.into())));
 
     let captured = client.machine(&running.id).capture().await.expect("снимок");
     assert_eq!(captured.inside.as_ref(), Some(&inside));

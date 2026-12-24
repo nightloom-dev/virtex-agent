@@ -9,6 +9,9 @@ use virtax_machine::proto::{self as model, Disk, Point, not_ready};
 
 use crate::{Api, CONTROL, State, WORKERS, describe, matches, now, refusal};
 
+/// `PATH` образа, увиденный на virtax 0.1.18 в эмуляции.
+const IMAGE_PATH: &str = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 impl State {
     fn disk(&self, id: &str) -> Result<&Disk, Status> {
         self.disks.get(id).ok_or_else(|| refusal::no_disk(id))
@@ -170,6 +173,9 @@ impl Disks for Api {
         let says = model::ImageSays {
             command: vec![format!("/usr/bin/{name}")],
             image: request.image.clone(),
+            args: vec![name.to_owned()],
+            env: [("PATH".to_owned(), IMAGE_PATH.to_owned())].into(),
+            workdir: Some("/".to_owned()),
             ..model::ImageSays::default()
         };
         // Размер и `says` диска из образа известны, только когда он готов.
@@ -179,7 +185,7 @@ impl Disks for Api {
         let id = disk.id.clone();
         self.0.later(delay, move |state| {
             if let Some(disk) = state.disks.get_mut(&id) {
-                (disk.size, disk.says) = (1 << 30, Some(says));
+                (disk.size, disk.says) = (10 << 30, Some(says));
             }
             state.ready_disk(&id);
         });

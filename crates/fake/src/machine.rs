@@ -129,6 +129,15 @@ impl State {
             if run.command.is_empty() {
                 return Err(refusal::nothing_to_run(&boot));
             }
+            if run.args.is_empty() {
+                run.args = says.args;
+            }
+            run.workdir = run.workdir.take().or(says.workdir);
+            let env = &mut inside.environment.get_or_insert_default().env;
+            for (name, text) in says.env {
+                let value = model::EnvValue { env_value: Some(model::env_value::EnvValue::Value(text)) };
+                env.entry(name).or_insert(value);
+            }
             machine.inside = Some(inside);
         }
         let block = model::BlockDevice { name: "boot".to_owned(), disk: boot.clone(), mount_at: None };
