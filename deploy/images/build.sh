@@ -11,7 +11,7 @@ IPTABLES_SHA256=d87303d55ef8c92bcad4dd3f978b26d272013642b029425775f5bad1009fe7b2
 TARGET=x86_64-unknown-linux-musl
 
 need LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE
-# До перезапуска virtax-worker новый образ под старым тегом не берётся (проверено в эмуляции): тег — коммит.
+# Воркер не берёт новый образ под старым тегом (проверено в эмуляции), поэтому тег — коммит.
 for name in LAZARUS_GUEST_IMAGE LAZARUS_HOST_IMAGE; do
     ref=${!name}
     [[ ${ref##*/} == *:* && $ref != *:latest ]] || die "$name: нужен свой тег, не latest (например, коммит)"

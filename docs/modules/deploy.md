@@ -95,7 +95,8 @@
 
 - `just images` (`deploy/images/build.sh`) — `lazarus-guest` (агент, `iptables`, `ip6tables`) и `lazarus-host`, оба
   `FROM scratch`, бинарники в корне. Имена с тегом — `LAZARUS_GUEST_IMAGE`, `LAZARUS_HOST_IMAGE`; тег — не `latest`:
-  под старым тегом воркер новый образ не берёт. iptables-legacy собирается из исходников с закреплённой суммой.
+  под старым тегом воркер новый образ не берёт. iptables-legacy (GPL-2.0) собирается из исходников с закреплённой
+  суммой; текст лицензии и адрес исходников лежат в образе агента, в `licenses/`.
 - `just check-images` — iptables из образа агента ставит и удаляет правило NFQUEUE в сетевом namespace (*на ядре
   Linux*); без IPv6 в ядре `ip6tables` не проверяется, и скрипт это говорит.
 - `just publish` — `docker push` обоих образов; сборка сама ничего не отправляет.
