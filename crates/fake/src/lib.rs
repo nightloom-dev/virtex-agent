@@ -50,8 +50,6 @@ pub struct Delays {
     pub empty: Duration,
     /// От ответа `Disk/FromImage` до `Ready` диска.
     pub image: Duration,
-    /// От ответа `Disk/Copy` до `Ready` копии.
-    pub copy: Duration,
     /// От ответа `Stop` до фазы `stopped`.
     pub stop: Duration,
     /// От ответа `Create` до фазы `running`.
@@ -63,16 +61,7 @@ pub struct Delays {
 impl Default for Delays {
     fn default() -> Self {
         let small = Duration::from_millis(20);
-        Self {
-            taken: small,
-            ready: small,
-            empty: small,
-            image: small,
-            copy: small,
-            stop: small,
-            start: small,
-            guest: small,
-        }
+        Self { taken: small, ready: small, empty: small, image: small, stop: small, start: small, guest: small }
     }
 }
 

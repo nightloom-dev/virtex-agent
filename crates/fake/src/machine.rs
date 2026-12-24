@@ -161,7 +161,12 @@ impl State {
     }
 
     fn stop(&mut self, id: &str) -> Result<Wanted, Status> {
-        self.machine(id)?.wanted = Phase::Stopped.into();
+        let machine = self.machine(id)?;
+        machine.wanted = Phase::Stopped.into();
+        // Не запускавшаяся уже стоит: фазу она менять не будет, и воркер у неё забирают сразу.
+        if machine.phase() == Phase::Stopped {
+            machine.on = None;
+        }
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
 
@@ -170,6 +175,10 @@ impl State {
         let machine = self.machines.get_mut(id).filter(|m| m.phase != m.wanted)?;
         let (from, to) = (machine.phase, machine.wanted);
         machine.phase = to;
+        // Остановленная машина ни на каком воркере не стоит.
+        if to == i32::from(Phase::Stopped) {
+            machine.on = None;
+        }
         self.happen(What::MachinePhase(events::MachinePhase { machine: id.to_owned(), from, to }));
         if to == i32::from(Phase::Stopped) {
             self.memory.remove(id);
@@ -312,7 +321,7 @@ impl Machine for Api {
         let taken = id.clone();
         self.0.later(delays.taken, move |state| state.snapshot(&taken));
         self.0.later(delays.taken.saturating_add(delays.ready), move |state| state.keep(&id));
-        Ok(Response::new(crate::storage::public(&point)))
+        Ok(Response::new(point))
     }
 
     async fn egress(&self, request: Request<api::EgressRequest>) -> Result<Response<Placed>, Status> {
