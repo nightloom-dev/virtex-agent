@@ -41,7 +41,7 @@ cost_load() {
         if sample; then (pool_has "$COST_SPARE" "$PLACE") || break; fi
     done
     load_stop
-    sample || true # события, пришедшие после последней выборки
+    within "$E2E_WAIT_S" "выборка после нагрузки" sample # без последних событий журнал в папке был бы неполным
     [[ $GUARDED == false ]] || clock_stop
 }
 
