@@ -1672,3 +1672,153 @@ async fn what_the_cluster_says_about_the_point_is_an_alarm_until_it_is_ready() {
     rig.fake.start_pool();
     assert_eq!(rig.told(alarm).await, Alarm { text: why, raised: false });
 }
+
+impl Rig {
+    /// То, что делает человек перед `stop` (ADR-0021); `--label` заменяет все метки сразу.
+    async fn switch_off(&self, machine: &str) {
+        self.client.machine(machine).update().label("lazarus.protect", "off").await.expect("метка");
+    }
+
+    async fn stop(&self, machine: &str) {
+        self.client.machine(machine).stop().force().wait().await.expect("остановка");
+    }
+
+    /// Ждёт конца защиты и проверяет, что от неё ничего не осталось и failover не было. Отдаёт причину.
+    async fn ended(&mut self, unit: &str) -> String {
+        let why = self.state(unit, State::Unspecified).await;
+        assert!(self.cloud.points(unit).await.expect("точки").is_empty(), "точки удалены");
+        assert_eq!(self.fleet.journal().units(""), []);
+        assert!(self.steps(2).is_empty(), "{:?}", self.steps(2));
+        why
+    }
+
+    /// Машин в кластере, не считая стоянки.
+    async fn machines(&self) -> Vec<String> {
+        let all = self.client.machines().list().await.expect("машины");
+        let users = all.into_iter().filter(|machine| !machine.labels.contains_key("lazarus"));
+        users.map(|machine| machine.id.to_string()).collect()
+    }
+
+    async fn refused(&self, machine: &str) -> Status {
+        let mut call = self.fleet.protect(machine, WORKERS[1]);
+        call.recv().await.expect("ответ оператору").expect_err("отказ")
+    }
+}
+
+#[tokio::test]
+async fn machine_switched_off_by_its_label_is_stopped_and_removed_for_good() {
+    let mut rig = rig(settings()).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.switch_off(&unit).await;
+    rig.stop(&unit).await;
+    rig.client.machine(unit.as_str()).remove().await.expect("удаление");
+    assert!(rig.ended(&unit).await.contains("lazarus.protect=off"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.machines().await, Vec::<String>::new());
+}
+
+/// Повтор для защищаемой и `Protect` заново: оба отказ. Подделка о самой метке событием не говорит.
+#[tokio::test]
+async fn protect_of_a_switched_off_machine_is_refused_and_ends_the_protection() {
+    let (mut rig, machine, _host) = guarded().await;
+    rig.switch_off(&machine).await;
+    for _ in 0..2 {
+        let refused = rig.refused(&machine).await;
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert!(refused.message().contains("lazarus.protect=off"), "{refused}");
+        rig.fleet.journal().units("").iter().for_each(|unit| assert_ne!(unit.state(), State::Arming));
+    }
+    rig.state(&machine, State::Unspecified).await;
+}
+
+/// Событие о метке прошло мимо: её видит первый шаг failover, до решения.
+#[tokio::test]
+async fn dead_node_of_a_switched_off_machine_is_not_failed_over() {
+    let mut rig = rig(settings()).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    rig.switch_off(&unit).await;
+    rig.fake.kill_worker(WORKERS[0]);
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+    assert!(rig.ended(&unit).await.contains("lazarus.protect=off"));
+    assert_eq!(rig.machines().await, [unit]);
+}
+
+/// Машину без метки остановили и удалили, а решения ещё нет: и по событию о ней, и по смерти узла.
+#[tokio::test]
+async fn machine_removed_by_a_human_before_the_verdict_is_not_raised() {
+    for dead_node in [false, true] {
+        let mut rig = rig(settings()).await;
+        let (unit, _hosts, _port) = served(&mut rig).await;
+        rig.cloud.deaf.store(true, Ordering::SeqCst);
+        rig.stop(&unit).await;
+        rig.client.machine(unit.as_str()).remove().await.expect("удаление");
+        rig.inject(match dead_node {
+            true => CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false },
+            false => CloudEvent::Machine { machine: unit.clone() },
+        })
+        .await;
+        assert!(rig.ended(&unit).await.contains("записи о машине нет"));
+        assert_eq!(rig.machines().await, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn machine_stopped_without_the_label_is_failed_over() {
+    let mut rig = rig(settings()).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.stop(&unit).await;
+    rig.failed_over(&unit).await;
+    assert_eq!(rig.unit().term, 2);
+}
+
+#[tokio::test]
+async fn label_set_after_the_verdict_does_not_stop_the_failover() {
+    let mut rig = rig(settings()).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    let point = rig.unit().point;
+    rig.cloud.failover().decide(&point, 2).await.expect("решение");
+    rig.switch_off(&unit).await;
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+    rig.step(2, Step::Promoted).await;
+    assert_ne!(rig.unit().machine, unit);
+}
+
+#[tokio::test]
+async fn window_open_when_protection_ends_is_closed() {
+    let merge = Duration::from_secs(3);
+    let two = machine::Settings { generation: 2, merge, idle: Duration::MAX, ..Default::default() };
+    let (mut rig, machine, host) = brisk_guarded(two).await;
+    for n in 0..2 {
+        rig.dirty(&host, &machine, &format!("p{n}")).await;
+        rig.released(&machine).await;
+    }
+    let opened = rig.told(|what| match what {
+        What::WindowOpened(opened) => Some(opened),
+        _ => None,
+    });
+    let opened = opened.await;
+    rig.switch_off(&machine).await;
+    rig.stop(&machine).await;
+    let closed = rig.told(|what| match what {
+        What::WindowClosed(closed) => Some(closed),
+        _ => None,
+    });
+    let closed = closed.await;
+    assert_eq!((closed.kind, closed.base_epoch), (opened.kind, opened.base_epoch));
+    rig.ended(&machine).await;
+}
+
+#[tokio::test]
+async fn new_controller_drops_the_points_of_a_switched_off_machine_and_does_not_show_it() {
+    let (mut rig, machine, _host) = guarded().await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    let labels = [("lazarus.standby", WORKERS[1]), ("lazarus.protect", "off")];
+    let update = rig.client.machine(machine.as_str()).update();
+    labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await.expect("метки");
+    assert!(!rig.cloud.points(&machine).await.expect("точки").is_empty());
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings());
+    rig.points_settle(&machine, 0).await;
+    assert_eq!(rig.fleet.journal().units(""), []);
+}

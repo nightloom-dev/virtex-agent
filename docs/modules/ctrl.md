@@ -14,6 +14,7 @@
 
 - Бинарь `lazarus-ctrl`: окружение — deploy.md, порт 7600, пинги HTTP/2 по 500 мс; SIGTERM машины не отпирает.
 - На порту `Link` (для `lazarus-host`) и `Operator` (для `cli`, `bench`), у каждого свой токен (ADR-0014).
+- Защиту кончают меткой `lazarus.protect=off` на машине, потом `stop` и `remove`; `Protect` такой — отказ (ADR-0021).
 
 ### Автомат — `lazarus_ctrl::machine`
 
@@ -64,6 +65,7 @@
 | Где | Метка | Значение |
 | --- | --- | --- |
 | `Machine` | `lazarus.standby` | резервный воркер, с ответа агента; на точку не переносится |
+| `Machine` | `lazarus.protect` | `off`, ставит человек: защита окончена |
 | новая `Machine` | `lazarus.unit` | id защиты |
 | `Point` | `lazarus.term`, `lazarus.epoch` | поколение контроллера и номер эпохи |
 | `Point` | `lazarus.boot_id` | `boot_id` из `SealAnswer` этой эпохи |

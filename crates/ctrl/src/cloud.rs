@@ -20,12 +20,21 @@ const EPOCH: &str = "lazarus.epoch";
 const BOOT_ID: &str = "lazarus.boot_id";
 /// Метка защищаемой машины: по ней новый запуск находит, что защищать и где поднимать.
 pub(crate) const STANDBY: &str = "lazarus.standby";
+/// Метка, которой человек кончает защиту машины (ADR-0021).
+const PROTECT: (&str, &str) = ("lazarus.protect", "off");
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.
 const QUEUED: usize = 64;
 
 /// Поколение контроллера с метки машины; без неё — первое.
 pub(crate) fn term(labels: &BTreeMap<String, String>) -> u64 {
     labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1)
+}
+
+/// Почему защита машины окончена, судя по её записи; `None` — не окончена. Решения о failover сильнее (ADR-0021).
+pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
+    let Some(machine) = record else { return Some("записи о машине нет: удалил человек") };
+    let (label, off) = PROTECT;
+    machine.labels.get(label).is_some_and(|value| value == off).then_some("метка lazarus.protect=off")
 }
 
 /// Почему действие не вышло.

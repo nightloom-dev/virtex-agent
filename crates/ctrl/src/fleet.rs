@@ -11,6 +11,7 @@ use tonic::Status;
 
 use crate::access::Workers;
 use crate::cloud::{self, Cloud, CloudEvent, Node, STANDBY};
+use crate::failover;
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
@@ -170,9 +171,15 @@ async fn restore(common: Arc<Common>, units: Units) {
         }
         tokio::time::sleep(common.settings.machine.retry).await;
     };
+    let mut ended = JoinSet::new();
     for machine in machines {
         let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
         let id = machine.id.to_string();
+        // Защиту кончили без нас или не доделали: остались только точки. С решением на них failover не окончен.
+        if cloud::unprotected(Some(&machine)).is_some() {
+            ended.spawn(discard_undecided(common.clone(), id));
+            continue;
+        }
         // Сначала журнал, потом приём: помеченная видна в `Status`, чем бы ни кончилась уже идущая подготовка. Знакомую
         // журналу подготовил `protect` оператора.
         let new = common.journal.expect(&id, &machine.name, cloud::term(&machine.labels), &standby);
@@ -180,6 +187,20 @@ async fn restore(common: Arc<Common>, units: Units) {
         if new && units.get(&id).is_none_or(|unit| unit.inbox.is_closed()) {
             begin(&common, &mut units, &id, standby, None);
         }
+    }
+    while ended.join_next().await.is_some() {}
+}
+
+async fn discard_undecided(common: Arc<Common>, id: String) {
+    let points = loop {
+        match unit::within(common.settings.cloud_timeout, common.cloud.points(&id)).await {
+            Ok(points) => break points,
+            Err(why) => tracing::warn!(machine = id, ?why, "точки не прочитаны"),
+        }
+        tokio::time::sleep(common.settings.machine.retry).await;
+    };
+    if points.iter().all(|point| failover::decided(&point.labels).is_none()) {
+        unit::discard(&common, &[(id, Vec::new())]).await;
     }
 }
 
