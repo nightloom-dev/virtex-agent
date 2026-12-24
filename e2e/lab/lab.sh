@@ -48,7 +48,7 @@ memory() { if [[ $1 == control && $(layout) == cluster ]]; then echo "${LAB_MEM_
 
 accel() {
     if [[ ${LAB_ACCEL:-} == tcg ]]; then
-        echo "-accel tcg,thread=multi,tb-size=512 -cpu max,la57=off"
+        echo "-accel tcg,thread=multi -cpu max,la57=off" # tb-size не ограничивать: машины virtax начинают перезагружаться
         return
     fi
     [[ -r /dev/kvm && -w /dev/kvm ]] || die "нет доступа к /dev/kvm. Без него — LAB_ACCEL=tcg: эмуляция, времена и числа непригодны"
