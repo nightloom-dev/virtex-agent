@@ -10,9 +10,9 @@ need_cmd jq git setsid
 copy=$(mktemp -d)
 trap 'kill "${vmm[@]}" 2>/dev/null; rm -rf "$copy"' EXIT
 cp -r "$ROOT/deploy" "$copy/"
-stub=$copy/stub state=$copy/state
+stub=$copy/stub
 mkdir -p "$stub/node"
-printf '/stub/\n/state/\n' >"$copy/.gitignore"
+printf '/stub/\n/state.*/\n' >"$copy/.gitignore"
 
 # Узел: упал — ssh молчит, а с ServerAliveInterval кончает с кодом 255. Возвращается по частям: сначала ssh, потом
 # virtax-worker, потом alive в кластере. Мёртвым кластер считает его не сразу, а при FAST не замечает отказа вовсе.
@@ -56,8 +56,8 @@ cat >"$stub/node/nft" <<'EOF'
 #!/usr/bin/env bash
 echo "nft $*" >>"$NODE/log"
 case $* in
-    '-c -f '*) grep -q 'chain in .* ingress devices = { "eth0","eth1" } .* drop' "$3" &&
-        grep -q 'chain out .* egress devices = { "eth0","eth1" } .* drop' "$3" ;;
+    '-c -f '*) grep -q 'chain in .* ingress devices = { "eth0","eth1","eth2" } .* drop' "$3" &&
+        grep -q 'chain out .* egress devices = { "eth0","eth1","eth2" } .* drop' "$3" ;;
     '-f '*) [[ ! -e $STUB/solid ]] || exit 0; date +%s%6N >"$NODE/fell"; touch "$NODE/down" ;;
     'delete table netdev lazarus-cut') rm "$NODE/down" && date +%s%6N >"$NODE/back" ;;
     *) exit 2 ;;
@@ -78,6 +78,7 @@ cat >"$stub/node/ip" <<'EOF'
 #!/bin/sh
 case $4 in
     192.0.2.10) echo '192.0.2.10 dev eth1 src 192.0.2.20 uid 0 \    cache ' ;;
+    192.0.2.21) echo '192.0.2.21 dev eth2 src 192.0.2.20 uid 0 \    cache ' ;;
     198.51.100.7) echo '198.51.100.7 via 203.0.113.1 dev eth0 src 203.0.113.20 uid 0 \    cache ' ;;
     *) exit 2 ;;
 esac
@@ -126,7 +127,8 @@ run() {
     local node tap pid probe=$1
     shift
     kill "${vmm[@]}" 2>/dev/null || true
-    rm -rf "$copy/results" "$state"
+    rm -rf "$copy/results"
+    state=$(mktemp -d "$copy/state.XXXX") # новая: таймеры прошлого прогона ещё живы и пишут в свою
     vmm=()
     for node in control worker1 worker2; do
         mkdir -p "$state/$node/proc/sys/kernel/random" "$state/$node/run"
@@ -151,6 +153,7 @@ run() {
     setsid -w env --default-signal=INT -i PATH="$stub:$PATH" HOME="$copy" STUB="$state" PROBE="$probe" \
         VIRTAX_API=https://stand.invalid VIRTAX_API_KEY=x LAZARUS_LAYOUT=cluster LAZARUS_CONTROL_SSH=u@control \
         LAZARUS_WORKER1_SSH=u@worker1 LAZARUS_WORKER2_SSH=u@worker2 LAZARUS_CONTROL_AT=192.0.2.10 \
+        LAZARUS_WORKER1_AT=192.0.2.20 LAZARUS_WORKER2_AT=192.0.2.21 \
         LAZARUS_FAULT_NODES=worker1 "$@" bash "$copy/deploy/run/probe.sh" >"$state/out" 2>"$state/err" || code=$?
     out=$(<"$state/out")
     report=$(cat "$copy"/results/*.md 2>/dev/null || true)
@@ -188,12 +191,12 @@ waited
 FAST=1 run 'fault_reboot worker1; node_back worker1 20; now_us'
 waited
 
-run 'fault_cut worker1 3; node_back worker1 20; now_us'
+run 'fault_cut worker1 4; node_back worker1 20; now_us'
 ((code == 0)) || fail "обрыв сети"
 moment cut
 waited
 log=$(<"$state/worker1/log")
-[[ $log == *"nft -c -f "*"systemd-run "*" --on-active=3 "*" sh -c nft delete "*$'\n'"nft -f "*$'\n'"nft delete "* ]] ||
+[[ $log == *"nft -c -f "*"systemd-run "*" --on-active=4 "*" sh -c nft delete "*$'\n'"nft -f "*$'\n'"nft delete "* ]] ||
     fail "возврат сети заведён не раньше обрыва: $log"
 
 run "fault_vmm $ours; now_us"
@@ -205,9 +208,12 @@ head -n 1 <<<"$out" | jq -e --argjson after "$(tail -n 1 <<<"$out")" '.kind == "
     fail "vmm: момент мимо"
 
 # Узел отвечает, но не падал: чужая метка прошлого обрыва и прежняя загрузка — не возвращение.
-run 'fault_cut worker1 1 >/dev/null; node_back worker1 20; fault_expect worker1 none; node_back worker1 2' \
+run 'fault_cut worker1 4 >/dev/null; node_back worker1 20; fault_expect worker1 none; node_back worker1 2' \
     FAULT_BACK_S=1
 [[ $code == 1 && $(<"$state/err") == *"worker1 не вернулся за 2 с"* ]] || fail "неупавший узел принят"
+# ssh пережил бы такой обрыв: до узла не доходит.
+run 'fault_cut worker1 3'
+[[ $code == 1 && $(<"$state/err") == *"нужно больше 3 "* && $(<"$state/log") != *"bash -s"* ]] || fail "слишком короткий обрыв"
 # Узел устоял: это провал, и ждать его возвращения уборке незачем.
 for fault in 'fault_reboot worker1' 'fault_cut worker1 5'; do
     SOLID=1 run "$fault" FAULT_BACK_S=1
@@ -216,7 +222,7 @@ for fault in 'fault_reboot worker1' 'fault_cut worker1 5'; do
 done
 
 # Прогон прерван сразу после обрыва: уборка дожидается сети и только потом берётся за машины.
-run 'fault_cut worker1 3; kill -TERM $$'
+run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=20
 [[ $code == 143 && $report == *"worker1 вернулся за "*"убрано всё с меткой"* ]] || fail "прерванный прогон"
 [[ -e $state/worker1/back && ! -e $state/early ]] || fail "уборка машин не дождалась сети"
 run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=1
