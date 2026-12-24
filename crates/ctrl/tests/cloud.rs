@@ -48,13 +48,11 @@ async fn next(events: &mut Receiver<CloudEvent>) -> CloudEvent {
     tokio::time::timeout(WITHIN, events.recv()).await.expect("вовремя").expect("поток жив")
 }
 
-/// Следующая готовая точка; `Reread` на пути значил бы, что подписка потеряла позицию.
+/// Следующая готовая точка.
 async fn next_ready(events: &mut Receiver<CloudEvent>) -> String {
     loop {
-        match next(events).await {
-            CloudEvent::PointReady { point, .. } => return point,
-            CloudEvent::Reread => panic!("подписка начата заново"),
-            _ => {}
+        if let CloudEvent::PointReady { point, .. } = next(events).await {
+            return point;
         }
     }
 }
@@ -121,6 +119,8 @@ async fn missing_machine_and_missing_api_are_told_apart() {
     let workers = WORKERS.map(|name| Node { name: name.to_owned(), at: at.clone(), alive: true });
     assert_eq!(cloud.nodes().await.expect("узлы"), workers);
     fake.stop().await;
+    // SDK ищет узел секундами: проматываем.
+    tokio::time::pause();
     let unreachable = tokio::time::timeout(WITHIN, cloud.machine("mch-none")).await.expect("вовремя");
     assert!(matches!(unreachable, Err(Failure::Retry(_))), "{unreachable:?}");
 }
@@ -139,7 +139,55 @@ async fn cut_stream_does_not_lose_point_ready() {
     fake.cut();
     // Готовность наступает, пока подписки нет.
     an_hour_later().await;
+    assert_eq!(next(&mut events).await, CloudEvent::Reread);
     assert_eq!(next_ready(&mut events).await, second);
+}
+
+#[tokio::test]
+async fn restarted_node_without_history_asks_to_reread() {
+    let (fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let mut events = cloud.events();
+    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
+    assert_eq!(next_ready(&mut events).await, point);
+
+    let ip = fake.ip();
+    fake.stop().await;
+    let _restarted = Fake::start(ip).await.expect("тот же адрес");
+    // Узел принял прежнюю позицию без отказа, а что было до подписки, из потока уже не узнать.
+    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+}
+
+#[tokio::test]
+async fn failed_point_comes_from_the_stream() {
+    let (fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let mut events = cloud.events();
+    assert_eq!(next(&mut events).await, CloudEvent::Reread);
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
+    client.machine(machine.as_str()).stop().force().await.expect("остановка");
+    loop {
+        if let CloudEvent::PointFailed { machine: of, point: failed, why } = next(&mut events).await {
+            assert_eq!((of, failed), (machine, point));
+            assert!(!why.is_empty());
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ready_point_is_chosen_among_those_with_the_same_marks() {
+    let (fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let first = cloud.capture(&machine, &mark(1)).await.expect("снимок");
+    fake.set_delays(Delays::default());
+    let capture = client.machine(machine.as_str()).capture();
+    let second = first.labels.iter().fold(capture, |c, (key, value)| c.label(key, value)).await.expect("вторая");
+    ready(&client, second.id.as_str()).await;
+    assert_eq!(cloud.capture(&machine, &mark(1)).await.expect("повтор").id, second.id);
 }
 
 #[tokio::test]

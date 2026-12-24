@@ -1,4 +1,5 @@
-//! `Cluster/Events`: подписка с позиции, которая переживает обрывы.
+//! `Cluster/Events`: подписка с позиции, которая переживает обрывы. Историю узел хранит не всю и теряет при перезапуске,
+//! а устаревший `after` принимает без отказа, поэтому после каждой подписки состояние перечитывают.
 
 use std::time::Duration;
 
@@ -7,15 +8,13 @@ use tonic::Status;
 use virtax::Client;
 use virtax_control_api::cluster::{Event, EventsRequest, event::What, node_health::To};
 
-use crate::cloud::Failure;
-
 /// Пауза перед новой подпиской — догадка, не замер.
 const RETRY: Duration = Duration::from_millis(100);
 
 /// Что из событий кластера нужно контроллеру. Может прийти повторно.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudEvent {
-    /// Часть событий могла пройти мимо (начало подписки или позиция устарела): перечитать состояние через `Get` и `List`.
+    /// Подписка начата или возобновлена, часть событий могла пройти мимо: перечитать состояние через `Get` и `List`.
     Reread,
     PointReady {
         machine: String,
@@ -59,15 +58,6 @@ fn after(position: Option<u64>) -> Option<u64> {
     position.map(|at| at.saturating_sub(1))
 }
 
-/// Позиция после ошибки потока. Отказ, который повтор не исправит, считаем устаревшей позицией: как virtax 0.1.18 называет
-/// её, неизвестно (догадка).
-fn resume(position: Option<u64>, status: Status) -> Option<u64> {
-    match Failure::from(virtax::Error::from(status)) {
-        Failure::Retry(_) => position,
-        Failure::Refused(_) => None,
-    }
-}
-
 pub(crate) async fn follow(client: Client, tell: mpsc::Sender<CloudEvent>) {
     let mut position = None;
     loop {
@@ -77,7 +67,6 @@ pub(crate) async fn follow(client: Client, tell: mpsc::Sender<CloudEvent>) {
         };
         if let Err(status) = ended {
             tracing::warn!(%status, ?position, "поток событий кластера оборвался");
-            position = resume(position, status);
         }
         tokio::time::sleep(RETRY).await;
     }
@@ -92,7 +81,7 @@ async fn subscription(
     let request = EventsRequest { after: after(*position), follow: Some(true), machine: None, node: None };
     let mut events = client.services().cluster.clone().events(request).await?.into_inner();
     // Ошибка отправки — получателя больше нет, это увидит `follow`.
-    if position.is_none() && tell.send(CloudEvent::Reread).await.is_err() {
+    if tell.send(CloudEvent::Reread).await.is_err() {
         return Ok(());
     }
     while let Some(event) = events.message().await? {
@@ -108,6 +97,8 @@ async fn subscription(
 
 #[cfg(test)]
 mod tests {
+    use virtax_control_api::cluster::NodeHealth;
+
     use super::*;
 
     #[test]
@@ -117,9 +108,11 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_stream_keeps_the_position_and_a_refusal_drops_it() {
-        assert_eq!(resume(Some(8), Status::unavailable("обрыв")), Some(8));
-        assert_eq!(resume(Some(8), Status::unknown("h2")), Some(8));
-        assert_eq!(resume(Some(8), Status::out_of_range("позиция вытеснена")), None);
+    fn node_health_says_whether_the_node_is_alive() {
+        for (to, alive) in [(To::Alive, true), (To::Dead, false)] {
+            let health = NodeHealth { node: "worker-1".to_owned(), to: to.into() };
+            let event = Event { at: 1, time: None, what: Some(What::NodeHealth(health)) };
+            assert_eq!(read(event), Some(CloudEvent::NodeHealth { node: "worker-1".to_owned(), alive }));
+        }
     }
 }

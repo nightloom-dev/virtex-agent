@@ -35,9 +35,13 @@ impl From<Error> for Failure {
                 why,
                 Unavailable::NotInApi | Unavailable::NotBuilt { .. } | Unavailable::RulesNotAgreed { .. }
             ),
-            // Место в пуле освобождается; машина между фазами дойдёт, диск допишется.
+            // Место в пуле освобождается; машина между фазами дойдёт, диск допишется, другой воркер его отпустит.
             Error::Transport(_) | Error::Exhausted(_) => true,
-            Error::Conflict(Conflict::NotReady { .. } | Conflict::WrongPhase { toward: Some(_), .. }) => true,
+            Error::Conflict(
+                Conflict::NotReady { .. }
+                | Conflict::DiskNotLetGo { .. }
+                | Conflict::WrongPhase { toward: Some(_), .. },
+            ) => true,
             _ => false,
         };
         if retry { Self::Retry(error.to_string()) } else { Self::Refused(error.to_string()) }
@@ -237,7 +241,11 @@ mod tests {
     }
 
     fn own(code: Code, name: &str) -> Status {
-        let detail = Any { type_url: format!("type.googleapis.com/virtax.{name}"), value: Vec::new() };
+        detailed(code, name, &[])
+    }
+
+    fn detailed(code: Code, name: &str, value: &[u8]) -> Status {
+        let detail = Any { type_url: format!("type.googleapis.com/virtax.{name}"), value: value.to_vec() };
         Status::with_details(code, "virtax", Detailed { details: vec![detail] }.encode_to_vec().into())
     }
 
@@ -246,5 +254,39 @@ mod tests {
         let phase = own(Code::FailedPrecondition, "machine.WrongPhase");
         assert_eq!(relayed(phase).code(), Code::Unavailable);
         assert_eq!(relayed(own(Code::NotFound, "machine.NoSuchMachine")).code(), Code::NotFound);
+    }
+
+    #[test]
+    fn refusals_are_split_into_retry_and_refused() {
+        let conflict = |name, value: &[u8]| detailed(Code::FailedPrecondition, name, value);
+        let retry = [
+            Status::unavailable("обрыв"),
+            Status::resource_exhausted("нет места"),
+            own(Code::Unavailable, "cluster.NoLeader"),
+            own(Code::Unavailable, "cluster.OutcomeUnknown"),
+            // NotReady { point: "p" }.
+            conflict("machine.NotReady", &[0x12, 1, b'p']),
+            conflict("machine.DiskNotLetGo", &[]),
+            // WrongPhase { toward: Some(..) }.
+            conflict("machine.WrongPhase", &[0x10, 1]),
+        ];
+        for status in retry {
+            let failure = Failure::from(Error::from(status));
+            assert!(matches!(failure, Failure::Retry(_)), "{failure:?}");
+        }
+        let refused = [
+            conflict("machine.WrongPhase", &[]),
+            conflict("machine.AddressTaken", &[]),
+            own(Code::NotFound, "machine.NoSuchMachine"),
+            Status::invalid_argument("плохой запрос"),
+            Status::permission_denied("нельзя"),
+            Status::unimplemented("нет вызова"),
+            own(Code::Unavailable, "control.machine.NotBuilt"),
+            own(Code::Unavailable, "control.machine.RulesNotAgreed"),
+        ];
+        for status in refused {
+            let failure = Failure::from(Error::from(status));
+            assert!(matches!(failure, Failure::Refused(_)), "{failure:?}");
+        }
     }
 }
