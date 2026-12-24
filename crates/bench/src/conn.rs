@@ -4,22 +4,13 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use lazarus_bench::summary::Group;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Из `linux/tcp.h`, есть с ядра 6.15; в `libc` константы нет.
 const TCP_RTO_MAX_MS: libc::c_int = 44;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Group {
-    /// Только keepalive, как в SPEC.
-    Plain,
-    /// Keepalive и предел паузы между повторами.
-    Capped,
-    NoKeepalive,
-}
 
 #[derive(Debug, PartialEq)]
 pub enum Reply {
