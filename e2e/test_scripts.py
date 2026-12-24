@@ -79,7 +79,7 @@ class Stand:
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь
-        self.wire, self.wire_stop, self.client = None, threading.Event(), None
+        self.wire, self.wire_stop, self.client, self.reader = None, threading.Event(), None, None
         self.wrong, self.script = [], None
 
     def sleep(self, us):
@@ -107,6 +107,8 @@ class Stand:
 
     def answer(self, call, name, args):
         line = " ".join(args)
+        if line.startswith("machine logs"):
+            return self.logs(call)
         for part, act in self.on.items():
             if part in line:
                 act(self)
@@ -137,6 +139,13 @@ class Stand:
         closed = {"at_us": self.run.now, "why": "сброс"} if self.broken else None
         refused = {"count": self.refused, "first": "OOM command not allowed" if self.refused else None}
         call.out(json.dumps({"clients": [{"client": 1, "acked": 9, "closed": closed}], "refused": refused}))
+
+    def logs(self, call):
+        """Как настоящий vx machine logs --follow: сам не кончает, даже когда машины уже нет."""
+        self.reader = call
+        call.out("Ready to accept connections tcp")
+        call.rfile.readline()  # SIGTERM
+        self.reader = None
 
     def disconnect(self):
         """Оборвались все соединения: нагрузка печатает сводку и кончает сама."""
@@ -295,7 +304,7 @@ class Scripts(unittest.TestCase):
                 text=True,
             )
             out = stand.script.communicate(timeout=120)[0]
-            running = lambda: stand.loaded or stand.wire  # noqa: E731
+            running = lambda: stand.loaded or stand.wire or stand.reader  # noqa: E731
             for _ in range(100):  # остановку они получают сигналом, а он приходит не мгновенно
                 if running():
                     time.sleep(0.01)
@@ -313,6 +322,8 @@ class Scripts(unittest.TestCase):
 
         code, out = self.play("ac-1.sh", Stand(ahead=20 * MS))
         self.assertEqual((code, "итог: успех" in out), (0, True), out)
+        logs = [p.read_text(encoding="utf-8") for p in (self.home / ".lazarus-state/runs").glob("*/machine.log")]
+        self.assertIn("Ready to accept connections tcp\n", logs)
         code, out = self.play("ac-1.sh", Stand(spoil=early))
         self.assertEqual((code, "утечка: не меньше 1" in out), (1, True), out)
         code, out = self.play("ac-1.sh", Stand(refused=5))

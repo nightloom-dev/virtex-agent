@@ -38,6 +38,8 @@ machine_up() {
     MACHINE=$(jq -er .id <<<"$out")
     ADDRESS=$(jq -er '.shape.devices[] | select(.kind == "net") | .address' <<<"$out")
     NODE=$(worker_node "$PLACE")
+    (exec vx machine logs "$MACHINE" --follow) >"$RUN/machine.log" 2>&1 & # остановленная машина журнала уже не отдаст
+    LOGS=$!
     port=$(port_open "$MACHINE" 6379 | jq -er .port)
     TARGET=${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port
     within "$E2E_WAIT_S" "Redis в машине" redis_answers
@@ -170,5 +172,6 @@ verdict() {
 e2e_cleanup() {
     [[ -z ${PAUSED:-} ]] || ctrl_resume
     [[ -z ${LOAD:-} ]] || kill "$LOAD" 2>/dev/null || true
+    [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true
     [[ -z ${WIRE:-} ]] || ssh_node "$NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
 }
