@@ -85,6 +85,7 @@ count() { local n=$(($(cat "$STUB/n-$1" 2>/dev/null || echo 0) + 1)); echo $n >"
 # first ЗНАЧЕНИЕ ИМЯ — эта команда названа в переменной, и такой ещё не было.
 first() { [[ $1 == "$what" && ! -e $STUB/did-$2 ]] && touch "$STUB/did-$2"; }
 refuse() { echo "error: $2" >&2; exit "$1"; }
+listed() { [[ " $1 " == *" $2 "* ]]; } # НОМЕРА НОМЕР
 live() { find "$STUB/live" -name "$1_*" -printf '%f\n'; }
 # new ВИД ФАЙЛ — ответ из файла с новым id; объект считается живым, метки — внутри его файла.
 new() {
@@ -159,9 +160,12 @@ answer() {
         "machine list") list mch machines ;;
         "machine capture")
             n=$(count capture)
+            listed "${STUB_REFUSE_AT:-}" "$n" && refuse 4 $'the machine cannot do this in the phase it is in\n  phase: stopped'
+            listed "${STUB_LOST_AT:-}" "$n" && refuse 7 "no control node is leading right now"
             out=$(new pnt machine-capture)
             id=$(jq -r .id <<<"$out")
-            [[ " ${STUB_STUCK_AT:-} " != *" $n "* ]] || echo "$id" >>"$STUB/stuck"
+            ! listed "${STUB_SILENT_AT:-}" "$n" || echo "$id" >>"$STUB/silent"
+            ! listed "${STUB_STUCK_AT:-}" "$n" || echo "$id" >>"$STUB/stuck"
             # STUB_READY — за сколько мс точки готовы по событиям кластера: «на чётных снимках, на нечётных».
             if [[ -n ${STUB_READY:-} ]]; then
                 read -ra ready <<<"$STUB_READY"
@@ -179,6 +183,7 @@ answer() {
             esac ;;
         "point wait")
             ! grep -qxF "$3" "$STUB/stuck" 2>/dev/null || exec /bin/sleep 20
+            ! grep -qxF "$3" "$STUB/silent" 2>/dev/null || refuse 7 "no control node is leading right now"
             [[ -z ${STUB_READY:-} ]] || event point-ready "$3" "$(<"$STUB/ready-$3")"
             tick "${STUB_WAIT:-200}"
             cat "$data/point-wait.out" ;;
@@ -225,13 +230,13 @@ run() {
     local script=$1
     shift
     rm -rf "$copy/results" "$copy/state"
-    mkdir -p "$copy/state/live"
+    mkdir -p "$copy/state/live" "$copy/state/tmp"
     echo 1000000 >"$copy/state/clock"
     : >"$copy/state/journal"
     code=0
     # Своя группа процессов: заглушка изображает Ctrl-C сигналом всей группе.
     setsid -w env --default-signal=INT -i PATH="$copy/stub:$PATH" HOME="$copy" STUB="$copy/state" \
-        STUB_DATA="$copy/deploy/run/testdata/vx" VIRTAX_API=https://stand.invalid VIRTAX_API_KEY=x \
+        TMPDIR="$copy/state/tmp" STUB_DATA="$copy/deploy/run/testdata/vx" VIRTAX_API=https://stand.invalid VIRTAX_API_KEY=x \
         LAZARUS_LAYOUT=cluster LAZARUS_CONTROL_SSH=u@c LAZARUS_WORKER1_SSH=u@w1 \
         LAZARUS_WORKER2_SSH=u@w2 "$@" bash "$copy/$script" >"$copy/state/out" 2>&1 || code=$?
     report=$(cat "$copy"/results/*.md 2>/dev/null || true)
@@ -292,6 +297,11 @@ points_before() {
     [[ $before == "0 1 2 3 4 5 6 7 0 0 1 0 0 1 2 1 1 2 0" ]] || fail "живых точек перед снимками: $before"
 }
 points_before
+# В журнале воркера после удаления точек цепочки — все восемь Forget: режем его по часам воркера, а не по своим.
+forgotten() {
+    has "Журнал воркера после удаления:"$'\n```\n'"$(printf 'Forget([Memory(…)])\n%.0s' {1..8})"$'\n```'
+}
+forgotten
 # Диск машины убирается сразу после серии, а не в конце прогона.
 calls=$(<"$copy/state/log")
 [[ $calls == *"machine remove mch_"*"disk remove dsk_"*"machine create dsk_"*"machine remove mch_"*"network list"* ]] ||
@@ -304,21 +314,37 @@ run deploy/run/exp-1.sh "${small[@]}" "STUB_READY=100 400" STUB_WAIT=500 STUB_SK
 has "Под защитой 1300 мс (4 эпох), в окнах 3300 мс. **Доля защищённого времени: не меньше 28.2%**"
 has "| 1 | с-базовой | 100 | 1000 | 500 | 1600 | 1 |"
 has "| 2 | полная | 200 | 1000 | 500 | 1700 | 2 |"
+forgotten
 all_removed
 
 # Незакрытое окно входит в долю. Отказ внутри окна: 9 снимков цепочки, 2 разом, Pin, база, 2 эпохи — окно 16-е.
 # До него 500 мс эпох, окно 100 + 1000 + срок 1 с (по подставным часам 0) = 1100 мс из 1600. Второй объём памяти идёт
-# своим чередом, и у него не готова уже первая базовая точка, 29-я.
-run deploy/run/exp-1.sh "${small[@]}" "EXP1_MEMORY=256M 1G" "STUB_STUCK_AT=16 29" EXP1_READY_TIMEOUT=1
+# своим чередом, и у него не готова уже первая базовая точка, 29-я. Второй из двух снимков сразу отклонён.
+run deploy/run/exp-1.sh "${small[@]}" "EXP1_MEMORY=256M 1G" "STUB_STUCK_AT=16 29" STUB_REFUSE_AT=11 EXP1_READY_TIMEOUT=1
 ((code == 0)) || fail "отказ внутри окна прервал прогон"
+has "| 1 | pending 0 мс | ready | 200 |"
+has "| 2 | refused 0 мс: error: the machine cannot do this in the phase it is in   phase: stopped | - | - |"
 has "**Отказ**: поколение 1, ВНУТРИ окна (с-базовой)"
 has "| 1 | с-базовой | 100 | 1000 | не закрылось | 1100 | - |"
 has "в окнах 1100 мс. **Доля защищённого времени: не меньше 31.2%**"
 has "- 256M, выдержка 1 с: нет — поколение 1, ВНУТРИ окна (с-базовой): не готова за 1 с; параметры не по плану: \
 EXP1_GENERATIONS EXP1_EPOCHS EXP1_FULL_EVERY; полной компактификации не было; доля не меньше 31.2%, а нужно 90%"
 has "- 256M: нет"
-has "- 1G, выдержка 1 с: нет — первая базовая точка не готова"
+has "- 1G, выдержка 1 с: нет — первая базовая точка: не готова за 1 с"
 has "- 1G: нет"
+all_removed
+
+# Связь пропала и не вернулась — это не отказ Capture, и «нет» по нему не бывает: ни в цепочке (снимок 5, три попытки),
+# ни в окне (15-й), ни пока ждём первую базовую точку второй выдержки (18-я).
+run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0" "STUB_LOST_AT=5 6 7 15 16 17" STUB_SILENT_AT=18 \
+    EXP1_READY_TIMEOUT=1
+((code == 0)) || fail "обрыв связи прервал прогон"
+lost="error: no control node is leading right now"
+has "Серия оборвана на 5-м Capture, и это не отказ: нет связи с кластером, $lost"
+has "- 256M, выдержка 1 с: не доказано — нет связи с кластером: поколение 1, ВНУТРИ окна (с-базовой): $lost; параметры"
+has "- 256M, выдержка 0 с: не доказано — нет связи с кластером: первая базовая точка: $lost; параметры"
+has "- 256M: не доказано"
+[[ $report != *"**Отказ"* ]] || fail "обрыв связи назван отказом"
 all_removed
 
 # «Да» возможно и при готовности 200 мс — выдержка подбирается. Весь план — это 2400 эпох и минуты, поэтому здесь копия
@@ -334,6 +360,14 @@ has "**Отказ Pin** за 0 мс: error: a worker's own disk has no room to k
 has "- 256M, выдержка 1 с: не доказано — доля не меньше 72.1%, а нужно 90%"
 has "- 256M, выдержка 0 с: да — 2 поколений без отказа, доля не меньше 90.9%"
 has "- 256M: да (выдержки, с: 0)"
+all_removed
+# Отказ посреди поколения — так выглядит предел слоёв, если слияния нет. «Да» первого объёма памяти второму не достаётся:
+# на нём 4 снимка до поколений и 31 в них, 40-й — база второго, 45-й — его шестая эпоха.
+run deploy/run/exp-1-small.sh "${plan[@]}" "EXP1_MEMORY=256M 1G" EXP1_MERGE_WAIT=0 STUB_STUCK_AT=45 EXP1_READY_TIMEOUT=1
+has "- 256M: да (выдержки, с: 0)"
+has "**Отказ**: поколение 1, эпоха 6, вне окна: не готова за 1 с"
+has "- 1G, выдержка 0 с: нет — поколение 1, эпоха 6, вне окна: не готова за 1 с; "
+has "- 1G: нет"
 all_removed
 # Редкие эпохи, поколение длиннее 40 и одни полные компактификации «да» не дают: названы среди отличий от плана.
 run deploy/run/exp-1.sh "${small[@]}" EXP1_EPOCH_MS=2000 EXP1_EPOCHS=41 EXP1_FULL_EVERY=1 EXP1_PIN_TIMEOUT=2 \
@@ -402,8 +436,11 @@ run deploy/run/exp-1.sh "${small[@]}" EXP1_CHAIN_LIMIT=2 EXP1_GENERATIONS=10 "${
     'STUB_BY=[{"node":"worker-2","handed":68719476736,"used":0}]'
 has "ошибка: в пуле свободно 512 МиБ для worker-1, а на 31 эпох нужно 1984 МиБ"
 [[ $(<"$copy/state/log") != *"machine create"* ]] || fail "нехватка места найдена не сразу"
-run deploy/run/exp-1.sh "${small[@]}" "${pool[@]}" 'STUB_BY=[{"node":"worker-1","handed":68719476736,"used":0}]'
+# Выдержек нет, только цепочка: отказов не было, и по памяти это не «нет».
+run deploy/run/exp-1.sh "${small[@]}" "${pool[@]}" 'STUB_BY=[{"node":"worker-1","handed":68719476736,"used":0}]' \
+    "EXP1_MERGE_WAIT= "
 ((code == 0)) || fail "место, выданное впрок, не сочтено свободным"
+has "- 256M: не доказано"
 all_removed
 
 # Сломанный vx: провал с причиной, а не пустой успех, и созданное до него убрано.

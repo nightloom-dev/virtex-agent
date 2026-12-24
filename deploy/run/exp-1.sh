@@ -24,7 +24,7 @@ export LC_ALL=C # дробные числа у awk и sort — с точкой �
 say() { printf '%s\n' "$*" >>"$RESULT"; }
 row() {
     local cell line='|'
-    for cell; do line+=" $cell |"; done
+    for cell; do line+=" ${cell//$'\n'/ } |"; done
     say "$line"
 }
 head_row() { say ""; row "$@"; row "${@//*/---}"; }
@@ -191,6 +191,8 @@ chain() {
     say ""
     if ((n > EXP1_CHAIN_LIMIT)); then
         say "Отказа нет: $EXP1_CHAIN_LIMIT снимков подряд готовы."
+    elif [[ $CAPTURE_STATE == lost ]]; then
+        say "Серия оборвана на $n-м Capture, и это не отказ: нет связи с кластером, $CAPTURE_ERROR"
     else
         say "**Отказ на $n-м Capture** ($CAPTURE_STATE): $CAPTURE_ERROR"
         [[ -z $CAPTURE_ID ]] || block "$(vx point get "$CAPTURE_ID" --json)"
@@ -279,7 +281,7 @@ pin() {
 # как готова следующая, и в окне остаётся одна. Окно — от её удаления до готовности новой базовой (A-30).
 generations() {
     local wait=$1 g e base prev old kind window_start removed_ms slept_ms epoch_start spent since total permille share
-    local full=0 done_gens=0 failure='' sum=0
+    local full=0 done_gens=0 failure='' lost='' sum=0
     local -a epochs=() # точки эпох вне окон
     say ""
     say "### Поколения: $EXP1_GENERATIONS по $EXP1_EPOCHS эпох, полная компактификация каждое $EXP1_FULL_EVERY-е, \
@@ -288,13 +290,8 @@ generations() {
     capture "$MACHINE" "$EXP1_READY_TIMEOUT"
     base=$CAPTURE_ID
     measure 0 база
-    if [[ $CAPTURE_STATE != ready ]]; then
-        say ""
-        say "**Нет первой базовой точки**: $CAPTURE_ERROR"
-        VERDICT+=("- $MEMORY, выдержка $wait с: нет — первая базовая точка не готова") FAILED+=("$wait")
-        return
-    fi
-    for ((g = 1; g <= EXP1_GENERATIONS; g++)); do
+    [[ $CAPTURE_STATE == ready ]] || failure="первая базовая точка: $CAPTURE_ERROR"
+    for ((g = 1; g <= EXP1_GENERATIONS && !${#failure}; g++)); do
         prev=''
         for ((e = 2; e <= EXP1_EPOCHS; e++)); do
             epoch_start=$(now_ms)
@@ -338,7 +335,8 @@ generations() {
 
     windows_table
     say ""
-    [[ -z $failure ]] || say "**Отказ**: $failure"
+    [[ $CAPTURE_STATE != lost ]] || lost='нет связи с кластером'
+    [[ -z $failure ]] || say "**${lost:-Отказ}**: $failure"
     say "Поколений завершено: $done_gens из $EXP1_GENERATIONS, полных компактификаций: $full."
     # Эпохи считаем не по своим часам: с далёкой машины vx медленнее, и долгие эпохи завысили бы долю.
     total=$(($(epochs_ms "${epochs[@]}") + sum))
@@ -359,7 +357,9 @@ generations() {
     ((permille >= 900)) || why+=("доля не меньше $share%, а нужно 90%")
     local reasons=''
     ((${#why[@]} == 0)) || reasons=$(printf '; %s' "${why[@]}")
-    if [[ -n $failure ]]; then
+    if [[ -n $lost ]]; then
+        VERDICT+=("- $MEMORY, выдержка $wait с: не доказано — $lost: $failure$reasons")
+    elif [[ -n $failure ]]; then
         VERDICT+=("- $MEMORY, выдержка $wait с: нет — $failure$reasons") FAILED+=("$wait")
     elif [[ -n $reasons ]]; then
         VERDICT+=("- $MEMORY, выдержка $wait с: не доказано — ${reasons#; }")
@@ -380,7 +380,8 @@ verdict() { # [ПРИПИСКА]
     ((${#VERDICT[@]})) || return 0
     say ""
     say "## Вывод: 15 поколений с полной компактификацией без отказа и доля защищённого времени ≥ 90%${1:-}"
-    say "«Нет» — был отказ Capture. «Не доказано» — отказа не было, но условия выполнены не все."
+    say "«Нет» — отказ Capture, а по всей памяти — отказ на каждой выдержке. «Не доказано» — не «нет» и не «да»: условия \
+выполнены не все или пропала связь с кластером."
     say ""
     printf '%s\n' "${VERDICT[@]}" >>"$RESULT"
     VERDICT=()
@@ -444,7 +445,7 @@ series() {
     done
     if ((${#PASSED[@]})); then
         VERDICT+=("- $MEMORY: да (выдержки, с: ${PASSED[*]})")
-    elif ((${#FAILED[@]} == ${#WAITS[@]})); then
+    elif ((${#FAILED[@]} && ${#FAILED[@]} == ${#WAITS[@]})); then
         VERDICT+=("- $MEMORY: нет")
     else
         VERDICT+=("- $MEMORY: не доказано")
