@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::run::{self, CONNECT, DRAIN, History, Signals, stopped};
+use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited, stopped};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -257,22 +257,18 @@ impl Load {
     /// Один шаг сессии и его запись в историю. `Err` внутри — почему сессия оборвана.
     async fn step(&self, session: &mut Session, n: u64, stop: &watch::Receiver<bool>) -> io::Result<Step> {
         let grace = if session.me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
-        let (me, key) = (&mut session.me, &session.key);
-        let call = self.history.now();
-        let reply = tokio::select! {
-            reply = async {
-                if session.vim {
-                    let word = format!("w{n}.");
-                    let echoed = |s: &[u8]| visible(s).contains(&word).then_some(None);
-                    session.link.exchange(&format!("{word}\r"), echoed).await
-                } else {
-                    session.link.exchange(&command(n, Some(n)), |s| answer(s, n)).await?.map(Some)
-                }
-            } => Some(reply),
-            () = stopped(stop.clone(), grace) => None,
+        let (me, key, vim, link) = (&mut session.me, &session.key, session.vim, &mut session.link);
+        let step = async {
+            if vim {
+                let word = format!("w{n}.");
+                let echoed = |s: &[u8]| visible(s).contains(&word).then_some(None);
+                link.exchange(&format!("{word}\r"), echoed).await
+            } else {
+                link.exchange(&command(n, Some(n)), |s| answer(s, n)).await?.map(Some)
+            }
         };
-        let waited = self.history.now() - call;
-        me.longest_us = me.longest_us.max(waited);
+        let Waited { reply, call_us: call, took_us: waited } =
+            run::wait_reply(&self.history, me, stop, grace, step).await;
         let outcome = if matches!(reply, Some(Ok(_))) { Outcome::Ok } else { Outcome::Unknown };
         if session.vim {
             self.history.write(me.client, 1, Op::Append(format!("w{n}.")), key, call, outcome)?;
@@ -437,7 +433,7 @@ mod tests {
         assert_eq!(kept(tick(7, "b", 11.0)), Some(false));
         // Откат один раз — не та же, даже если потом всё снова растёт.
         assert_eq!(same(&[life(&[start.clone(), tick(7, "a", 9.0), tick(7, "a", 12.0)])]), Some(false));
-        assert_eq!(same(&[life(&[start.clone()]), life(&[tick(9, "b", 10.0)])]), Some(false));
+        assert_eq!(same(&[life(std::slice::from_ref(&start)), life(&[tick(9, "b", 10.0)])]), Some(false));
         assert_eq!(same(&[]), None);
     }
 
