@@ -19,6 +19,30 @@
 - `deploy/run/lib.sh` — для скриптов прогонов: `need`, `ssh_node` (только узлы из списка), `cluster_version`,
   `result_start` (шапка и итог файла в `results/`), `result_cleanup` (уборка при выходе; свой `trap EXIT` не ставить).
 
+## Обвязка машины: `deploy/run/machine.sh`
+
+Подключает `lib.sh`; ею пользуются эксперименты, demo и e2e. После `result_start` звать `machine_init`: она ставит
+метку прогона `lazarus-run=…` и уборку при любом выходе (порты, машины, точки, диски, сети; чужое не трогает).
+Уровень: проверено только на подделке (`deploy/test-exp-1.sh`, подставные `vx` и `ssh`).
+
+| Функция | Что делает и печатает |
+| --- | --- |
+| `net_create` | сеть; id |
+| `disk_template` | диск из образа Redis (`LAZARUS_REDIS_IMAGE`), один на прогон; id |
+| `redis_up ПАМЯТЬ СЕТЬ [ВОРКЕР] [IP]` | машина с Redis под записью в RAM; JSON `vx machine create`. Паузы гостя >30 мс (нс) — список `lazarus:gaps` |
+| `redis_from_point ТОЧКА [ВОРКЕР] [IP]` | машина из точки с копиями всех её дисков; JSON `vx machine create` |
+| `guest МАШИНА КОМАНДА` | `sh -c` внутри; вывод команды |
+| `capture МАШИНА СРОК_С` | не в `$(…)`: `CAPTURE_STATE` (`ready`, `refused`, `failed`, `not-ready`), `CAPTURE_ID`, `CALL_MS`, `READY_MS`, `CAPTURE_ERROR` |
+| `capture_start МАШИНА`, `capture_wait ТОЧКА СРОК_С НАЧАЛО_МС` | то же по частям, для нескольких точек сразу |
+| `point_drop ТОЧКА`, `machine_drop МАШИНА` | удалить точку; остановить и удалить машину |
+| `port_open МАШИНА ПОРТ` | публичный порт из диапазона `ports` на `eth0`; JSON `vx port allocate` |
+
+## Эксперимент 1: `deploy/run/exp-1.sh`
+
+План задан переменными `EXP1_*` в начале скрипта; меньше плана — вывод только «нет». Догадки, названные в скрипте:
+конфиг `virtax-control` на control (`EXP1_LAYERS_CMD`), таблица `layers`, ход часов гостя в паузе, конец `Pin` по
+`diskCached`. `deploy/test-exp-1.sh` (из `just check-deploy`) гоняет его с подставными часами.
+
 ## Что deploy отдаёт другим модулям (выбор модуля, не контракт)
 
 - `lazarus-host`: `config` = `{ctrl: "https://адрес:7600", ca: "<PEM>"}`, токен — переменная `LAZARUS_TOKEN`.
