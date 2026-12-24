@@ -20,6 +20,7 @@ class Run:
     def __init__(self, unit="mch_1"):
         self.unit, self.now, self.log, self.wire = unit, START, [], []
         self.term, self.last, self.base = 1, 0, 0
+        self.release = 2 * MS
 
     def put(self, run="r1", **what):
         self.log.append({"at": len(self.log) + 1, "time_us": self.now, "run": run, "unit": self.unit, **what})
@@ -34,16 +35,20 @@ class Run:
         return self.state("ARMING", "UNSPECIFIED").epoch(base=True, confirmed=done)
 
     def epoch(self, packets=3, base=False, period=250 * MS, confirmed=None):
-        """Точка готова → сверка 1 мс → выпуск 2 мс → событие. confirmed — что записано между сверкой и выпуском."""
+        """Точка готова → сверка 1 мс → выпуск, последний пакет за 1 мс до его конца → событие.
+
+        confirmed — что записано между сверкой и выпуском.
+        """
         self.now += period + 1 * MS
         self.last += 1
         if base:
             self.base = self.last
         if confirmed:
             confirmed()
-        self.wire += [self.now + n * 100 for n in range(packets)]
-        self.now += 2 * MS
-        times = {"seal_us": 500, "capture_us": 9000, "ready_us": 90000, "confirm_us": 1 * MS, "release_us": 2 * MS}
+        self.wire += [self.now + n * (self.release - MS) // max(packets - 1, 1) for n in range(packets)]
+        self.now += self.release
+        times = {"seal_us": 500, "capture_us": 9000, "ready_us": 90000, "confirm_us": 1 * MS}
+        times["release_us"] = self.release
         body = {"term": self.term, "epoch": self.last, "packets": packets, **times, "chain": 0, "base": base}
         return self.put(epoch=body)
 
@@ -236,10 +241,12 @@ class Ac1(unittest.TestCase):
             run.wire[60] -= 500
 
         self.assertEqual(self.judge(between), [], "после PointReady, но до конца сверки — не утечка")
+        slow = self.judge(before=lambda run: vars(run).update(release=100 * MS))
+        self.assertEqual(slow, [], "полную очередь агент выпускает долго, часы тут ни при чём")
 
     def test_every_break_is_red(self):
         def early(run):
-            run.wire[60] -= 20 * MS
+            run.wire[60] -= 1_100  # за 0,1 мс до готовности
 
         def extra(run):
             run.wire.append(run.wire[30] + 50 * MS)
