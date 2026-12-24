@@ -468,6 +468,7 @@ name = "lazarus-guest"
 version = "0.0.0"
 dependencies = [
  "contracts",
+ "libc",
  "tonic",
 ]
 
