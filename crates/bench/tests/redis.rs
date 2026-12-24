@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use lazarus_bench::check::{Failures, Fault, Offset, Window};
+use lazarus_bench::check::{Failures, Fault, Keeps, Offset, Window};
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::{Value, json};
 
@@ -288,7 +288,7 @@ fn check_reads_the_failures_file() {
     std::fs::write(&history, record(Op::Write("v".into()), 10) + &record(Op::Read(None), 50)).unwrap();
     let written = Failures {
         faults: &[Fault { from_us: 20, to_us: 30 }],
-        windows: &[Window { from_us: 1000, to_us: Some(2000) }],
+        windows: &[Window { from_us: 1000, to_us: Some(2000), keeps: Keeps::Nothing }],
         // Окно по часам контроллера: без поправки отказ в него не попадает.
         offset: Offset { min_us: 990, max_us: 1010 },
     };

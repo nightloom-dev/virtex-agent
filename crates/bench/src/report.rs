@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
-use crate::check::{Class, Failures, Fault, Offset, Violation, Window, check};
+use crate::check::{Class, Failures, Fault, Keeps, Offset, Violation, Window, check};
 use crate::history::{Op, Outcome, Record, jsonl, parse};
 use crate::summary::{Group, Summary, percentile};
 
@@ -53,7 +53,7 @@ struct Event {
     run: String,
     unit: String,
     epoch: Option<Epoch>,
-    window_opened: Option<IgnoredAny>,
+    window_opened: Option<Opened>,
     window_closed: Option<IgnoredAny>,
     failover: Option<Step>,
     missed: Option<IgnoredAny>,
@@ -62,6 +62,15 @@ struct Event {
 #[derive(Deserialize)]
 struct Epoch {
     base: bool,
+    /// Без номера эпоха не бывает базовой ни у одного окна.
+    #[serde(default)]
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+struct Opened {
+    /// Куда откатит отказ; 0 — некуда.
+    base_epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -215,25 +224,25 @@ fn offset(folder: &Folder) -> Result<Offset, String> {
 /// Окна по журналу. Окно, чей конец мог пропасть (новый `run`, `Missed`), кончается первой подтверждённой базовой точкой
 /// после разрыва; нет её — концом серии.
 fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Window> {
-    let (mut done, mut open): (Vec<Window>, Vec<(i64, bool)>) = (Vec::new(), Vec::new());
+    let (mut done, mut open): (Vec<Window>, Vec<(i64, Keeps, bool)>) = (Vec::new(), Vec::new());
     let mut run = None;
-    for e in events {
+    for (at, e) in events.iter().enumerate() {
         if run.is_some_and(|r| r != &e.run) || e.missed.is_some() {
             if e.missed.is_some() {
                 notes.push(format!("папка {number}: в журнале пропуск (Missed), окна и шаги в нём не видны"));
             }
-            open.iter_mut().for_each(|w| w.1 = true);
+            open.iter_mut().for_each(|w| w.2 = true);
         }
         run = Some(&e.run);
-        if e.window_opened.is_some() {
-            open.push((e.time_us, false));
+        if let Some(Opened { base_epoch }) = e.window_opened {
+            open.push((e.time_us, keeps(&events[..at], base_epoch), false));
         }
         let closed = e.window_closed.is_some();
         let base = e.epoch.as_ref().is_some_and(|p| p.base);
-        open.retain(|&(from_us, cut)| {
+        open.retain(|&(from_us, keeps, cut)| {
             let ends = closed || (cut && base);
             if ends {
-                done.push(Window { from_us, to_us: Some(e.time_us) });
+                done.push(Window { from_us, to_us: Some(e.time_us), keeps });
                 if cut {
                     notes.push(format!(
                         "папка {number}: окно с {from_us} пересекло разрыв журнала и закрыто первой базовой точкой после \
@@ -245,11 +254,20 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
             !ends
         });
     }
-    for (from_us, _) in open {
+    for (from_us, keeps, _) in open {
         notes.push(format!("папка {number}: окно с {from_us} без WindowClosed тянется до конца серии"));
-        done.push(Window { from_us, to_us: None });
+        done.push(Window { from_us, to_us: None, keeps });
     }
     done
+}
+
+/// Что сохранит откат из окна: граница — `EpochDone` базовой эпохи, последний перед открытием окна.
+fn keeps(before: &[Event], base_epoch: u64) -> Keeps {
+    if base_epoch == 0 {
+        return Keeps::Nothing;
+    }
+    let done = before.iter().rev().find(|e| e.epoch.as_ref().is_some_and(|p| p.epoch == base_epoch));
+    done.map_or(Keeps::Unknown, |e| Keeps::Until(e.time_us))
 }
 
 /// Шаги одного `term` — один failover, какие бы запуски контроллера их ни писали; повторённый шаг — первый по времени.
