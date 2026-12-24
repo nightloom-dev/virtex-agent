@@ -16,8 +16,8 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | What | Checked on | What that does not show |
 | --- | --- | --- |
 | The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace; an emulated virtax cluster | latency |
-| Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
-| A machine moves to another worker with its address and its TCP connection after the worker loses power, its network is cut or the VMM is killed; an isolated worker drops the old machine when it returns | the same emulated cluster, with our agent, but scripts took the steps, not the controller | automatic failover, recovery time |
+| Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready, also when the agent is killed or its queue overflows. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
+| A machine moves to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed; an isolated worker drops the old machine when it returns. An open SSH session survived a power loss | the same emulated cluster, with our agent; a person started the steps, once with the controller's own failover code | automatic failover, recovery time |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -110,6 +110,7 @@ A connection survives only if the client is patient and keeps knocking:
   client wait longer after a failover.
 - `TCP_RTO_MAX_MS = 1000` (Linux 6.15+) together with `TCP_USER_TIMEOUT` of two minutes or more. The first keeps retries
   frequent, so the pause does not grow longer than the failover itself. On its own it makes the connection die sooner.
+  The second is how long the client waits for an answer before it gives the connection up.
 - For SSH: `ServerAliveInterval 1` and `ServerAliveCountMax 120`. With the default count `ssh` gives up after about four
   seconds.
 
