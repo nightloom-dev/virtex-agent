@@ -7,6 +7,8 @@ import collections
 import json
 import os
 import pathlib
+import re
+import select
 import shutil
 import socket
 import socketserver
@@ -15,19 +17,31 @@ import tempfile
 import threading
 import time
 import unittest
+from itertools import pairwise
 
 import clock
-from test_verdict import MS, START, Run, status, tcpdump
+from test_verdict import MS, SECOND, START, Run, status, tcpdump, tunnel
+from verdict import STEPS
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REAL = ROOT / "deploy/run/testdata/vx"  # ответы настоящего vx; здесь в них меняется только id
-SECOND = 1000 * MS
+MACHINE = json.loads((REAL / "machine-create.out").read_text(encoding="utf-8"))
+ADDRESS = next(device["address"] for device in MACHINE["shape"]["devices"] if device["kind"] == "net")
 PERIOD = 250 * MS
 EARLY = 7  # чужих пакетов tcpdump успевает посчитать до установки фильтра
 OFF = "lazarus.protect=off"
 
-# Любая команда стенда: её слова уходят сюда, обратно идут строки stdout (1), stderr (2) и код выхода (x).
+KEY, TOKEN = "key-5f3a", "host-7c1d"  # ключ Control API и токен lazarus-host
+
+# Любая команда стенда: её слова уходят сюда, обратно идут строки stdout (1), stderr (2) и код выхода (x). Скрипт для
+# узла, пришедший по stdin, — последнее слово. Чужой токен контроллер не принимает; STRANGER — что он ответит вместо
+# этого, welcome — примет.
 STUB = r"""#!/bin/bash
+if [[ ${0##*/} == lazarus && $LAZARUS_TOKEN != x && ${STRANGER:-} != welcome ]]; then
+    echo "ошибка: ${STRANGER:-контроллер не принял токен}" >&2
+    exit 1
+fi
+[[ "$*" != *"bash -s"* ]] || set -- "$@" "$(cat)"
 exec 3<>"/dev/tcp/127.0.0.1/$STAND"
 trap 'echo stop >&3' TERM
 { echo $#; printf '%s\0' "${0##*/}" "$@"; } >&3
@@ -40,10 +54,25 @@ while IFS= read -r line <&3; do
 done
 exit 99
 """
-# Вместо deploy/run/faults.sh: у него свои тесты, здесь важно, когда и что сценарий роняет.
+# Вместо deploy/run/faults.sh: у него свои тесты, здесь важно, когда и что сценарий роняет. LAWLESS — отказ чужому узлу
+# не отклонён (mild), отклонён, когда узел уже упал (late), или не удался по другой причине (lost).
 FAULTS = """
-fault_reboot() { fault reboot "$1"; }
+fault_reboot() {
+    if [[ " $LAZARUS_FAULT_NODES " != *" $1 "* ]]; then
+        case ${LAWLESS:-} in
+            mild) return ;;
+            late) fault boot "$1" ;;
+            lost) die "$1: нет связи" ;;
+        esac
+        die "ронять узел '$1' нельзя: его нет в списке"
+    fi
+    fault reboot "$1"
+}
+fault_cut() { fault cut "$1" "$2"; }
+fault_host() { fault host "$1"; }
+fault_pool() { fault pool "$1"; }
 fault_vmm() { fault vmm "$1"; }
+vmm_at() { fault process "$1" "$2"; }
 node_back() { fault back "$1"; }
 run_meta() { fault meta "$2"; }
 clock_follow() { :; }
@@ -63,47 +92,66 @@ class Call(socketserver.StreamRequestHandler):
         self.say("1", text)
 
 
+def host(args):
+    """Куда идёт ssh."""
+    return args[args.index("--") + 1]
+
+
 class Stand:
     """Одна машина под защитой. Журнал и пакеты пишет Run: под нагрузкой эпоха каждые PERIOD, и ещё одна, запоздалая,
     когда нагрузка кончилась."""
 
-    def __init__(
-        self,
-        ahead=0,
-        spoil=lambda run: None,
-        leak=False,
-        broken=False,
-        windows=False,
-        pool=None,
-        on=None,
-        refused=0,
-        shut=False,
-        third=None,
-        cold=False,
-        lossy=False,
-        slow=False,
-        mute=False,
-    ):
-        self.ahead, self.spoil, self.leak, self.broken = ahead, spoil, leak, broken
-        self.windows, self.pool, self.on, self.refused, self.shut = windows, pool, on or {}, refused, shut
+    GOOD = {  # чем прогон может отличаться от хорошего
+        "ahead": 0,  # на столько мкс часы воркера впереди часов контроллера
+        "spoil": lambda run: None,  # порча журнала и пакетов перед самым концом
+        "on": {},  # часть команды → что ещё при ней случится
+        "leak": False,  # наружу вышел лишний пакет: посреди отказа, а на ingress — от старой машины
+        "blind": False,  # на стенде не видно того, что видно обязано быть
+        "hides": "",  # часть окружения или файлов машины, которой не видно
+        "broken": False,  # соединения клиентов не дожили до конца
+        "refused": 0,  # столько команд нагрузки отклонил Redis
+        "shut": False,  # нагрузка не подключилась
+        "lossy": False,  # отчёт по папке прогона красный
+        "windows": False,  # контроллер умеет окна компактификации
+        "pool": None,  # ответ vx cluster pool
+        "slow": False,  # кластер успел счесть воркер мёртвым
+        "mute": False,  # vx node list не отвечает
+        "deaf": False,  # не отвечает сам воркер
+        "third": {},  # каким выйдет третий failover: ключи Run.failover
+        "cold": False,  # после отказа машина загрузилась заново
+        "immortal": False,  # вернувшийся воркер не завершает старую машину
+        "open_pool": False,  # пул на деле не закрылся
+        "dies": False,  # контроллер упадёт посреди failover, а не после него
+        "key": None,  # где лежит ключ Control API: guest или файл воркера
+    }
+
+    def __init__(self, **odd):
+        assert odd.keys() <= self.GOOD.keys(), odd
+        self.__dict__.update({**self.GOOD, **odd})
         self.run, self.lock = Run(), threading.RLock()
         self.live, self.count, self.labels = {}, collections.Counter(), []
         self.loaded = self.paused = False
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь
-        self.wire, self.wire_stop, self.clients, self.reader = None, threading.Event(), [], None
+        self.wire, self.wire_stop, self.wire_at = None, threading.Event(), None
+        self.clients, self.reader, self.follower = [], None, None
         self.wrong, self.script = [], None
-        self.third = third or {}  # каким выйдет третий failover: ключи Run.failover
-        self.cold, self.lossy, self.slow, self.mute = cold, lossy, slow, mute
         self.unit, self.machine, self.worker, self.down = "mch_1", "mch_1", "worker-1", set()
-        self.linked = 0  # когда вернувшийся воркер подключится к контроллеру: позже, чем оживёт
+        self.returns = None  # когда отрезанный узел вернётся сам
+        self.linked = collections.Counter()  # когда lazarus-host воркера снова подключится: позже, чем воркер оживёт
         self.faults, self.seen = [], 0  # какие были отказы; на какой эпохе скрипт последний раз смотрел на машину
+        self.verdict_at = self.gone_at = None  # когда контроллер заметит отказ; с какого мига старой машины не слышно
+        self.first, self.inside = [], []  # журнал прежнего запуска контроллера; что скрипт положил в машину
+        self.pool_back = self.ended = 0  # когда вернётся пул; когда вернувшийся воркер завершит старую машину
 
     def sleep(self, us):
         until = self.run.now + us
-        while (self.loaded or self.left) and not self.paused:
-            ready = max(self.due, self.back + PERIOD, self.run.now)
+        if self.verdict_at is not None and self.verdict_at <= until:
+            self.run.now, self.verdict_at = self.verdict_at, None
+            self.move()
+        while (self.loaded or self.left) and not self.paused and self.verdict_at is None:
+            ready = max(self.due, max(self.back, self.pool_back) + PERIOD, self.run.now)
             if ready > until:
                 break
             wait, full = ready - self.run.now, self.closed() == 11
@@ -114,6 +162,16 @@ class Stand:
             self.due = self.run.now + PERIOD
             self.left = 0
         self.run.now = max(self.run.now, until)
+        if self.returns and self.returns <= self.run.now:
+            self.restore()
+
+    def restore(self):
+        """Узел снова в сети. Не успели счесть его мёртвым — failover уже не будет."""
+        for node in self.down:
+            self.linked[node.replace("worker", "worker-")] = self.run.now + 3 * SECOND
+        self.down.clear()
+        self.returns = self.verdict_at = None
+        self.ended = self.run.now + 2 * SECOND
 
     def load(self, on):
         self.loaded = on
@@ -127,6 +185,8 @@ class Stand:
         line = " ".join(args)
         if line.startswith("machine logs"):
             return self.logs(call)
+        if line == "events --follow":
+            return self.follow(call)
         for part, act in self.on.items():
             if part in line:
                 act(self)
@@ -145,7 +205,9 @@ class Stand:
             if name == "ssh" and "exec tcpdump" not in line:
                 return self.ssh(call, args, line)
             if name == "ssh":
-                self.wire = call
+                self.wire, self.wire_at, self.tunnel = call, host(args), " -x " in line
+                if self.tunnel != (self.wire_at == "u@control"):
+                    self.wrong.append(f"tcpdump не там: {line}")
                 call.say("2", "listening on any")
             elif self.shut:
                 call.say("2", "lazarus-bench: не подключились: timed out")
@@ -181,28 +243,91 @@ class Stand:
         for client in list(self.clients):
             client.connection.shutdown(socket.SHUT_RD)
 
-    def fault(self, call, what, target):
+    def fault(self, call, what, target, *more):
         """Отказ и всё, что сделал бы после него контроллер."""
         if what == "meta":
             return
+        if what == "boot":
+            return self.faults.append(what)
         if what == "back":
-            self.down.remove(target)
-            self.linked = self.run.now + 3 * SECOND
-            return
-        node = target if what == "reboot" else self.worker.replace("-", "")
-        spare = "worker1" if self.worker == "worker-2" else "worker2"
-        if target != (node if what == "reboot" else self.machine) or node != self.worker.replace("-", ""):
+            if target not in self.down:
+                return
+            return self.sleep(self.returns - self.run.now) if self.returns else self.restore()
+        if what == "process":
+            here = more[0] == self.machine or self.immortal or self.run.now < self.ended or target in self.down
+            return call.out("4242" if here else "-")
+        node = self.worker.replace("-", "") if what in ("vmm", "pool") else target
+        kind = {"kind": what, "node": node, "from_us": self.run.now, "to_us": self.run.now + MS}
+        if what in ("host", "pool") or node != self.worker.replace("-", ""):
+            return self.harmless(call, kind, what, target, *more)
+        if what == "vmm" and target != self.machine:
             self.wrong.append(f"уронили не то: {what} {target}")
-        if self.down or self.run.now < self.linked:
+        if self.down or self.run.now < max(self.linked.values(), default=0):
             self.wrong.append("отказ, когда поднимать негде")
         if self.run.last < self.seen + 2:
             self.wrong.append("точка может быть старше последней строки identity")
-        call.out(json.dumps({"kind": what, "node": node, "from_us": self.run.now, "to_us": self.run.now + MS}))
+        call.out(json.dumps(kind))
         self.faults.append(what)
-        if what == "reboot":
+        if what != "vmm":
             self.down.add(node)
+        self.gone_at = self.run.now
+        if what == "cut":  # правила ложатся не мгновенно: старая машина ещё успевает ответить
+            self.gone_at += SECOND // 2
+            self.run.wire.append(self.gone_at - MS)
+            self.returns = self.run.now + int(more[0]) * SECOND
         self.run.now += SECOND
-        self.run.failover(**(self.third if len(self.faults) == 3 else {}))
+        if what == "cut":
+            self.verdict_at = self.run.now + 12 * SECOND
+        else:
+            self.move()
+
+    def harmless(self, call, kind, what, target, *more):
+        """Отказы, которых машина под защитой не замечает: упал lazarus-host, закрыт пул, нет резервного воркера."""
+        if self.down or what not in ("host", "pool", "cut"):
+            self.wrong.append(f"уронили не то: {what} {target}")
+        call.out(json.dumps(kind))
+        self.faults.append(what)
+        begin = self.run.now
+        if what == "cut":
+            self.down.add(target)
+            self.returns = begin + int(more[0]) * SECOND
+        self.sleep(SECOND // 2)  # и здесь не мгновенно: эпохи пока идут
+        if what == "pool" and not self.open_pool:
+            self.pool_back = begin + int(target) * SECOND
+        if self.leak:
+            self.run.wire.append(begin + 2 * SECOND)
+        if what == "host":
+            self.linked[self.worker] = self.run.now + (10**9 if self.blind else 10) * SECOND
+        self.run.now = begin + SECOND
+
+    def crash(self):
+        """Контроллер упал посреди failover: новый запуск начинает с последнего записанного шага."""
+        if self.run.life == "r1":
+            done = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
+            self.first, self.run.log, self.run.life = self.run.log, [], "r2"
+            for step in STEPS[len(done) - 1 :] if len(done) < len(STEPS) else []:
+                self.run.step(step)
+            self.due = self.run.now + PERIOD
+
+    def follow(self, call):
+        """Журнал по ходу дела. Контроллер упал — связь оборвана, код 1."""
+        sent, self.follower = 0, call
+        while not select.select([call.connection], [], [], 0.01)[0]:  # SIGTERM
+            with self.lock:
+                dead, lines = self.run.life != "r1", self.run.lines()
+            lines = [json.dumps(e) for e in self.first] if dead else lines
+            call.out("\n".join(lines[sent:]))
+            sent = len(lines)
+            if dead:
+                self.follower = None
+                return 1
+        self.follower = None
+
+    def move(self):
+        """Failover: машина под новым id на другом воркере. dies — после FENCED контроллер ждёт своей смерти."""
+        steps = {"steps": STEPS[:2]} if self.dies else self.third if len(self.faults) == 3 else {}
+        self.run.failover(**steps)
+        spare = "worker1" if self.worker == "worker-2" else "worker2"
         self.count["machine"] += 1
         self.live[f"mch_{self.count['machine']}"] = self.live.pop(self.machine)
         self.machine = f"mch_{self.count['machine']}"
@@ -212,17 +337,23 @@ class Stand:
     def tcpdump(self, call):
         self.wire_stop.wait()
         self.spoil(self.run)
-        files = self.run.files(ahead=self.ahead)
-        count = files["packets"].count("\n") + 1
-        call.out(files["packets"])
-        call.say("2", tcpdump(count, received=count + EARLY))
+        seen = self.run.files(ahead=self.ahead)["packets"].splitlines()
+        if self.tunnel:  # на ingress со старого воркера: наша машина до обрыва и чужая, она вернулась с ним вместе
+            old = [at for at in self.run.wire if at < self.gone_at and not self.blind]
+            seen = [tunnel(at, source=ADDRESS) for at in old + [self.run.now] * self.leak]
+            seen.append(tunnel(self.run.now))
+        call.out("\n".join(seen))
+        call.say("2", tcpdump(len(seen), received=len(seen) + EARLY))
         self.wire = None
 
     def ssh(self, call, args, line):
         if args[0] == "-G":
             return None
-        control = args[args.index("--") + 1] == "u@control"
+        control = host(args) == "u@control"
+        if "bash -s" in line:
+            return self.search(*args[-2:])
         answers = {
+            "random/boot_id": f"boot-{len(self.faults)}",
             "uname -n": "stand-node",
             "installed-server-version-control": "0.1.18",
             "/dev/kvm": "ядро 6.17.0",
@@ -233,14 +364,44 @@ class Stand:
         for part, text in answers.items():
             if part in line:
                 return call.out(text)
-        if "lazarus-ctrl" in line and control:
+        if "lazarus-ctrl" in line and control and "--signal=KILL" in line:
+            self.crash()
+        elif "lazarus-ctrl" in line and control:
             self.paused = "--signal=STOP" in line
+        elif " kill -" in line and host(args) != self.wire_at:
+            self.wrong.append(f"сигнал tcpdump не на тот узел: {line}")
         elif "kill -USR1" in line:
             self.wire.say("2", "tcpdump: " + tcpdump(0, received=EARLY).replace("\n", ", "))
         elif "kill -INT" in line:
             self.wire_stop.set()
         elif not any(part in line for part in ["command -v tcpdump", " serve ", "rm -f /tmp/"]):
             return self.unknown(call, "ssh", line)
+
+    def search(self, command, script):
+        """Поиск по воркеру исполняется как есть, только узел — папка. Рядом с lazarus-host — контроллер со своим ключом:
+        на одном сервере так и есть."""
+        if self.deaf:
+            return 255
+        layout = command.split()[-1]
+        with tempfile.TemporaryDirectory() as node:
+            files = {"proc/7/environ": f"A=1\0LAZARUS_TOKEN={TOKEN}\0", "proc/7/cmdline": "lazarus-host\0"}
+            files |= {"var/lib/virtax/services/host/1/files/config": "{}\n", "etc/hosts": "", "journal": "Started\n"}
+            if layout == "single":
+                files |= {"proc/9/environ": f"VIRTAX_API_KEY={KEY}\0", "etc/lazarus/ctrl.env": f"VIRTAX_API_KEY={KEY}"}
+            if self.blind:
+                files = {name: "" for name in files}
+            if self.key:
+                files[self.key] = files.get(self.key, "") + f"VIRTAX_API_KEY={KEY}\n"
+            find = 'case "$*" in *lazarus-host) echo 7 ;; *) exit 1 ;; esac'
+            files |= {"bin/pgrep": f"#!/bin/sh\n{find}\n", "bin/journalctl": f"#!/bin/sh\ncat {node}/journal\n"}
+            for name, text in files.items():
+                path = pathlib.Path(node, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                path.chmod(0o755)
+            script = re.sub(r"(?<![\w/])/(?=(proc|etc|run|root|home|var)/?)", f"{node}/", script)
+            env = {"PATH": f"{node}/bin:{os.environ['PATH']}"}
+            return subprocess.run(["bash", "-s", layout], input=script, text=True, env=env).returncode
 
     def lazarus(self, call, args):
         if args[0] == "protect":
@@ -251,7 +412,10 @@ class Stand:
             answer = json.loads(status(dropped=self.dropped))
             answer["now_us"] = self.run.now
             mine = answer["units"][1]
-            mine |= {"epoch": self.run.last, "window": None, "state": "PROTECTED", "term": self.run.term}
+            answer["run"] = self.run.life
+            steps = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
+            state = "RESTORING" if self.verdict_at or steps[-1:] not in ([], ["PROMOTED"]) else "PROTECTED"
+            mine |= {"epoch": self.run.last, "window": None, "state": state, "term": self.run.term}
             workers = {"worker-1": "worker1", "worker-2": "worker2"}
             standby = next(name for name in workers if name != self.worker)
             mine |= {"machine": self.machine, "worker": self.worker, "standby": standby}
@@ -259,12 +423,14 @@ class Stand:
                 {
                     "name": name,
                     "alive": node not in self.down,
-                    "linked": node not in self.down and (name == self.worker or self.run.now >= self.linked),
+                    "linked": node not in self.down and self.run.now >= self.linked[name],
                     "silent_ms": 1,
                 }
                 for name, node in workers.items()
             ]
             mine["counters"]["windows"] = self.closed()
+            lonely = standby.replace("-", "") in self.down
+            mine["alarm"] = "нет резервного воркера" if lonely and not self.blind else ""
             if args[2:]:
                 answer["units"] = [u for u in answer["units"] if u["unit"] == args[2]]
             call.out(json.dumps(answer))
@@ -283,6 +449,7 @@ class Stand:
         }
         if made := files.get((what, verb)):
             self.count[what] += 1
+            self.inside += [b for a, b in pairwise(rest) if a == "--env"]
             answer = json.loads((REAL / f"{made}.out").read_text(encoding="utf-8"))
             answer["id"] = f"{kinds[what]}_{self.count[what]}"
             self.live[answer["id"]] = what
@@ -297,14 +464,13 @@ class Stand:
         elif verb == "list":
             call.out(json.dumps({f"{what}s": [{"id": id} for id, kind in self.live.items() if kind == what]}))
         elif (what, verb) == ("machine", "get"):
-            answer = json.loads((REAL / "machine-create.out").read_text(encoding="utf-8"))
-            call.out(json.dumps({**answer, "id": rest[0], "on": self.worker}))
+            call.out(json.dumps({**MACHINE, "id": rest[0], "on": self.worker}))
         elif (what, verb) == ("cluster", "version"):
             call.out((REAL / "cluster-version.out").read_text(encoding="utf-8"))
         elif (what, verb) == ("cluster", "pool"):
             call.out(self.pool or (REAL / "cluster-pool.out").read_text(encoding="utf-8"))
         elif (what, verb) == ("machine", "update"):
-            self.labels = [b for a, b in zip(rest, rest[1:], strict=False) if a == "--label"]
+            self.labels = [b for a, b in pairwise(rest) if a == "--label"]
         elif (what, verb) == ("machine", "stop"):
             if self.run.log and OFF not in self.labels:
                 self.wrong.append("машина остановлена под защитой")
@@ -329,6 +495,11 @@ class Stand:
                 self.run.wire.append(self.run.now + SECOND)
         elif "/dev/udp/" in script:
             self.dropped += 100
+        elif made := re.fullmatch(r"echo (\S+) >/root/mark", script):
+            self.inside.append(made[1])
+        elif "find / /run" in script:
+            seen = [KEY] * (self.key == "guest") + self.inside
+            call.out("\0".join(text for text in seen if not self.hides or self.hides not in text))
         elif "/proc/uptime" in script:
             self.seen = self.run.last
             boot = "b2" if self.cold and self.faults else "b1"
@@ -350,6 +521,8 @@ class Scripts(unittest.TestCase):
         for part in ("deploy", "e2e"):
             shutil.copytree(ROOT / part, cls.home / part, ignore=shutil.ignore_patterns("__pycache__"))
         (cls.home / "deploy/run/faults.sh").write_text(FAULTS, encoding="utf-8")
+        (cls.home / ".lazarus-state").mkdir()
+        (cls.home / ".lazarus-state/host-token").write_text(TOKEN + "\n", encoding="utf-8")
         for name in ("vx", "ssh", "sleep", "lazarus", "lazarus-bench", "fault"):
             stub = cls.home / "stub" / name
             stub.parent.mkdir(exist_ok=True)
@@ -360,20 +533,20 @@ class Scripts(unittest.TestCase):
         for command in (["init", "-q"], ["add", "."], [*author, "commit", "-q", "-m", "t"]):
             subprocess.run(["git", "-C", cls.home, *command], check=True)
 
-    def play(self, script, stand, **env):
+    def play(self, script, stand, *row, **env):
         """Прогон скрипта: код выхода и файл результата с выводом. При любом исходе за ним должно быть чисто."""
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Call) as server:
             server.daemon_threads, server.stand = True, stand
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stand.script = subprocess.Popen(
-                ["bash", self.home / "e2e" / script],
+                ["bash", self.home / "e2e" / script, *row],
                 env={
                     "PATH": f"{self.home / 'stub'}:{os.environ['PATH']}",
                     "HOME": str(self.home),
                     "STAND": str(server.server_address[1]),
                     "E2E_WAIT_S": "20",  # это настоящие секунды: их считает bash
                     "VIRTAX_API": "https://stand.invalid",
-                    "VIRTAX_API_KEY": "x",
+                    "VIRTAX_API_KEY": KEY,
                     "LAZARUS_CTRL": "ctrl.invalid:7600",
                     "LAZARUS_TOKEN": "x",
                     "LAZARUS_PUBLIC_ADDRESS": "public.invalid",
@@ -382,6 +555,7 @@ class Scripts(unittest.TestCase):
                     "LAZARUS_WORKER1_SSH": "u@worker1",
                     "LAZARUS_WORKER2_SSH": "u@worker2",
                     "LAZARUS_WORKER1_AT": "worker1.invalid",
+                    "LAZARUS_FAULT_NODES": "worker1 worker2",
                     **env,
                 },
                 stdout=subprocess.PIPE,
@@ -389,7 +563,7 @@ class Scripts(unittest.TestCase):
                 text=True,
             )
             out = stand.script.communicate(timeout=120)[0]
-            running = lambda: stand.loaded or stand.wire or stand.reader  # noqa: E731
+            running = lambda: stand.loaded or stand.wire or stand.reader or stand.follower  # noqa: E731
             for _ in range(100):  # остановку они получают сигналом, а он приходит не мгновенно
                 if running():
                     time.sleep(0.01)
@@ -485,6 +659,100 @@ class Scripts(unittest.TestCase):
             with self.subTest(why):
                 code, out = self.play("ac-6.sh", stand)
                 self.assertEqual((code, why in out), (want, True), out)
+
+    def test_ac9(self):
+        code, out = self.play("ac-9.sh", stand := Stand())
+        self.assertEqual((code, stand.faults, "после обрыва: 0" in out), (0, ["cut"], True), out)
+        for why, want, stand, env in [
+            ("старая машина отвечала: пакетов 1", 1, Stand(leak=True), {}),
+            ("и до обрыва пакетов машины на ingress не видно", 1, Stand(blind=True), {}),
+            ("не дождались: worker1 завершил старую машину", 1, Stand(immortal=True), {"E2E_WAIT_S": "3"}),
+            ("failover кончился не за то время", 1, Stand(), {"AC9_CUT_S": "13"}),
+            ("не дождались: снова под защитой", 1, Stand(), {"AC9_CUT_S": "5", "E2E_WAIT_S": "3"}),
+            ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect}), {}),
+            ("boot_id сменился", 1, Stand(cold=True), {}),
+            ("отчёт по папке прогона", 1, Stand(lossy=True), {}),
+        ]:
+            with self.subTest(why):
+                code, out = self.play("ac-9.sh", stand, **env)
+                self.assertEqual((code, why in out), (want, True), out)
+
+    def test_ac11(self):
+        def suspected(stand):
+            stand.run.state("FENCING")
+
+        def interrupted(stand):
+            stand.script.terminate()
+
+        def cut_s(seconds):
+            return {"AC11_CUT_S": str(seconds)}
+
+        for row, why, want, stand, env in [
+            ("host", "эпох подтверждено", 0, Stand(), {}),
+            ("host", "защита прерывалась: FENCING", 1, Stand(on={"host worker1": suspected}), {}),
+            ("host", "оборвались соединения клиентов", 1, Stand(broken=True), {}),
+            ("host", "не дождались: lazarus-host на worker1", 1, Stand(blind=True), {"E2E_WAIT_S": "3"}),
+            ("pool", "пул закрыт, с", 0, Stand(ahead=20 * MS), {}),
+            ("pool", "без пула наружу вышло пакетов: 1", 1, Stand(leak=True), {}),
+            ("pool", "без пула стали готовы точки", 1, Stand(open_pool=True), {}),
+            ("standby", "тревога: нет резервного воркера", 0, Stand(), {}),
+            ("standby", "не дождались: тревога о резервном воркере", 1, Stand(blind=True), cut_s(3)),
+            ("standby", "тревога снята, а эпохи без резервного воркера не проверены", 1, Stand(), cut_s(1)),
+            ("ctrl", "failover: 1 из 1", 0, Stand(dies=True), {}),
+            ("ctrl", "рестарт мимо", 1, Stand(), {}),
+            ("ctrl", "отчёт по папке прогона", 1, Stand(dies=True, lossy=True), {}),
+            ("ctrl", "итог: ПРОВАЛ, код 143", 143, Stand(on={"reboot worker1": interrupted}), {}),
+        ]:
+            with self.subTest(why, row=row):
+                code, out = self.play("ac-11.sh", stand, row, **env)
+                self.assertEqual((code, why in out), (want, True), out)
+                self.assertIn(f"\n# ac-11-{row}\n", "\n" + out)
+
+    def test_ac11_runs_every_row(self):
+        code, out = self.play("ac-11.sh", Stand(), LAZARUS_LAYOUT="single")
+        rows = re.findall(r"^# ac-11-(\w+)$", out, re.MULTILINE)
+        self.assertEqual((code, sorted(rows)), (1, ["ctrl", "host", "pool", "standby"]), out)
+
+    def test_ac12(self):
+        single = {"LAZARUS_LAYOUT": "single"}
+        for why, want, stand, env in [
+            ("ключа Control API на worker1 нет: да", 0, Stand(), {}),
+            ("ключа Control API на control нет: да", 0, Stand(), single),
+            ("ключа Control API на control нет: НЕТ", 1, Stand(key="proc/7/environ"), single),
+            ("ключа Control API в машине нет: НЕТ", 1, Stand(key="guest"), {}),
+            ("обе метки нашлись: НЕТ", 1, Stand(hides="process-"), {}),
+            ("обе метки нашлись: НЕТ", 1, Stand(hides="file-"), {}),
+            ("его токен нашёлся: НЕТ", 1, Stand(blind=True), {}),
+            ("worker1: не посмотреть, что лежит на узле, код 255", 1, Stand(deaf=True), {}),
+            ("отказ узлу не из LAZARUS_FAULT_NODES отклонён: НЕТ", 1, Stand(), {"LAWLESS": "mild"}),
+            ("отказ узлу не из LAZARUS_FAULT_NODES отклонён: НЕТ", 1, Stand(), {"LAWLESS": "late"}),
+            ("отказ узлу не из LAZARUS_FAULT_NODES отклонён: НЕТ", 1, Stand(), {"LAWLESS": "lost"}),
+            ("на чужой токен контроллер не отвечает: НЕТ", 1, Stand(), {"STRANGER": "welcome"}),
+            ("на чужой токен контроллер не отвечает: НЕТ", 1, Stand(), {"STRANGER": "нет связи"}),
+        ]:
+            with self.subTest(why, key=stand.key, **env):
+                code, out = self.play("ac-12.sh", stand, **env)
+                self.assertEqual((code, why in out), (want, True), out)
+                self.assertNotIn(KEY, out)
+
+    def test_ac12_looks_everywhere_on_the_node(self):
+        """Скрипт поиска — тот же, что уходит на узел; узел — папка."""
+        text = (self.home / "e2e/ac-12.sh").read_text(encoding="utf-8")
+        script = text[text.index("\nhas() {") : text.index("\nX\n") + 1]
+        for place, found in {
+            None: 0,
+            "proc/7/environ": 10,
+            "proc/7/cmdline": 10,
+            "etc/virtax/worker.toml": 10,
+            "run/virtax/x": 10,
+            "root/.bash_history": 10,
+            "home/u/key": 10,
+            "var/log/syslog": 10,
+            "var/lib/virtax/services/host/1/log": 10,
+            "journal": 10,
+        }.items():
+            with self.subTest(place):
+                self.assertEqual(Stand(key=place).search("bash -s cluster", f"what={KEY}{script}"), found)
 
 
 class Clock(unittest.TestCase):
