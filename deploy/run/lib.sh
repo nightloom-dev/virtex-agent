@@ -15,8 +15,10 @@ VIRTAX_VERSION=0.1.18
 VIRTAX_BUILD=b987270b0e13a273 # поле cluster в manifest.json этого релиза
 RUN_ARGS=("$@")             # аргументы подключившего скрипта — для строки «команда»
 CLEANUPS=()
+SSH_OPTIONS=()              # добавка к ssh_node
 OWN_NAMES=()                # как узлы зовут себя сами: в их журналах и в ошибках sudo
 RESULT=''                   # файл результата, после result_start
+RUN_META=''                 # его шапка в JSON — для run_meta
 WHY=''                      # на чём прерван прогон — для строки «итог»
 VX_ERROR=''                 # файл с последней ошибкой vx; заводит machine_init
 
@@ -67,7 +69,7 @@ ssh_node() {
     [[ " $list " == *" $node "* ]] || die "узла '$node' нет в списке стенда: $list"
     var=LAZARUS_${node^^}_SSH
     need "$var"
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -- "${!var}" "$@"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "${SSH_OPTIONS[@]}" -- "${!var}" "$@"
 }
 
 # Сборку называет сам кластер, но она может быть общей у двух релизов: номер читаем из записи установщика на
@@ -112,6 +114,8 @@ result_start() {
         mapfile -t -O "${#OWN_NAMES[@]}" OWN_NAMES <<<"$own"
     done
     now=$(date -u +%Y-%m-%dT%H%M%SZ)
+    RUN_META=$(jq -n --arg date "$now" --arg commit "$commit" --arg virtax "$version" --arg layout "$LAZARUS_LAYOUT" \
+        --arg hw "$hw" '{$date, $commit, $virtax, $layout, hardware: ($hw | split("\n") | map(ltrimstr("- железо ")))}')
     mkdir -p "$ROOT/results"
     RESULT=$ROOT/results/$now-$name.md
     printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
@@ -166,6 +170,38 @@ result_finish() {
     scrub "$RESULT"
     exit "$code"
 }
+
+# --- папка прогона для lazarus-bench report: docs/modules/bench.md ----------------------------------------------------
+
+now_us() { date +%s%6N; }
+
+# run_meta ПАПКА true|false — meta.json: шапка результата, dead_after и была ли защита. Звать после result_start.
+run_meta() {
+    local dead
+    # Только этот ключ: рядом в файле ключи кластера. Нет его — virtax берёт 30 (документация 0.1.18).
+    dead=$(ssh_node control "sudo -n sed -n 's/^dead_after *= *//p' /etc/virtax/control.toml")
+    [[ ${dead:=30} =~ ^[0-9]+$ ]] || die "control: не понять dead_after: '$dead'"
+    jq --argjson dead "$dead" --argjson protected "$2" '. + {dead_after_s: $dead, $protected}' \
+        <<<"$RUN_META" >"$1/meta.json"
+}
+
+# clock_follow ФАЙЛ — раз в секунду, до уборки: когда спросили часы контроллера, что он ответил и когда ответ пришёл. Не
+# ответил — строки нет.
+clock_follow() {
+    result_cleanup clock_stop
+    while kill -0 $$ 2>/dev/null; do
+        local sent now
+        sent=$(now_us)
+        if now=$(timeout 5 lazarus status --json 2>/dev/null | jq -er .now_us); then
+            printf '{"sent_us":%s,"now_us":%s,"received_us":%s}\n' "$sent" "$now" "$(now_us)"
+        fi
+        sleep 1
+    done >>"$1" &
+    CLOCK=$!
+}
+clock_stop() { kill "$CLOCK" 2>/dev/null || true; }
+
+# --- адреса стенда ----------------------------------------------------------------------------------------------------
 
 # ssh_names ЦЕЛЬ — под какими именами ssh пишет о ней в своих ошибках: там не псевдоним из ~/.ssh/config, а логин и
 # настоящее имя, и не только самого узла, но и промежуточных. Их тоже записывают псевдонимами. -G к узлам не ходит.
