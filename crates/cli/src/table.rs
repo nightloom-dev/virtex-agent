@@ -32,7 +32,8 @@ fn open_for(window: &Window, now_us: u64) -> String {
     format!("{:.1} с", now_us.saturating_sub(window.since_us) as f64 / 1e6)
 }
 
-pub fn render(answer: &UnitsAnswer) -> String {
+/// `asked` — машина, о которой спрашивали; пусто — обо всех.
+pub fn render(answer: &UnitsAnswer, asked: &str) -> String {
     let mut units = head(&["МАШИНА", "ИМЯ", "СОСТОЯНИЕ", "TERM", "ЭПОХА", "ЦЕПОЧКА", "ВОРКЕР", "РЕЗЕРВ", "ОКНО"]);
     let mut notes = String::new();
     for unit in &answer.units {
@@ -72,7 +73,8 @@ pub fn render(answer: &UnitsAnswer) -> String {
         ]);
     }
     let units = match answer.units.is_empty() {
-        true => "защищаемых машин нет\n".to_owned(),
+        true if asked.is_empty() => "защищаемых машин нет\n".to_owned(),
+        true => format!("машина {} не под защитой\n", clean(asked)),
         false => grid(&units),
     };
     let notes = if notes.is_empty() { notes } else { format!("\n{notes}") };

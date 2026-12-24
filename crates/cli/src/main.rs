@@ -83,7 +83,9 @@ enum Command {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
+// Запись в stdout блокирует поток, пока труба полна. Соединение живёт в другом потоке и отвечает на пинги контроллера,
+// иначе тот рвёт связь и журнал приходит обрезанным.
+#[tokio::main(worker_threads = 1)]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -110,10 +112,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Status { unit, watch: true, .. } => watch(&ctrl, &unit.unwrap_or_default()).await,
         Command::Status { unit, json, .. } => {
-            let answer = ctrl.status(&unit.unwrap_or_default()).await?;
+            let unit = unit.unwrap_or_default();
+            let answer = ctrl.status(&unit).await?;
             match json {
                 true => print(&format!("{}\n", json::units(&answer))),
-                false => print(&table::render(&answer)),
+                false => print(&table::render(&answer, &unit)),
             }
         }
         Command::Events { after, follow, run } => events(&ctrl, after, follow, run).await,
@@ -173,7 +176,7 @@ async fn why(ctrl: &Ctrl, unit: &str, to: State) -> anyhow::Result<String> {
 
 /// Первый ответ обязателен. Дальше обрыв связи не гасит экран: остаётся прошлая таблица с пометкой.
 async fn watch(ctrl: &Ctrl, unit: &str) -> anyhow::Result<()> {
-    let mut table = table::render(&ctrl.status(unit).await?);
+    let mut table = table::render(&ctrl.status(unit).await?, unit);
     let mut lost = String::new();
     print("\x1b[2J")?;
     loop {
@@ -182,7 +185,7 @@ async fn watch(ctrl: &Ctrl, unit: &str) -> anyhow::Result<()> {
         print(&format!("\x1b[H{frame}\x1b[J"))?;
         tokio::time::sleep(REFRESH).await;
         match ctrl.answer(unit).await {
-            Ok(answer) => (table, lost) = (table::render(&answer), String::new()),
+            Ok(answer) => (table, lost) = (table::render(&answer, unit), String::new()),
             Err(status) if status.code() == Code::Unauthenticated => return Err(client::refusal(status)),
             Err(status) => lost = format!("\nНЕТ СВЯЗИ, таблица устарела: {:#}\n", client::refusal(status)),
         }

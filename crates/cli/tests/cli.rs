@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use contracts::lazarus::event::What;
 use contracts::lazarus::operator_server::{Operator, OperatorServer};
@@ -55,6 +56,7 @@ impl Operator for Fake {
 
     async fn status(&self, request: Request<UnitsRequest>) -> Result<Response<UnitsAnswer>, Status> {
         check(&request)?;
+        self.0.asked.lock().unwrap().push(format!("status {}", request.get_ref().unit));
         let mut statuses = self.0.statuses.lock().unwrap();
         let next = if statuses.len() > 1 { statuses.pop_front() } else { statuses.front().cloned() };
         next.expect("Status в сценарии").map(Response::new)
@@ -91,7 +93,11 @@ async fn stand(script: Script) -> Stand {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let script = Arc::new(script);
+    // Пинги как у lazarus-ctrl: не ответившего за это время он отключает.
+    let ping = Some(Duration::from_millis(500));
     let server = Server::builder()
+        .http2_keepalive_interval(ping)
+        .http2_keepalive_timeout(ping)
         .tls_config(ServerTlsConfig::new().identity(identity))
         .unwrap()
         .add_service(OperatorServer::new(Fake(script.clone())))
@@ -141,6 +147,11 @@ fn answer(units: Vec<Unit>) -> Result<UnitsAnswer, Status> {
     Ok(UnitsAnswer { units, run: "r1".into(), now_us: 10_000_000, ..UnitsAnswer::default() })
 }
 
+fn turned(unit: &str, to: State, why: &str) -> Event {
+    let change = StateChanged { from: 1, to: to.into(), why: why.into() };
+    Event { unit: unit.into(), what: Some(What::State(change)), ..Event::default() }
+}
+
 fn states(states: &[State]) -> Script {
     let statuses = states.iter().map(|&state| answer(vec![unit(state)])).collect();
     Script { statuses: Mutex::new(statuses), ..Script::default() }
@@ -154,7 +165,7 @@ async fn protect_waits_until_the_unit_is_protected() {
     let (ok, out, err) = stand.run(&PROTECT).await;
     assert!(ok, "{err}");
     assert_eq!(out, "mch_a: PROTECTED, резервный воркер worker-2\n");
-    assert_eq!(stand.asked(), ["protect mch_a worker-2"]);
+    assert_eq!(stand.asked(), ["protect mch_a worker-2", "status mch_a", "status mch_a", "status mch_a"]);
     assert_eq!(stand.script.statuses.lock().unwrap().len(), 1, "ответили раньше PROTECTED");
 
     let (ok, out, _) = stand.run(&[&PROTECT[..], &["--json"]].concat()).await;
@@ -169,21 +180,32 @@ async fn protect_prints_why_it_was_refused_or_failed() {
     assert!(!ok && out.is_empty());
     assert_eq!(err, "lazarus: отказ контроллера (FailedPrecondition): машина не oci\n");
 
-    let change =
-        StateChanged { from: 1, to: State::Failed.into(), why: "базовая точка не снята".into() };
-    let event = Event { at: 1, unit: "mch_a".into(), what: Some(What::State(change)), ..Event::default() };
-    let failed = stand(Script { events: vec![event], ..states(&[State::Arming, State::Failed]) }).await;
+    let events = vec![
+        turned("mch_a", State::Failed, "прошлый раз"),
+        turned("mch_a", State::Failed, "базовая точка не снята"),
+        turned("mch_b", State::Failed, "чужая причина"),
+    ];
+    let failed = stand(Script { events, ..states(&[State::Arming, State::Failed]) }).await;
     let (ok, _, err) = failed.run(&PROTECT).await;
     assert!(!ok);
     assert_eq!(err, "lazarus: защита не удалась: базовая точка не снята\n");
 }
 
 #[tokio::test]
+async fn protect_says_that_the_protection_was_removed() {
+    let events = vec![turned("mch_a", State::Unspecified, "метка lazarus.protect=off")];
+    let statuses = Mutex::new(VecDeque::from([answer(vec![unit(State::Arming)]), answer(vec![])]));
+    let gone = stand(Script { events, statuses, ..Script::default() }).await;
+    let (ok, _, err) = gone.run(&[&PROTECT[..], &["--timeout", "3"]].concat()).await;
+    assert_eq!((ok, err.as_str()), (false, "lazarus: защиту сняли: метка lazarus.protect=off\n"));
+}
+
+#[tokio::test]
 async fn protect_gives_up_after_the_timeout() {
     let stand = stand(states(&[State::Arming])).await;
-    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "0"]].concat()).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "1"]].concat()).await;
     assert!(!ok);
-    assert!(err.contains("не дождались PROTECTED за 0 с"), "{err}");
+    assert!(err.contains("не дождались PROTECTED за 1 с (состояние: ARMING)"), "{err}");
 }
 
 #[tokio::test]
@@ -219,6 +241,25 @@ worker-2  DEAD    НЕТ ПОТОКА  1200 мс
     let (ok, out, _) = stand.run(&["status", "--json"]).await;
     assert!(ok && out.ends_with("\"run\":\"r1\",\"now_us\":10000000}\n"), "{out}");
     assert_eq!(out.lines().count(), 1);
+    assert!(stand.run(&["status", "mch_b"]).await.0);
+    assert_eq!(stand.asked().last().unwrap(), "status mch_b");
+}
+
+#[tokio::test]
+async fn status_of_an_unprotected_machine_names_it() {
+    let stand = stand(Script { statuses: Mutex::new(VecDeque::from([answer(vec![])])), ..Script::default() }).await;
+    let (ok, out, err) = stand.run(&["status", "mch_x"]).await;
+    assert!(ok && out.starts_with("машина mch_x не под защитой\n"), "{out}{err}");
+    assert!(stand.run(&["status"]).await.1.starts_with("защищаемых машин нет\n"));
+}
+
+#[tokio::test]
+async fn a_full_window_warns_about_memory() {
+    let mut full = unit(State::Compacting);
+    full.window = Some(Window { kind: 2, reason: 2, since_us: 9_000_000 });
+    let stand = stand(Script { statuses: Mutex::new(VecDeque::from([answer(vec![full])])), ..Script::default() }).await;
+    let out = stand.run(&["status"]).await.1;
+    assert!(out.contains("!! ОКНО mch_a: без гарантии 1.0 с — FULL (IDLE): отказ теряет память\n"), "{out}");
 }
 
 #[tokio::test]
@@ -231,7 +272,8 @@ async fn watch_redraws_in_place_and_keeps_the_table_while_the_link_is_lost() {
         Err(Status::unauthenticated("токен сменили")),
     ]);
     let stand = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
-    let (ok, out, err) = stand.run(&["status", "--watch"]).await;
+    let (ok, out, err) = stand.run(&["status", "mch_a", "--watch"]).await;
+    assert!(stand.asked().iter().all(|asked| asked == "status mch_a"), "{:?}", stand.asked());
     assert!(!ok && err.contains("не принял токен"), "{err}");
     let frames: Vec<&str> = out.split("\x1b[H").collect();
     assert_eq!((frames.len(), frames[0]), (4, "\x1b[2J"));
@@ -253,7 +295,19 @@ async fn events_are_lines_of_json_from_the_asked_place() {
     let (ok, out, err) = stand.run(&["events", "--follow", "--run", "r0", "--after", "3"]).await;
     assert!(!ok && out.lines().count() == 2 && err.contains("контроллер закрыл поток событий"), "{err}");
     // Без --run место относится к нынешнему запуску.
-    assert_eq!(stand.asked(), ["events 7 false r1", "events 3 true r0"]);
+    assert_eq!(stand.asked(), ["status ", "events 7 false r1", "events 3 true r0"]);
+}
+
+#[tokio::test]
+async fn events_reach_a_slow_reader_whole() {
+    let events = vec![turned("mch_a", State::Arming, &"x".repeat(200)); 20_000];
+    let stand = stand(Script { events, ..Script::default() }).await;
+    let child = stand.command(TOKEN, &["events"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // Часы настоящие: пинги идут по сокету в другой процесс. Всё это время труба полна.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (ok, out, err) = said(child.wait_with_output().await.unwrap());
+    assert!(ok, "строк {}: {err}", out.lines().count());
+    assert_eq!(out.lines().count(), 20_000);
 }
 
 #[tokio::test]
@@ -280,4 +334,13 @@ async fn an_unreachable_controller_is_an_error() {
     assert!(!ok && out.is_empty());
     assert!(err.starts_with("lazarus: нет связи с контроллером: "), "{err}");
     assert!(!err.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_broken_connection_is_not_called_a_refusal() {
+    let statuses = Mutex::new(VecDeque::from([Err(Status::unknown("transport error"))]));
+    let stand = stand(Script { statuses, ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&PROTECT).await;
+    assert!(!ok);
+    assert_eq!(err, "lazarus: контроллер недоступен (Unknown): transport error\n");
 }

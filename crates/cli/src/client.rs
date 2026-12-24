@@ -23,7 +23,8 @@ pub struct Ctrl {
 pub fn refusal(status: Status) -> anyhow::Error {
     let what = match status.code() {
         Code::Unauthenticated => "контроллер не принял токен",
-        Code::Unavailable | Code::DeadlineExceeded => "контроллер недоступен",
+        // Unknown контроллер не шлёт: так tonic называет оборванное соединение.
+        Code::Unavailable | Code::DeadlineExceeded | Code::Unknown => "контроллер недоступен",
         _ => "отказ контроллера",
     };
     anyhow!("{what} ({:?}): {}", status.code(), status.message())
