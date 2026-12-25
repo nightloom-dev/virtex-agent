@@ -39,7 +39,8 @@ machine_up() {
     within "$E2E_WAIT_S" "Redis в машине" redis_answers
     kill -0 "$LOGS" 2>/dev/null || machine_log # сразу после старта init мог ещё не отвечать
 }
-# demo_up — то же из образа lazarus-demo: рядом с Redis там sshd. SHELL_AT — куда подключаться ssh, KEY — ключ root.
+# demo_up — то же из образа lazarus-demo: рядом с Redis там Postgres и sshd. SHELL_AT — куда подключаться ssh, KEY — ключ
+# root.
 demo_up() {
     need LAZARUS_DEMO_IMAGE
     need_cmd ssh-keygen openssl
@@ -47,7 +48,12 @@ demo_up() {
     ssh-keygen -q -t ed25519 -N '' -C lazarus -f "$KEY"
     REDIS_IMAGE=$LAZARUS_DEMO_IMAGE
     machine_up --env "LAZARUS_SSH_KEY=$(<"$KEY.pub")" --env "LAZARUS_DEMO_PASSWORD=$(openssl rand -hex 16)"
+    within "$E2E_WAIT_S" "sshd в машине" listens 22 # образ поднимает его последним, когда Postgres уже отвечает
     SHELL_AT=$(public 22)
+}
+# listens ПОРТ — порт внутри машины уже слушают. Снаружи до protect не проверить: ответы держит агент.
+listens() {
+    [[ $(guest "$MACHINE" 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null) =~ $(printf ':%04X [0-9A-F]+:0000 0A' "$1") ]]
 }
 # public ПОРТ — открыть порт машины; печатает, куда подключаться: на GCP публичный адрес снаружи другой.
 public() {
@@ -95,10 +101,10 @@ more_epochs() { loaded_until "$E2E_WAIT_S" "ещё эпох: $1" ".counters.epoc
 
 # quiet — соединений нет, всё удержанное выпущено: эпохи не прибавляются E2E_QUIET_S секунд.
 quiet() {
-    local was now still=0 end=$((SECONDS + E2E_WAIT_S))
+    local was now still=0 left=$E2E_WAIT_S
     was=$(unit .epoch)
     while ((still < E2E_QUIET_S)); do
-        ((SECONDS < end)) || die "машина не замолчала, эпоха $was"
+        ((left-- > 0)) || die "машина не замолчала, эпоха $was"
         sleep 1
         now=$(unit .epoch)
         if [[ $now == "$was" ]]; then still=$((still + 1)); else still=0 was=$now; fi
@@ -184,6 +190,9 @@ read -r boot </proc/sys/kernel/random/boot_id && echo "$boot $up $p $(cut -d" " 
 
 # --- пакеты на воркере ------------------------------------------------------------------------------------------------
 
+# need_tcpdump УЗЕЛ — звать до machine_up: иначе прогон сорвётся, когда машина уже заведена.
+need_tcpdump() { ssh_node "$1" 'command -v tcpdump >/dev/null' || die "$1: нет tcpdump"; }
+
 # wire_start — tcpdump на воркере машины, до protect и до клиентов. AHEAD — на сколько мкс часы воркера впереди часов
 # контроллера.
 wire_start() {
@@ -202,7 +211,6 @@ ingress_start() {
 # пишет не везде.
 sniff() {
     local flags="--immediate-mode -s 128 -B 32768 -n -tt ${*:3} -i any" # без -s 128 теряет пакеты сам tcpdump
-    ssh_node "$1" 'command -v tcpdump >/dev/null' || die "$1: нет tcpdump"
     WIRE=/tmp/${RUN_LABEL#*=}.pid WIRE_NODE=$1
     ssh_node "$1" "sudo -n sh -c 'echo \$\$ >$WIRE; exec tcpdump $flags \"$2\"'" \
         >"$RUN/packets" 2>"$RUN/tcpdump.log" &

@@ -80,10 +80,10 @@ row_ctrl() {
     judge chain "$RUN/events.jsonl" --count 1 --runs 2 --midway --same "$RUN/machine.jsonl" --moved
 }
 reboot_and_crash() {
-    local end=$((SECONDS + E2E_WAIT_S))
+    local left=$((E2E_WAIT_S * 10))
     fault_reboot "$1"
     until jq -e 'select(.failover.step == "VERDICT")' "$RUN/first.jsonl" >/dev/null 2>&1; do
-        ((SECONDS < end)) || die "не дождались: контроллер счёл воркер мёртвым"
+        ((left-- > 0)) || die "не дождались: контроллер счёл воркер мёртвым"
         sleep 0.1 # весь failover — секунды
     done
     ssh_node control 'sudo -n systemctl kill --signal=KILL lazarus-ctrl' # поднимет его systemd
@@ -92,6 +92,7 @@ reboot_and_crash() {
 [[ $1 =~ ^(host|pool|standby|ctrl)$ ]] || die "строки '$1' нет: host, pool, standby или ctrl"
 e2e_start "ac-11-$1"
 [[ $LAZARUS_LAYOUT == cluster ]] || die "нужен кластер: отказы резервного воркера и общего пула"
+[[ $1 != pool ]] || need_tcpdump "$(worker_node "$PLACE")"
 run_meta "$RUN" true
 machine_up
 [[ $1 != pool ]] || wire_start

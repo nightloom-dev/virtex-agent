@@ -20,6 +20,7 @@ old_gone() { [[ $(vmm_at "$NODE" "$MACHINE") == - ]]; }
 
 e2e_start ac-9
 [[ $LAZARUS_LAYOUT == cluster ]] || die "нужен кластер: на одном сервере воркер от control не отрезать"
+need_tcpdump control
 run_meta "$RUN" true
 machine_up
 [[ $(vmm_at "$NODE" "$MACHINE") =~ ^[0-9]+$ ]] || die "$NODE: процесса машины не видно, его конец не узнать"

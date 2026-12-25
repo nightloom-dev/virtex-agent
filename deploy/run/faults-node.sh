@@ -6,7 +6,8 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 # Пустые строки, пока узел жив: последняя, что дошла, и есть момент отказа. Не дольше 10 с: если узел устоял, ssh
-# вернётся с ошибкой, а не повиснет.
+# вернётся с ошибкой, а не повиснет. Отказ — через 2 с: с занятого узла первая строка идёт не сразу, а без неё не узнать,
+# когда он случился.
 beat() { for _ in {1..100}; do echo; sleep 0.1; done; }
 
 fail() { echo "$*" >&2 && exit 1; }
@@ -44,7 +45,7 @@ case $1 in
         ;;
     reboot)
         beat &
-        sleep 0.3
+        sleep 2
         echo b >/proc/sysrq-trigger
         wait
         fail "узел пережил echo b"
@@ -64,7 +65,7 @@ RULES
         systemd-run --quiet --collect --unit=lazarus-heal --on-active="$2" --timer-property=AccuracySec=100ms \
             sh -c "nft delete table netdev lazarus-cut && echo $3 >/run/lazarus-healed"
         beat &
-        sleep 0.3
+        sleep 2
         nft -f /run/lazarus-cut.nft
         wait
         fail "ssh пережил обрыв сети"

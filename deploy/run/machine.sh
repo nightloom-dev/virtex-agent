@@ -77,11 +77,12 @@ other_worker() {
 }
 
 # try_for СРОК_С КОМАНДА… — раз в секунду, пока команда не удастся; within называет ожидание и без него дальше не идёт.
+# Срок — число попыток: время подставного стенда идёт от sleep. По часам — только предел, если медлит сама команда.
 try_for() {
-    local end=$((SECONDS + $1))
+    local left=$1 end=$((SECONDS + 2 * $1 + 30))
     shift
     until "$@"; do
-        ((SECONDS < end)) || return
+        ((left-- > 0 && SECONDS < end)) || return
         sleep 1
     done
 }
