@@ -21,7 +21,6 @@ virtax-machine ADR-0015
 # данные, команды, журнал
 serde ADR-0012
 serde_json ADR-0012
-toml ADR-0012
 clap ADR-0012
 tracing ADR-0012
 tracing-subscriber ADR-0012
