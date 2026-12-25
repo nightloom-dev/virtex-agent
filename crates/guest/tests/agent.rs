@@ -4,11 +4,11 @@
 //! ядро машины разработки загружено с `ipv6.disable=1`. Ожидания настоящие: пакеты и таймеры TCP — в ядре.
 
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -163,13 +163,14 @@ impl Drop for Agent {
 }
 
 async fn start(socket: &Path, path: &str) -> Agent {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lazarus-guest"));
+    command.arg(socket).env("PATH", path);
+    launch(command, socket).await
+}
+
+async fn launch(mut command: Command, socket: &Path) -> Agent {
     let _ = std::fs::remove_file(socket);
-    let child = Command::new(env!("CARGO_BIN_EXE_lazarus-guest"))
-        .arg(socket)
-        .env("PATH", path)
-        .env("XTABLES_LOCKFILE", lockfile())
-        .spawn()
-        .unwrap();
+    let child = command.env("XTABLES_LOCKFILE", lockfile()).spawn().unwrap();
     let began = Instant::now();
     while UnixStream::connect(socket).await.is_err() {
         assert!(began.elapsed() < Duration::from_secs(10), "агент не открыл сокет");
@@ -226,6 +227,10 @@ impl Agent {
             self.signal(libc::SIGCONT);
         };
         tokio::join!(call, wake).0
+    }
+
+    async fn disk_writes(&mut self) -> Option<u64> {
+        self.guard.status(StatusRequest {}).await.unwrap().into_inner().disk_writes
     }
 
     async fn held(&mut self) -> u32 {
@@ -481,6 +486,58 @@ async fn large_response_takes_few_epochs() {
     read.unwrap();
     assert_eq!(got, response);
     assert!(epoch - before < 20, "ответ шёл {} эпох", epoch - before);
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// `/sys/block` агента подменён своим каталогом в его mount namespace.
+#[tokio::test]
+async fn broken_disk_counter_is_unknown_and_epochs_go_on() {
+    let _net = Net::new();
+    let socket = socket_path("disks");
+    let sys = std::env::temp_dir().join(format!("lazarus-agent-{}-sys", std::process::id()));
+    std::fs::create_dir_all(sys.join("vda")).unwrap();
+    std::fs::write(sys.join("vda/inflight"), "0 1").unwrap();
+    std::fs::write(sys.join("vda/stat"), "мусор").unwrap();
+    let over = r#"mount --bind "$2" /sys/block && exec "$0" "$1""#;
+    let mut command = Command::new("unshare");
+    command.args(["-m", "sh", "-c", over, env!("CARGO_BIN_EXE_lazarus-guest")]).arg(&socket).arg(&sys);
+    command.stderr(Stdio::piped());
+    let mut agent = launch(command, &socket).await;
+
+    for epoch in 1..=2 {
+        assert_eq!(agent.disk_writes().await, None);
+        let run = agent.guard.seal(SealRequest { term: 1, epoch }).await.unwrap().into_inner().run;
+        agent.guard.release(ReleaseRequest { term: 1, epoch, run }).await.unwrap();
+    }
+    // Счёт читается на каждый `Status`.
+    for (writes, sum) in [(2, 3), (5, 6)] {
+        std::fs::write(sys.join("vda/stat"), format!("0 0 0 0 {writes} 0 0 0 0 0 0 0")).unwrap();
+        assert_eq!(agent.disk_writes().await, Some(sum));
+    }
+    std::fs::write(sys.join("vda/stat"), "мусор").unwrap();
+    assert_eq!(agent.disk_writes().await, None);
+
+    agent.child.kill().unwrap();
+    let mut log = String::new();
+    agent.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    assert_eq!(log.matches("счёт записей неизвестен").count(), 1, "{log}");
+    std::fs::remove_dir_all(&sys).unwrap();
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn disk_writes_of_the_real_sys_do_not_fall_after_a_write() {
+    let _net = Net::new();
+    let socket = socket_path("real");
+    let mut agent = start(&socket, &std::env::var("PATH").unwrap()).await;
+    let before = agent.disk_writes().await.expect("тесту нужен диск vd* в /sys/block");
+    let written = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lazarus-agent-{}-write", std::process::id()));
+    let mut file = File::create(&written).unwrap();
+    file.write_all(&[7; 1 << 20]).unwrap();
+    file.sync_all().unwrap();
+    let after = agent.disk_writes().await.unwrap();
+    assert!(after >= before, "{before} -> {after}");
+    std::fs::remove_file(&written).unwrap();
     let _ = std::fs::remove_file(&socket);
 }
 
