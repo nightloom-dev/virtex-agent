@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use contracts::lazarus::door_client::DoorClient;
@@ -18,8 +19,8 @@ use contracts::lazarus::{
 use contracts::{CTRL_NAME, DOOR_PORT, GUEST_SERVICE, GuardCall};
 use lazarus_fake_virtax::{Delays, Fake, NETWORK};
 use prost::Message;
-use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::{UnboundedReceiverStream, UnixListenerStream};
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Endpoint, Identity, Server, ServerTlsConfig};
@@ -112,8 +113,19 @@ impl Attached {
     }
 }
 
+/// Скольким следующим `Attach` контроллер откажет и на сколько не ответит вовсе.
+#[derive(Default)]
+struct Manners {
+    refuse: AtomicUsize,
+    mute: AtomicUsize,
+}
+
+fn one_of(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
+}
+
 #[derive(Clone)]
-struct Accept(mpsc::UnboundedSender<Attached>);
+struct Accept(mpsc::UnboundedSender<Attached>, Arc<Manners>);
 
 #[tonic::async_trait]
 impl link_server::Link for Accept {
@@ -123,6 +135,12 @@ impl link_server::Link for Accept {
         let authorization = request.metadata().get("authorization").and_then(|v| v.to_str().ok());
         if authorization != Some(&format!("Bearer {TOKEN}")) {
             return Err(Status::unauthenticated("нет токена"));
+        }
+        if one_of(&self.1.refuse) {
+            return Err(Status::unavailable("занят"));
+        }
+        if one_of(&self.1.mute) {
+            std::future::pending::<()>().await;
         }
         let (say, commands) = mpsc::unbounded_channel();
         let _ = self.0.send(Attached { say, heard: request.into_inner() });
@@ -134,6 +152,7 @@ impl link_server::Link for Accept {
 struct Controller {
     at: SocketAddr,
     attached: mpsc::UnboundedReceiver<Attached>,
+    manners: Arc<Manners>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -142,16 +161,18 @@ impl Controller {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build();
         let runtime = runtime.expect("рантайм контроллера");
         let (accepted, attached) = mpsc::unbounded_channel();
+        let manners = Arc::new(Manners::default());
+        let accept = Accept(accepted, manners.clone());
         let tls = ServerTlsConfig::new().identity(Identity::from_pem(&cert.pem, &cert.key));
         let at = {
             let _inside = runtime.enter();
             let incoming = TcpIncoming::bind(at).expect("порт контроллера");
             let at = incoming.local_addr().expect("адрес");
             let mut server = Server::builder().tls_config(tls).expect("TLS");
-            runtime.spawn(server.add_service(LinkServer::new(Accept(accepted))).serve_with_incoming(incoming));
+            runtime.spawn(server.add_service(LinkServer::new(accept)).serve_with_incoming(incoming));
             at
         };
-        Self { at, attached, runtime: Some(runtime) }
+        Self { at, attached, manners, runtime: Some(runtime) }
     }
 
     async fn attached(&mut self) -> Attached {
@@ -221,6 +242,28 @@ impl HostService {
 
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).expect("журнал")
+    }
+
+    async fn logged(&self, what: &str) {
+        let asked = Instant::now();
+        while !self.log().contains(what) {
+            assert!(asked.elapsed() < SOON, "в журнале нет «{what}»: {}", self.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Строки о запертом выводе этой машины: сколько пакетов и сколько секунд без контроллера.
+    fn locked(&self, machine: &str) -> Vec<(u32, u64)> {
+        let head = format!("output locked: machine {machine}, ");
+        let log = self.log();
+        let lines = log.lines().filter_map(|line| line.split_once(&head));
+        lines
+            .map(|(_, tail)| {
+                let (held, gone) = tail.split_once(" packets held, no controller for ").expect("строка журнала");
+                let gone = gone.strip_suffix(" s").expect("секунды");
+                (held.parse().expect("число пакетов"), gone.parse().expect("число секунд"))
+            })
+            .collect()
     }
 }
 
@@ -562,4 +605,157 @@ async fn a_controller_silent_in_the_tls_handshake_is_dropped_and_the_pause_keeps
     let mut controller = Controller::start(at, &cert);
     let mut link = controller.attached().await;
     assert!(matches!(link.said().await, Said::Heartbeat(_)));
+}
+
+#[tokio::test]
+async fn locked_output_is_logged_once_a_second_while_there_is_no_controller() {
+    let mut stand = Stand::new().await;
+    let first = stand.addressed_machine("worker-1", "127.0.0.2").await;
+    let second = stand.addressed_machine("worker-1", "127.0.0.3").await;
+    let mut link = stand.controller.attached().await;
+    link.opened().await;
+    stand.dirty("127.0.0.2", 1).await.expect("поток есть");
+    assert!(!stand.host.log().contains("output locked"), "поток есть: {}", stand.host.log());
+    assert!(!stand.host.log().contains("controller is back"), "первый поток — не возвращение");
+
+    let at = stand.controller.at;
+    stand.controller.stop().await;
+    drop(link);
+    stand.host.logged("нет потока к контроллеру").await;
+    let cut = Instant::now();
+    let mut held = 0;
+    while cut.elapsed() < Duration::from_millis(2600) {
+        held += 1;
+        for (address, held) in [("127.0.0.2", held), ("127.0.0.3", held + 1000)] {
+            let refused = stand.dirty(address, held).await.expect_err("потока нет");
+            assert_eq!(refused.code(), Code::Unavailable, "{refused}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let most = cut.elapsed().as_secs() as usize + 1;
+    for (machine, base) in [(&first, 0), (&second, 1000)] {
+        let lines = stand.host.locked(machine);
+        assert!((2..=most).contains(&lines.len()), "не раз в секунду: {lines:?}");
+        assert_eq!(lines[0].0, base + 1, "{lines:?}");
+        assert!(lines.windows(2).all(|pair| pair[0].0 < pair[1].0), "число не растёт: {lines:?}");
+        assert!(lines.last().expect("строки").1 >= 1, "секунды не идут: {lines:?}");
+    }
+    // Чужой адрес `WhoIs` не называет — и строки о нём нет.
+    let lines = stand.host.log().matches("output locked").count();
+    stand.dirty("127.0.0.9", 1).await.expect_err("чужой адрес");
+    assert_eq!(stand.host.log().matches("output locked").count(), lines);
+
+    stand.controller = Controller::start(at, &stand.cert);
+    let mut link = stand.controller.attached().await;
+    link.opened().await;
+    let lines = stand.host.log().matches("output locked").count();
+    stand.dirty("127.0.0.2", 5).await.expect("поток вернулся");
+    assert_eq!(stand.host.log().matches("output locked").count(), lines);
+    assert_eq!(stand.host.log().matches("controller is back").count(), 1, "{}", stand.host.log());
+
+    // Следующий обрыв — отсчёт заново.
+    let before = stand.host.locked(&first).len();
+    stand.controller.stop().await;
+    drop(link);
+    let asked = Instant::now();
+    while stand.host.locked(&first).len() == before {
+        assert!(asked.elapsed() < SOON, "нет строки после второго обрыва");
+        let _ = stand.dirty("127.0.0.2", 6).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stand.host.locked(&first).last(), Some(&(6, 0)));
+}
+
+/// Сервис перезапустился на уже отрезанном узле: первый поток процесса — тоже возвращение.
+#[tokio::test]
+async fn a_host_started_without_a_controller_logs_its_return() {
+    let mut stand = Stand::new().await;
+    let machine = stand.addressed_machine("worker-1", "127.0.0.2").await;
+    let at = stand.controller.at;
+    stand.controller.stop().await;
+    stand.host.child.kill().expect("прежний сервис");
+    stand.host.child.wait().expect("прежний сервис");
+    stand.host = HostService::start(&stand.dir.0, stand.fake.ip(), at, &stand.cert.pem);
+    stand.host.logged("нет потока к контроллеру").await;
+    stand.dirty("127.0.0.2", 4).await.expect_err("потока нет");
+    assert!(matches!(stand.host.locked(&machine)[..], [(4, _)]), "{}", stand.host.log());
+
+    stand.controller = Controller::start(at, &stand.cert);
+    stand.controller.attached().await.opened().await;
+    assert_eq!(stand.host.log().matches("controller is back").count(), 1, "{}", stand.host.log());
+}
+
+/// Всё для хоста, кроме него самого: машин этим тестам не нужно, а контроллер настраивают до его запуска.
+async fn unstarted() -> (Fake, Dir, Cert, Controller) {
+    let fake = Fake::start_free().await.expect("свободный адрес");
+    let dir = Dir::new(&fake);
+    let cert = Cert::new();
+    let controller = Controller::start(any_port(), &cert);
+    (fake, dir, cert, controller)
+}
+
+/// TCP между хостом и контроллером, который можно оборвать без FIN: байты перестают ходить, соединения остаются.
+async fn wire(to: SocketAddr) -> (SocketAddr, watch::Sender<bool>, mpsc::UnboundedReceiver<()>) {
+    let listener = TcpListener::bind(any_port()).await.expect("порт");
+    let at = listener.local_addr().expect("адрес");
+    let (cut, is_cut) = watch::channel(false);
+    let (accepted, connections) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.expect("соединение");
+            let _ = accepted.send(());
+            let mut is_cut = is_cut.clone();
+            tokio::spawn(async move {
+                let mut far = TcpStream::connect(to).await.expect("контроллер");
+                tokio::select! {
+                    biased;
+                    _ = is_cut.wait_for(|cut| *cut) => {}
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    (at, cut, connections)
+}
+
+#[tokio::test]
+async fn a_controller_gone_without_fin_is_noticed_by_keepalive() {
+    let (fake, dir, cert, mut controller) = unstarted().await;
+    let (at, cut, mut connections) = wire(controller.at).await;
+    let _host = HostService::start(&dir.0, fake.ip(), at, &cert.pem);
+    let mut link = controller.attached().await;
+    link.opened().await;
+    connections.recv().await.expect("первое соединение");
+
+    cut.send_replace(true);
+    // Ping через 1 с и 2 с на ответ, потом новое соединение; без срока на ответ hyper ждал бы 20 с.
+    let again = tokio::time::timeout(Duration::from_secs(10), connections.recv()).await;
+    again.expect("хост не заметил пропажу").expect("провод цел");
+}
+
+#[tokio::test]
+async fn an_attach_without_an_answer_is_dropped() {
+    let (fake, dir, cert, mut controller) = unstarted().await;
+    controller.manners.mute.store(1, Ordering::SeqCst);
+    let host = HostService::start(&dir.0, fake.ip(), controller.at, &cert.pem);
+    // TLS прошёл, ping отвечают: кроме срока на `Attach` бросить эту попытку некому.
+    let mut link = controller.attached().await;
+    assert!(matches!(link.said().await, Said::Heartbeat(_)));
+    assert!(host.log().contains("Attach без ответа"), "{}", host.log());
+}
+
+#[tokio::test]
+async fn a_stream_that_lived_long_resets_the_pause() {
+    let (fake, dir, cert, mut controller) = unstarted().await;
+    // Пять отказов доводят паузу до наибольшей, 2 с.
+    controller.manners.refuse.store(5, Ordering::SeqCst);
+    let _host = HostService::start(&dir.0, fake.ip(), controller.at, &cert.pem);
+    let link = controller.attached().await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    let closed = Instant::now();
+    drop(link);
+    controller.attached().await;
+    assert!(closed.elapsed() < Duration::from_millis(1500), "пауза не сброшена: {:?}", closed.elapsed());
 }
