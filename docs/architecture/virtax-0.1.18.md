@@ -20,7 +20,8 @@ docs.virtax.dev, файлы релиза 0.1.18. Пометки: без поме
 - `machines()`: `get(id)`, `list().on(worker).phase(..)`, `create_oci(boot, Size)`,
   `create_from_point(point, boot_disk)`; у обоих построителей `.name .label .tag .block(Block::new(name, disk))
   .net(Net::new(name, network).address(ip).egress(Egress::Nothing)) .on(worker) .wait()`.
-- `machine(id)`: `get()`, `update()` (метки заменяются **целиком**), `stop().force()` / `.grace(d)`,
+- `machine(id)`: `get()`, `update()` (метки заменяются **целиком**; **[эмуляция]** смена одних меток даёт событие
+  `changed`), `stop().force()` / `.grace(d)`,
   `remove()` → `Removed{removed, disks, left}` (диски остаются, если не попросить `.disks(RemoveDisks::All)`),
   `capture()` (`.name .label`, ждать — `.wait()`), `egress(net, Egress)`, `call(service, method, bytes)` — это
   `Inside/Call`, `add_service(UsesService::new(name).config(json))`, `watch()`, `until(phase)`.
@@ -347,6 +348,12 @@ hooks = ["after-start-from-point", "after-wake"]
   `outcome-unknown` значит, что вызов мог исполниться: созданное находят по метке, которую дали только ему.
 - **[эмуляция]** Воркер пропал во время `vx machine exec` — вызов не кончается: за 9 минут не вернулся, хотя узел давно
   `dead`. Скрипту нужен свой срок (`timeout`).
+- **[узел]** Связь с кластером пропала. Узел управления убит — `vx disk wait` не выходит: примерно через секунду и дальше
+  раз в 10 с пишет в stderr «Waiting for the API…», а вернулась связь — ждёт дальше. Так же ведёт себя `vx point wait` (видел
+  ревьюер). `vx … get` и `vx machine wait` кончаются кодом 7 через 9 с. Узел завис, а соединение открыто (`SIGSTOP`) — `wait`
+  молчит, `get` не вернулся и за минуту. Имя API не находится в DNS — и `wait` выходит с кодом 7 сразу. Скрипту нужен свой
+  срок, а после него — отдельный вопрос, готово ли. Обрыв посреди ожидания точки, которую в самом деле снимают, не
+  пробовали: для неё нужен воркер.
 - **[эмуляция]** Флаги — до `--`: после него всё достаётся команде машины. `vx machine update --label` заменяет **все**
   метки сразу. У `vx machine start` нет `--on`. `vx machine logs` остановленной машины — отказ, а начатый раньше `--follow`
   после её остановки сам не кончился (видели раз). Сообщения init — в `dmesg` машины. Команда машины кончилась с кодом —
