@@ -134,6 +134,7 @@ fn every_message_and_field_survives_the_wire() {
             boot_id: "b".into(),
             unsealed_packets: 1,
             fault: "нет правила".into(),
+            disk_writes: Some(6),
         });
 
     // door-guest-host.proto
@@ -165,7 +166,8 @@ fn every_message_and_field_survives_the_wire() {
     let opened =
         l::WindowOpened { kind: l::WindowKind::Full.into(), reason: l::WindowReason::Idle.into(), base_epoch: 40 };
     let closed = l::WindowClosed { kind: l::WindowKind::Full.into(), base_epoch: 41 };
-    let step = l::FailoverStep { step: Step::Created.into(), term: 2, epoch: 41, machine: "mch_2".into() };
+    let step =
+        l::FailoverStep { step: Step::Created.into(), term: 2, epoch: 41, machine: "mch_2".into(), planned: true };
     let failed = l::PointFailed { epoch: 42, point: "pnt_2".into(), why: "воркер умер".into() };
     let alarm = l::Alarm { text: "нет резерва".into(), raised: true };
     let missed = l::Missed { first: 100 };

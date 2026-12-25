@@ -147,6 +147,7 @@ message FailoverStep {
   uint64 term = 2;
   uint64 epoch = 3;            // E_last
   string machine = 4;          // новая машина, с шага CREATED
+  bool planned = 5;            // отказа не было: контроллер сам переселил машину на короткий диск (ADR-0023)
 }
 message PointFailed { uint64 epoch = 1; string point = 2; string why = 3; }
 message Alarm  { string text = 1; bool raised = 2; }                   // raised = false — снята
