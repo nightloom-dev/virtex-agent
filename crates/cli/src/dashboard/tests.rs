@@ -262,8 +262,9 @@ fn a_long_alarm_takes_more_lines_and_shows_where_it_is_cut() {
 #[test]
 fn the_workers_of_the_machine_are_never_hidden() {
     let mut model = working();
-    let mut answer = status(Unit { worker: "worker-5".into(), ..unit(State::Suspect) });
-    for name in ["worker-3", "worker-4-long-name", "worker-5"] {
+    // Воркер машины пятый, резервный — последний из шести: без закрепления обоих на экране нет.
+    let mut answer = status(Unit { worker: "worker-5".into(), standby: "worker-6".into(), ..unit(State::Suspect) });
+    for name in ["worker-3", "worker-4-long-name", "worker-5", "worker-6"] {
         answer.workers.push(Worker { name: name.into(), ..Worker::default() });
     }
     model.status(answer);
@@ -272,9 +273,24 @@ fn the_workers_of_the_machine_are_never_hidden() {
         shown[2..7],
         [
             "worker-1        alive  stream up  silent     40 ms",
-            "worker-2        alive  stream up  silent     60 ms   standby",
             "worker-5        DEAD   NO STREAM  silent      0 ms   machine",
-            "2 more",
+            "worker-6        DEAD   NO STREAM  silent      0 ms   standby",
+            "3 more",
+            "MACHINE redis  mch_a",
+        ]
+    );
+
+    // Ровно четыре помещаются все, без строки «N more».
+    let mut answer = status(unit(State::Protected));
+    for name in ["worker-3", "worker-4"] {
+        answer.workers.push(Worker { name: name.into(), ..Worker::default() });
+    }
+    model.status(answer);
+    assert_eq!(
+        screen(&model)[4..7],
+        [
+            "worker-3        DEAD   NO STREAM  silent      0 ms",
+            "worker-4        DEAD   NO STREAM  silent      0 ms",
             "MACHINE redis  mch_a",
         ]
     );

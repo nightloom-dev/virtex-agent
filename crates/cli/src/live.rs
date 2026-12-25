@@ -25,7 +25,7 @@ const KEYS: Duration = Duration::from_millis(50);
 type Shared = RefCell<(Model, Instant)>;
 
 pub async fn run(ctrl: &Ctrl, asked: String, report: Option<&Path>) -> anyhow::Result<()> {
-    ensure!(std::io::stdout().is_terminal(), "dashboard рисует только в терминале");
+    ensure!(std::io::stdout().is_terminal(), "dashboard draws only in a terminal");
     // Первый ответ обязателен: неверный токен виден обычной строкой, а не поверх экрана.
     let mut model = Model::new(asked);
     model.status(ctrl.status("").await?);
@@ -43,9 +43,9 @@ pub async fn run(ctrl: &Ctrl, asked: String, report: Option<&Path>) -> anyhow::R
 
 /// Сырой режим и свой экран на время `body`. Паника возвращает терминал хуком, который ставит `try_init`.
 async fn in_screen<T>(body: impl AsyncFnOnce(&mut DefaultTerminal) -> T) -> anyhow::Result<T> {
-    let mut terminal = ratatui::try_init().context("терминал")?;
+    let mut terminal = ratatui::try_init().context("terminal")?;
     let done = body(&mut terminal).await;
-    ratatui::try_restore().context("терминал не вернуть в прежний режим")?;
+    ratatui::try_restore().context("could not restore the terminal")?;
     Ok(done)
 }
 
