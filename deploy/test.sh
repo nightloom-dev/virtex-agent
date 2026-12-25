@@ -221,6 +221,10 @@ values=(LAZARUS_PUBLIC_ADDRESS=203.0.113.10 LAZARUS_OUTSIDE_IF=eth0 LAZARUS_DNS=
     LAZARUS_NVME_NGUID=00000000-0000-4000-8000-0000000000aa LAZARUS_STORE_ID=sto_0123456789abcdef0123
     LAZARUS_HOST_IMAGE=registry.example.com/lazarus-host:t LAZARUS_GUEST_IMAGE=registry.example.com/lazarus-guest:t)
 
+# В файле CA кроме сертификата бывают текст и ключ: на узлы уходит только тело сертификата.
+{ openssl x509 -in "$dir/ca.pem" -text && cat "$dir/ctrl.key"; } >"$copy/ca-text-key.pem"
+values+=(LAZARUS_CA="$copy/ca-text-key.pem")
+
 # Часть правил (два узла на одном адресе) установщик проверяет только в настоящем up, после осмотра узлов. Заглушка ssh
 # отвечает на этот осмотр («сервер и его boot_id» по ssh-цели), на остальные скрипты молча и ничего не выполняет.
 # Дальше сверки ключей кластера up с ней не идёт.
@@ -244,13 +248,16 @@ for layout in single cluster; do
             { cat "$copy/log" >&2; die "$layout $mode: установщик не принял файл"; }
         python3 -I - "$copy/cluster.toml" "$dir/ca.pem" $mode $layout <<'PY'
 import sys, tomllib
-file = tomllib.load(open(sys.argv[1], "rb"))
+text = open(sys.argv[1]).read()
+assert "-----BEGIN" not in text, "PEM в cluster.toml: следующий up установщик откажется делать"
+file = tomllib.loads(text)
 cluster = file["cluster"]
 # Без edge порты молча не работают, а на одном сервере карту ingress настраивает сам установщик.
 assert file["ingress"][0].get("edge") == (["eth1"] if sys.argv[4] == "cluster" else None)
 if sys.argv[3] == "full":
     config = cluster["host_services"][0]["config"]
-    assert config["ca"] == open(sys.argv[2]).read(), "CA исказился"
+    pem = open(sys.argv[2]).read().split("-----")
+    assert config["ca"] == pem[2].replace("\n", ""), "CA исказился"
     assert config["ctrl"] == "https://192.0.2.10:7600", config["ctrl"]
 else:
     assert "host_services" not in cluster and "guest_services" not in cluster

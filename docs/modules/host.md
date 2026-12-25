@@ -10,8 +10,9 @@
 
 ## Публичный API
 
-Бинарь `lazarus-host`: `--config=<JSON {"ctrl": "https://…", "ca": "PEM"}>`, `--worker=<сокет>`, токен в
-`LAZARUS_TOKEN`. Незнакомые аргументы пропускает; `--listen` — адрес `Door` без порта.
+Бинарь `lazarus-host`: `--config=<JSON {"ctrl": "https://…", "ca": "…"}>`, `--worker=<сокет>`, токен в
+`LAZARUS_TOKEN`. `ca` — сертификат без строк BEGIN и END: с целым PEM virtax-install откажет в следующем `up`.
+Незнакомые аргументы пропускает; `--listen` — адрес `Door` без порта.
 
 - Клиент потока `Link.Attach`: `Heartbeat` каждые 100 мс (первым же сообщением), ответы `Answered`; из потока
   получает `CtrlSaid` и вызывает агента через `Hosted.Call`. Сертификат контроллера — только от `ca`, имя

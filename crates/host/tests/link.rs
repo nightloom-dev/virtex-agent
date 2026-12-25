@@ -226,6 +226,8 @@ impl HostService {
     /// Так, как его запускает virtax на `worker-1`.
     fn start(dir: &Path, listen: IpAddr, controller: SocketAddr, ca: &str) -> Self {
         let (config, log) = (dir.join("config.json"), dir.join("host.log"));
+        // Как в шаблоне cluster.toml: одной строкой, без BEGIN и END.
+        let ca: String = ca.lines().filter(|line| !line.starts_with("-----")).collect();
         let json = serde_json::json!({ "ctrl": format!("https://{controller}"), "ca": ca });
         std::fs::write(&config, json.to_string()).expect("конфиг");
         let child = Command::new(env!("CARGO_BIN_EXE_lazarus-host"))
