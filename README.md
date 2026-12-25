@@ -52,8 +52,8 @@ sequenceDiagram
   machine so that nobody answers clients with a reset, removes the old machine, starts a new one from the last ready
   point with the same address on another worker, points the ports at it and lets it speak. The guest kernel still has
   the TCP state, so connections carry on.
-- **Split brain.** An isolated worker keeps running the old machine. Its output stays locked, because a release names a
-  term the old machine no longer holds.
+- **Split brain.** An isolated worker keeps running the old machine, but nothing leaves it: output needs a release from
+  the controller, and the old machine never gets another one.
 
 | Part | Where it runs | What it does |
 | --- | --- | --- |
