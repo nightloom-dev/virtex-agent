@@ -572,6 +572,9 @@ fn a_plain_epoch_with_the_number_of_the_base_one_is_not_the_boundary() {
     );
 }
 
+/// Причина перемены, журнал, отказы; код, внутри окна, неясно.
+type Case<'a> = (&'a str, &'a [Value], &'a [i64], (i32, bool, bool));
+
 /// Отчёт по папке, где сессия клиента 1 открыта в `opened` и стала другой в ответе на 35-й секунде: код и нарушение.
 fn changed_session(
     dir: &Dir,
@@ -631,8 +634,7 @@ fn a_session_that_became_another_is_a_violation_outside_windows() {
     let closed_at_36 = [base_point(20_000_000), window_at_30("GENERATION", 7), closed];
     let no_epoch_done = [window_at_30("GENERATION", 7)];
     let (cut, none): (&[i64], &[i64]) = (&[32_000_000], &[]);
-    let cases: [(&str, &[Value], &[i64], (i32, bool, bool)); 9] = [
-        // Причина, журнал, отказы; код, внутри окна, неясно.
+    let cases: [Case; 9] = [
         ("uptime назад", &outside, cut, (1, false, false)),
         ("uptime назад", &generation, cut, (0, true, false)),
         ("uptime назад", &generation, none, (1, false, false)),
