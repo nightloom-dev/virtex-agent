@@ -383,6 +383,14 @@ impl Rig {
         self.cloud.sharp.lock().unwrap().insert(WORKERS[n].into());
     }
 
+    /// Хост этого воркера с открытым потоком, но без heartbeat; о молчании разводка узнаёт сразу.
+    async fn mute_host(&self, n: usize) -> Host {
+        let host = self.host(n).await;
+        self.sharp(n);
+        host.beat.abort();
+        host
+    }
+
     async fn quiet(&mut self) {
         let seen = tokio::time::timeout(Duration::from_millis(300), self.next()).await;
         assert!(seen.is_err(), "{seen:?}");
@@ -721,9 +729,7 @@ async fn new_run_of_the_controller_numbers_epochs_above_the_old_ones() {
 async fn heartbeat_lost_before_the_base_point_is_the_reason_of_suspect() {
     let mut rig = rig(settings()).await;
     let machine = rig.machine().await;
-    let host = rig.host(0).await;
-    rig.sharp(0);
-    host.beat.abort();
+    let _host = rig.mute_host(0).await;
     // Heartbeat пропадает через 300 мс молчания.
     tokio::time::sleep(Duration::from_millis(500)).await;
     rig.fleet.protect(&machine, WORKERS[1]);
@@ -2233,6 +2239,17 @@ impl Rig {
         listed.iter().filter(|parked| parked.wanted == virtax::Phase::Stopped).count()
     }
 
+    /// Ждёт, пока у единственной защиты не останется тревог.
+    async fn calm(&self) {
+        tokio::time::timeout(WITHIN, async {
+            while !self.unit().alarm.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("тревога снята");
+    }
+
     async fn parked(&self) {
         tokio::time::timeout(WITHIN, async {
             while self.parkings().await == 0 {
@@ -2287,13 +2304,7 @@ async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
     assert_eq!(rig.parkings().await, 0, "без событий узлов не повторяем");
     rig.fake.return_worker(WORKERS[1]);
     rig.parked().await;
-    tokio::time::timeout(WITHIN, async {
-        while !rig.unit().alarm.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("тревога снята");
+    rig.calm().await;
     assert_eq!(rig.client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 1);
 }
 
@@ -2418,9 +2429,7 @@ async fn dead_node_found_by_reading_the_nodes_again_fences_only_its_machine() {
 async fn worker_whose_heartbeat_came_back_is_not_silent_for_a_new_protection() {
     let mut rig = rig(settings()).await;
     let machine = rig.machine().await;
-    let host = rig.host(0).await;
-    rig.sharp(0);
-    host.beat.abort();
+    let host = rig.mute_host(0).await;
     let told = |rig: &Rig, lost: bool| {
         let beats = rig.cloud.beats.clone();
         tokio::time::timeout(WITHIN, async move {
@@ -2509,11 +2518,5 @@ async fn node_event_during_the_parking_attempt_is_not_forgotten() {
     };
     assert!(alarm.raised && alarm.text.contains("стоянки нет"), "{alarm:?}");
     rig.parked().await;
-    tokio::time::timeout(WITHIN, async {
-        while !rig.unit().alarm.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("тревога снята");
+    rig.calm().await;
 }
