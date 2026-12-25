@@ -1,5 +1,6 @@
 //! Связь с контроллером: TLS на имя `lazarus-ctrl` и токен оператора в каждом вызове (ADR-0014).
 
+use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,34 +23,36 @@ pub struct Ctrl {
 /// Отказ контроллера словами: код и причина. Метаданные ответа не печатаются.
 pub fn refusal(status: Status) -> anyhow::Error {
     let what = match status.code() {
-        Code::Unauthenticated => "контроллер не принял токен",
-        // Unknown контроллер не шлёт: так tonic называет оборванное соединение.
-        Code::Unavailable | Code::DeadlineExceeded | Code::Unknown => "контроллер недоступен",
-        _ => "отказ контроллера",
+        Code::Unauthenticated => "the controller rejected the token",
+        // Срок `answer()`: ответа нет вовсе.
+        Code::DeadlineExceeded => "the controller is unreachable",
+        // source есть только у того, что tonic сделал из ошибки транспорта; у ответа сервера его нет, какой бы ни был код.
+        _ if status.source().is_some() => "the controller is unreachable",
+        _ => "the controller refused",
     };
     anyhow!("{what} ({:?}): {}", status.code(), status.message())
 }
 
 impl Ctrl {
     pub async fn connect(address: &str, ca: &Path, token: &str) -> anyhow::Result<Self> {
-        anyhow::ensure!(!address.contains("://"), "адрес контроллера — адрес:порт, без схемы");
-        let ca = std::fs::read(ca).with_context(|| format!("файл CA {}", ca.display()))?;
+        anyhow::ensure!(!address.contains("://"), "the controller address is host:port, without a scheme");
+        let ca = std::fs::read(ca).with_context(|| format!("CA file {}", ca.display()))?;
         let tls =
             ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)).domain_name(CTRL_NAME).timeout(ANSWER);
         // Ошибка разбора не должна нести сам токен.
         let mut authorization: MetadataValue<Ascii> =
-            format!("Bearer {token}").parse().ok().context("в токене недопустимые символы")?;
+            format!("Bearer {token}").parse().ok().context("the token has characters that are not allowed")?;
         authorization.set_sensitive(true);
         let channel = Endpoint::from_shared(format!("https://{address}"))
             .and_then(|endpoint| endpoint.tls_config(tls))
-            .context("адрес контроллера или файл CA")?
+            .context("controller address or CA file")?
             .connect_timeout(ANSWER)
             // Иначе пропавший без FIN контроллер оставит `events --follow` ждать вечно.
             .http2_keep_alive_interval(Duration::from_secs(1))
             .keep_alive_timeout(ANSWER)
             .connect()
             .await
-            .map_err(|e| anyhow::Error::new(e).context("нет связи с контроллером"))?;
+            .map_err(|e| anyhow::Error::new(e).context("no connection to the controller"))?;
         Ok(Self { client: OperatorClient::new(channel), authorization })
     }
 
@@ -64,7 +67,7 @@ impl Ctrl {
         let request = self.request(UnitsRequest { unit: unit.to_owned() });
         let mut client = self.client.clone();
         let answered = tokio::time::timeout(ANSWER, client.status(request)).await;
-        answered.map_err(|_| Status::deadline_exceeded("Status без ответа"))?.map(tonic::Response::into_inner)
+        answered.map_err(|_| Status::deadline_exceeded("no answer to Status"))?.map(tonic::Response::into_inner)
     }
 
     pub async fn status(&self, unit: &str) -> anyhow::Result<UnitsAnswer> {
@@ -80,6 +83,6 @@ impl Ctrl {
     pub async fn events(&self, asked: EventsRequest) -> anyhow::Result<Streaming<Event>> {
         let mut client = self.client.clone();
         let answered = tokio::time::timeout(ANSWER, client.events(self.request(asked))).await;
-        Ok(answered.context("Events без ответа")?.map_err(refusal)?.into_inner())
+        Ok(answered.context("no answer to Events")?.map_err(refusal)?.into_inner())
     }
 }

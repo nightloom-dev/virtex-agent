@@ -13,13 +13,18 @@
 - P0: `lazarus protect <машина> --standby <воркер>`, `lazarus status`, `lazarus events` (A-11).
 - Контроллер — из окружения: `LAZARUS_CTRL`, `LAZARUS_TOKEN`, `LAZARUS_CA` (ADR-0014).
 - Флаги `--ctrl`, `--ca`, `--token` перекрывают окружение. `LAZARUS_CTRL` — `адрес:порт` без схемы.
+- Весь вывод команды — английский, с `--help` (A-47); по-русски только то, что прислал контроллер. JSON это не меняет.
 - `protect` ждёт `PROTECTED` (`--timeout`, по умолчанию 300 с — догадка); отказ — причина в stderr, код 1.
+  «Защиту сняли» — только если машина пропала из `Status` того же `run`, в котором была: перезапущенный контроллер
+  отвечает пустым списком, пока не перечитал метки, и `protect` ждёт дальше.
+- Ошибки: `the controller rejected the token`; `the controller refused (Код): …` — ответ самого контроллера;
+  `the controller is unreachable (Код): …` — обрыв связи (у `Status` tonic есть `source()`) или вызов без ответа за 3 с.
 - `status [машина] [--watch]` — таблица; `--watch` обновляет её на месте каждые 500 мс, при обрыве связи оставляет
-  прошлую с пометкой.
+  прошлую с пометкой `STALE TABLE` и причиной.
 - Машинный вывод: `status --json` (`UnitsAnswer`), `protect --json` (`ProtectAnswer`), `events [--after N] [--follow]
   [--run R]` — строка JSON на событие. Имена и порядок полей — как в proto, нули и пустые строки на месте,
   `window` без окна — `null`, вариант `what` — ключ по имени поля, перечисления без приставки типа.
-- `dashboard [машина] [--report ФАЙЛ]` — живой экран, только чтение (`Status` и `Events`), текст английский (A-47).
+- `dashboard [машина] [--report ФАЙЛ]` — живой экран, только чтение (`Status` и `Events`).
   Выход — `q`, Esc, Ctrl-C. Подробнее — ниже.
 - Если останется время: `lazarus chaos kill-worker`, `lazarus bench` — обёртки над `just chaos` и `just bench`.
 

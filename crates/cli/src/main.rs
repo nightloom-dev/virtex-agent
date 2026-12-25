@@ -24,7 +24,7 @@ const POLL: Duration = Duration::from_millis(200);
 const REFRESH: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
-#[command(name = "lazarus", about = "Команды оператора lazarus")]
+#[command(name = "lazarus", about = "Operator commands of lazarus")]
 struct Cli {
     #[command(flatten)]
     connect: Connect,
@@ -34,61 +34,57 @@ struct Cli {
 
 #[derive(Args)]
 struct Connect {
-    /// Контроллер: адрес:порт без схемы
-    #[arg(long, global = true, env = "LAZARUS_CTRL", hide_env_values = true)]
+    #[arg(
+        long,
+        global = true,
+        env = "LAZARUS_CTRL",
+        hide_env_values = true,
+        help = "Controller: host:port, no scheme"
+    )]
     ctrl: Option<String>,
-    /// Файл CA, которым подписан сертификат контроллера
-    #[arg(long, global = true, env = "LAZARUS_CA")]
+    #[arg(long, global = true, env = "LAZARUS_CA", help = "CA file that signed the controller certificate")]
     ca: Option<PathBuf>,
-    /// Токен оператора; из окружения надёжнее: флаг виден в списке процессов
+    // Из окружения надёжнее: флаг виден в списке процессов.
     #[arg(long, global = true, env = "LAZARUS_TOKEN", hide_env_values = true)]
+    #[arg(help = "Operator token; prefer the environment: a flag shows in the process list")]
     token: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Защитить машину и дождаться PROTECTED
+    #[command(about = "Protect a machine and wait until it is PROTECTED")]
     Protect {
         machine: String,
-        /// Воркер, на котором поднимать после отказа
-        #[arg(long)]
+        #[arg(long, help = "Worker to bring the machine up on after a failure")]
         standby: String,
-        /// Сколько секунд ждать PROTECTED
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = 300, help = "Seconds to wait for PROTECTED")]
         timeout: u64,
-        /// Напечатать ProtectAnswer строкой JSON
-        #[arg(long)]
+        #[arg(long, help = "Print ProtectAnswer as a line of JSON")]
         json: bool,
     },
-    /// Состояние защищаемых машин и воркеров
+    #[command(about = "State of the protected machines and the workers")]
     Status {
-        /// Машина; без неё — все
+        #[arg(help = "Machine; all of them if omitted")]
         unit: Option<String>,
-        /// Обновлять таблицу на месте
-        #[arg(long, conflicts_with = "json")]
+        #[arg(long, conflicts_with = "json", help = "Redraw the table in place")]
         watch: bool,
-        /// Напечатать UnitsAnswer строкой JSON
-        #[arg(long)]
+        #[arg(long, help = "Print UnitsAnswer as a line of JSON")]
         json: bool,
     },
-    /// Живой экран кластера (текст на экране английский)
+    #[command(about = "Live screen of the cluster")]
     Dashboard {
-        /// Машина; без неё — первая под защитой
+        #[arg(help = "Machine; the first protected one if omitted")]
         unit: Option<String>,
-        /// Отчёт `lazarus-bench report` (БАЗА.json): из него Lost writes
-        #[arg(long, value_name = "ФАЙЛ")]
+        #[arg(long, value_name = "FILE", help = "Report of `lazarus-bench report` (BASE.json), source of Lost writes")]
         report: Option<PathBuf>,
     },
-    /// Журнал контроллера: строка JSON на событие
+    #[command(about = "Journal of the controller: a line of JSON per event")]
     Events {
-        /// Только события после этого места
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help = "Only events after this place")]
         after: u64,
-        /// Не выходить, ждать новых
-        #[arg(long)]
+        #[arg(long, help = "Do not exit, wait for new events")]
         follow: bool,
-        /// Запуск контроллера, к которому относится --after; без него — нынешний
-        #[arg(long)]
+        #[arg(long, help = "Controller run that --after belongs to; the current one if omitted")]
         run: Option<String>,
     },
 }
@@ -108,16 +104,16 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     let Connect { ctrl, ca, token } = cli.connect;
-    let address = ctrl.filter(|v| !v.is_empty()).context("не задан --ctrl или LAZARUS_CTRL")?;
-    let ca = ca.filter(|v| !v.as_os_str().is_empty()).context("не задан --ca или LAZARUS_CA")?;
-    let token = token.filter(|v| !v.is_empty()).context("не задан --token или LAZARUS_TOKEN")?;
+    let address = ctrl.filter(|v| !v.is_empty()).context("--ctrl or LAZARUS_CTRL is not set")?;
+    let ca = ca.filter(|v| !v.as_os_str().is_empty()).context("--ca or LAZARUS_CA is not set")?;
+    let token = token.filter(|v| !v.is_empty()).context("--token or LAZARUS_TOKEN is not set")?;
     let ctrl = Ctrl::connect(&address, &ca, &token).await?;
     match cli.command {
         Command::Protect { machine, standby, timeout, json } => {
             let unit = protect(&ctrl, machine, standby, Duration::from_secs(timeout)).await?;
             match json {
                 true => print(&format!("{}\n", json::protected(&ProtectAnswer { unit: Some(unit) }))),
-                false => print(&format!("{}: PROTECTED, резервный воркер {}\n", unit.machine, unit.standby)),
+                false => print(&format!("{}: PROTECTED, standby worker {}\n", unit.machine, unit.standby)),
             }
         }
         Command::Status { unit, watch: true, .. } => watch(&ctrl, &unit.unwrap_or_default()).await,
@@ -149,16 +145,24 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
     let protected = async {
         let answer = ctrl.protect(ProtectRequest { machine: machine.clone(), standby }).await?;
         let id = answer.unit.map_or(machine, |unit| unit.unit);
+        // Запуск контроллера, в ответе которого машина была.
+        let mut listed_by = None;
         loop {
-            let unit = ctrl.status(&id).await?.units.into_iter().next();
-            let state = unit.as_ref().map(Unit::state);
-            match (unit, state) {
-                (Some(unit), Some(State::Protected)) => return Ok(unit),
-                (Some(unit), Some(State::Failed)) => {
-                    bail!("защита не удалась: {}", why(ctrl, &unit.unit, State::Failed).await?)
+            let answer = ctrl.status(&id).await?;
+            match answer.units.into_iter().next() {
+                Some(unit) => {
+                    match unit.state() {
+                        State::Protected => return Ok(unit),
+                        State::Failed => bail!("protection failed: {}", why(ctrl, &unit.unit, State::Failed).await?),
+                        state => seen = Some(state),
+                    }
+                    listed_by = Some(answer.run);
                 }
-                (None, _) => bail!("защиту сняли: {}", why(ctrl, &id, State::Unspecified).await?),
-                _ => seen = state,
+                None if listed_by.as_ref() == Some(&answer.run) => {
+                    bail!("protection was removed: {}", why(ctrl, &id, State::Unspecified).await?)
+                }
+                // Перезапущенный контроллер отвечает раньше, чем перечитал метки: его пустой список ничего не значит.
+                None => {}
             }
             tokio::time::sleep(POLL).await;
         }
@@ -166,8 +170,8 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
     match tokio::time::timeout(limit, protected).await {
         Ok(done) => done,
         Err(_) => {
-            let state = seen.map_or("неизвестно", |state| json::state_name(state as i32));
-            bail!("не дождались PROTECTED за {} с (состояние: {state}); контроллер продолжает сам", limit.as_secs())
+            let state = seen.map_or("unknown", |state| json::state_name(state as i32));
+            bail!("not PROTECTED within {} s (state: {state}); the controller carries on by itself", limit.as_secs())
         }
     }
 }
@@ -182,7 +186,7 @@ async fn why(ctrl: &Ctrl, unit: &str, to: State) -> anyhow::Result<String> {
             _ => {}
         }
     }
-    Ok(if why.is_empty() { "причина не названа, см. lazarus events".into() } else { why })
+    Ok(if why.is_empty() { "no reason given, see lazarus events".into() } else { why })
 }
 
 /// Первый ответ обязателен. Дальше обрыв связи не гасит экран: остаётся прошлая таблица с пометкой.
@@ -198,7 +202,7 @@ async fn watch(ctrl: &Ctrl, unit: &str) -> anyhow::Result<()> {
         match ctrl.answer(unit).await {
             Ok(answer) => (table, lost) = (table::render(&answer, unit), String::new()),
             Err(status) if status.code() == Code::Unauthenticated => return Err(client::refusal(status)),
-            Err(status) => lost = format!("\nНЕТ СВЯЗИ, таблица устарела: {:#}\n", client::refusal(status)),
+            Err(status) => lost = format!("\nSTALE TABLE: {:#}\n", client::refusal(status)),
         }
     }
 }
@@ -215,7 +219,7 @@ async fn events(ctrl: &Ctrl, after: u64, follow: bool, run: Option<String>) -> a
         print(&format!("{}\n", json::event(&event)))?;
     }
     if follow {
-        bail!("контроллер закрыл поток событий");
+        bail!("the controller closed the event stream");
     }
     Ok(())
 }

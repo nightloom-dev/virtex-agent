@@ -27,7 +27,7 @@ fault_refused() {
 stranger_refused() {
     local why
     ! why=$(LAZARUS_TOKEN=$(openssl rand -hex 32) lazarus status --json 2>&1) || return
-    [[ $why == *"не принял токен"* ]]
+    [[ $why == *"rejected the token"* ]]
 }
 
 # guest_dump — всё, что видно из машины: окружение и команды процессов, файлы вне /usr. Ищем уже у себя: сам ключ в

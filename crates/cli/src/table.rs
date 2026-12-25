@@ -29,12 +29,12 @@ fn head(titles: &[&str]) -> Vec<Vec<String>> {
 
 /// Сколько окно уже открыто, по часам контроллера.
 fn open_for(window: &Window, now_us: u64) -> String {
-    format!("{:.1} с", now_us.saturating_sub(window.since_us) as f64 / 1e6)
+    format!("{:.1} s", now_us.saturating_sub(window.since_us) as f64 / 1e6)
 }
 
 /// `asked` — машина, о которой спрашивали; пусто — обо всех.
 pub fn render(answer: &UnitsAnswer, asked: &str) -> String {
-    let mut units = head(&["МАШИНА", "ИМЯ", "СОСТОЯНИЕ", "TERM", "ЭПОХА", "ЦЕПОЧКА", "ВОРКЕР", "РЕЗЕРВ", "ОКНО"]);
+    let mut units = head(&["MACHINE", "NAME", "STATE", "TERM", "EPOCH", "CHAIN", "WORKER", "STANDBY", "WINDOW"]);
     let mut notes = String::new();
     for unit in &answer.units {
         let machine = clean(&unit.machine);
@@ -42,14 +42,14 @@ pub fn render(answer: &UnitsAnswer, asked: &str) -> String {
             let (kind, reason) = (kind_name(window.kind), reason_name(window.reason));
             let open = open_for(window, answer.now_us);
             let lost = match window.kind() {
-                WindowKind::Full => "отказ теряет память",
-                _ => "отказ откатит к базовой точке",
+                WindowKind::Full => "a failure loses the memory",
+                _ => "a failure rolls back to the base point",
             };
-            notes += &format!("!! ОКНО {machine}: без гарантии {open} — {kind} ({reason}): {lost}\n");
+            notes += &format!("!! WINDOW {machine}: unprotected for {open} — {kind} ({reason}): {lost}\n");
             format!("{kind} {open}")
         });
         if !unit.alarm.is_empty() {
-            notes += &format!("!! ТРЕВОГА {machine}: {}\n", clean(&unit.alarm));
+            notes += &format!("!! ALARM {machine}: {}\n", clean(&unit.alarm));
         }
         units.push(vec![
             machine,
@@ -63,18 +63,18 @@ pub fn render(answer: &UnitsAnswer, asked: &str) -> String {
             window.unwrap_or_else(|| "-".into()),
         ]);
     }
-    let mut workers = head(&["ВОРКЕР", "VIRTAX", "ХОСТ", "МОЛЧИТ"]);
+    let mut workers = head(&["WORKER", "VIRTAX", "HOST", "SILENT"]);
     for worker in &answer.workers {
         workers.push(vec![
             clean(&worker.name),
             if worker.alive { "alive" } else { "DEAD" }.into(),
-            if worker.linked { "на связи" } else { "НЕТ ПОТОКА" }.into(),
-            format!("{} мс", worker.silent_ms),
+            if worker.linked { "stream up" } else { "NO STREAM" }.into(),
+            format!("{} ms", worker.silent_ms),
         ]);
     }
     let units = match answer.units.is_empty() {
-        true if asked.is_empty() => "защищаемых машин нет\n".to_owned(),
-        true => format!("машина {} не под защитой\n", clean(asked)),
+        true if asked.is_empty() => "no protected machines\n".to_owned(),
+        true => format!("machine {} is not protected\n", clean(asked)),
         false => grid(&units),
     };
     let notes = if notes.is_empty() { notes } else { format!("\n{notes}") };

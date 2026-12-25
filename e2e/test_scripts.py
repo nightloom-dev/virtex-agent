@@ -38,7 +38,7 @@ KEY, TOKEN = "key-5f3a", "host-7c1d"  # ключ Control API и токен lazar
 # этого, welcome — примет.
 STUB = r"""#!/bin/bash
 if [[ ${0##*/} == lazarus && $LAZARUS_TOKEN != x && ${STRANGER:-} != welcome ]]; then
-    echo "ошибка: ${STRANGER:-контроллер не принял токен}" >&2
+    echo "lazarus: ${STRANGER:-the controller rejected the token}" >&2
     exit 1
 fi
 [[ "$*" != *"bash -s"* ]] || set -- "$@" "$(cat)"
@@ -783,7 +783,7 @@ class Scripts(Play):
             ("отказ узлу не из LAZARUS_FAULT_NODES отклонён: НЕТ", 1, Stand(), {"LAWLESS": "late"}),
             ("отказ узлу не из LAZARUS_FAULT_NODES отклонён: НЕТ", 1, Stand(), {"LAWLESS": "lost"}),
             ("на чужой токен контроллер не отвечает: НЕТ", 1, Stand(), {"STRANGER": "welcome"}),
-            ("на чужой токен контроллер не отвечает: НЕТ", 1, Stand(), {"STRANGER": "нет связи"}),
+            ("на чужой токен контроллер не отвечает: НЕТ", 1, Stand(), {"STRANGER": "no connection to the controller"}),
         ]:
             with self.subTest(why, key=stand.key, **env):
                 code, out = self.play("ac-12.sh", stand, **env)

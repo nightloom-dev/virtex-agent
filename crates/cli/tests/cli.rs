@@ -15,6 +15,7 @@ use contracts::lazarus::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
@@ -26,6 +27,8 @@ const TOKEN: &str = "operator-secret-0123";
 
 #[derive(Default)]
 struct Script {
+    /// `Protect` зовёт это и не отвечает: соединение рвут, пока вызов висит.
+    cut: Option<Arc<Notify>>,
     /// Отказ на `Protect`; без него — успех.
     refuse: Option<&'static str>,
     /// Ответы `Status` по порядку; последний повторяется.
@@ -40,7 +43,7 @@ fn check<T>(request: &Request<T>) -> Result<(), Status> {
     let given = request.metadata().get("authorization").and_then(|v| v.to_str().ok());
     match given == Some(&format!("Bearer {TOKEN}")) {
         true => Ok(()),
-        false => Err(Status::unauthenticated("нужен токен этого сервиса")),
+        false => Err(Status::unauthenticated("this service needs its token")),
     }
 }
 
@@ -52,6 +55,10 @@ impl Operator for Fake {
         check(&request)?;
         let ProtectRequest { machine, standby } = request.into_inner();
         self.0.asked.lock().unwrap().push(format!("protect {machine} {standby}"));
+        if let Some(cut) = &self.0.cut {
+            cut.notify_one();
+            std::future::pending::<()>().await;
+        }
         match self.0.refuse {
             Some(why) => Err(Status::failed_precondition(why)),
             None => Ok(Response::new(ProtectAnswer { unit: Some(unit(State::Arming)) })),
@@ -127,9 +134,17 @@ impl Stand {
     }
 }
 
+/// Вывод `lazarus` читают судьи (A-47). Подделка говорит только по-английски: кириллица здесь — от самой команды.
+fn english(text: &str) {
+    assert!(!text.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)), "{text}");
+}
+
 fn said(output: Output) -> (bool, String, String) {
     let text = |bytes| String::from_utf8(bytes).unwrap();
-    (output.status.success(), text(output.stdout), text(output.stderr))
+    let (out, err) = (text(output.stdout), text(output.stderr));
+    english(&out);
+    english(&err);
+    (output.status.success(), out, err)
 }
 
 fn answer(units: Vec<Unit>) -> Result<UnitsAnswer, Status> {
@@ -153,7 +168,7 @@ async fn protect_waits_until_the_unit_is_protected() {
     let stand = stand(states(&[State::Arming, State::Arming, State::Protected])).await;
     let (ok, out, err) = stand.run(&PROTECT).await;
     assert!(ok, "{err}");
-    assert_eq!(out, "mch_a: PROTECTED, резервный воркер worker-2\n");
+    assert_eq!(out, "mch_a: PROTECTED, standby worker worker-2\n");
     assert_eq!(stand.asked(), ["protect mch_a worker-2", "status mch_a", "status mch_a", "status mch_a"]);
     assert_eq!(stand.script.statuses.lock().unwrap().len(), 1, "ответили раньше PROTECTED");
 
@@ -164,29 +179,60 @@ async fn protect_waits_until_the_unit_is_protected() {
 
 #[tokio::test]
 async fn protect_prints_why_it_was_refused_or_failed() {
-    let refused = stand(Script { refuse: Some("машина не oci"), ..Script::default() }).await;
+    let refused = stand(Script { refuse: Some("the machine is not oci"), ..Script::default() }).await;
     let (ok, out, err) = refused.run(&PROTECT).await;
     assert!(!ok && out.is_empty());
-    assert_eq!(err, "lazarus: отказ контроллера (FailedPrecondition): машина не oci\n");
+    assert_eq!(err, "lazarus: the controller refused (FailedPrecondition): the machine is not oci\n");
 
     let events = vec![
-        turned("mch_a", State::Failed, "прошлый раз"),
-        turned("mch_a", State::Failed, "базовая точка не снята"),
-        turned("mch_b", State::Failed, "чужая причина"),
+        turned("mch_a", State::Failed, "last time"),
+        turned("mch_a", State::Failed, "no base point"),
+        // Та же машина ушла дальше: причина — у перехода в FAILED, а не у последнего.
+        turned("mch_a", State::Fencing, "a later transition"),
+        turned("mch_b", State::Failed, "another machine"),
     ];
     let failed = stand(Script { events, ..states(&[State::Arming, State::Failed]) }).await;
     let (ok, _, err) = failed.run(&PROTECT).await;
     assert!(!ok);
-    assert_eq!(err, "lazarus: защита не удалась: базовая точка не снята\n");
+    assert_eq!(err, "lazarus: protection failed: no base point\n");
+
+    let silent = stand(states(&[State::Failed])).await;
+    assert_eq!(silent.run(&PROTECT).await.2, "lazarus: protection failed: no reason given, see lazarus events\n");
 }
 
 #[tokio::test]
 async fn protect_says_that_the_protection_was_removed() {
-    let events = vec![turned("mch_a", State::Unspecified, "метка lazarus.protect=off")];
+    let events = vec![turned("mch_a", State::Unspecified, "label lazarus.protect=off")];
     let statuses = Mutex::new(VecDeque::from([answer(vec![unit(State::Arming)]), answer(vec![])]));
     let gone = stand(Script { events, statuses, ..Script::default() }).await;
     let (ok, _, err) = gone.run(&[&PROTECT[..], &["--timeout", "3"]].concat()).await;
-    assert_eq!((ok, err.as_str()), (false, "lazarus: защиту сняли: метка lazarus.protect=off\n"));
+    assert_eq!((ok, err.as_str()), (false, "lazarus: protection was removed: label lazarus.protect=off\n"));
+}
+
+#[tokio::test]
+async fn a_restarted_controller_that_has_not_read_the_labels_yet_removed_nothing() {
+    let restarted = |units| Ok(UnitsAnswer { run: "r2".into(), ..answer(units).unwrap() });
+    let statuses = VecDeque::from([
+        answer(vec![unit(State::Arming)]),
+        restarted(vec![]),
+        restarted(vec![]),
+        restarted(vec![unit(State::Protected)]),
+    ]);
+    let stand = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&PROTECT).await;
+    assert!(ok, "{err}");
+
+    // Пустой список запуска, в котором машины ещё не видели, тоже не снятие защиты; увидели и пропала — снятие.
+    let statuses = VecDeque::from([
+        answer(vec![unit(State::Arming)]),
+        restarted(vec![]),
+        restarted(vec![unit(State::Arming)]),
+        restarted(vec![]),
+    ]);
+    let stand = self::stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&PROTECT).await;
+    assert_eq!((ok, err.as_str()), (false, "lazarus: protection was removed: no reason given, see lazarus events\n"));
+    assert_eq!(stand.asked().iter().filter(|asked| asked.starts_with("status")).count(), 4);
 }
 
 #[tokio::test]
@@ -194,14 +240,14 @@ async fn protect_gives_up_after_the_timeout() {
     let stand = stand(states(&[State::Arming])).await;
     let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "1"]].concat()).await;
     assert!(!ok);
-    assert!(err.contains("не дождались PROTECTED за 1 с (состояние: ARMING)"), "{err}");
+    assert!(err.contains("not PROTECTED within 1 s (state: ARMING)"), "{err}");
 }
 
 #[tokio::test]
 async fn status_prints_the_reference_table_with_the_open_window() {
     let mut compacting = unit(State::Compacting);
     compacting.window = Some(Window { kind: 1, reason: 1, since_us: 6_800_000 });
-    compacting.alarm = "резервный воркер\x1b[2J тот же".into();
+    compacting.alarm = "standby\x1b[2J is the same".into();
     let mut quiet = unit(State::Protected);
     (quiet.unit, quiet.machine, quiet.name) = ("mch_b".into(), "mch_b".into(), "pg".into());
     let workers = vec![
@@ -214,16 +260,16 @@ async fn status_prints_the_reference_table_with_the_open_window() {
     let (ok, out, err) = stand.run(&["status"]).await;
     assert!(ok, "{err}");
     let reference = "\
-МАШИНА  ИМЯ    СОСТОЯНИЕ   TERM  ЭПОХА  ЦЕПОЧКА  ВОРКЕР    РЕЗЕРВ    ОКНО
-mch_a   redis  COMPACTING  2     40     7        worker-1  worker-2  GENERATION 3.2 с
-mch_b   pg     PROTECTED   2     40     7        worker-1  worker-2  -
+MACHINE  NAME   STATE       TERM  EPOCH  CHAIN  WORKER    STANDBY   WINDOW
+mch_a    redis  COMPACTING  2     40     7      worker-1  worker-2  GENERATION 3.2 s
+mch_b    pg     PROTECTED   2     40     7      worker-1  worker-2  -
 
-!! ОКНО mch_a: без гарантии 3.2 с — GENERATION (EPOCHS): отказ откатит к базовой точке
-!! ТРЕВОГА mch_a: резервный воркер [2J тот же
+!! WINDOW mch_a: unprotected for 3.2 s — GENERATION (EPOCHS): a failure rolls back to the base point
+!! ALARM mch_a: standby [2J is the same
 
-ВОРКЕР    VIRTAX  ХОСТ        МОЛЧИТ
-worker-1  alive   на связи    40 мс
-worker-2  DEAD    НЕТ ПОТОКА  1200 мс
+WORKER    VIRTAX  HOST       SILENT
+worker-1  alive   stream up  40 ms
+worker-2  DEAD    NO STREAM  1200 ms
 ";
     assert_eq!(out, reference);
 
@@ -238,8 +284,8 @@ worker-2  DEAD    НЕТ ПОТОКА  1200 мс
 async fn status_of_an_unprotected_machine_names_it() {
     let stand = stand(Script { statuses: Mutex::new(VecDeque::from([answer(vec![])])), ..Script::default() }).await;
     let (ok, out, err) = stand.run(&["status", "mch_x"]).await;
-    assert!(ok && out.starts_with("машина mch_x не под защитой\n"), "{out}{err}");
-    assert!(stand.run(&["status"]).await.1.starts_with("защищаемых машин нет\n"));
+    assert!(ok && out.starts_with("machine mch_x is not protected\n"), "{out}{err}");
+    assert!(stand.run(&["status"]).await.1.starts_with("no protected machines\n"));
 }
 
 #[tokio::test]
@@ -248,27 +294,31 @@ async fn a_full_window_warns_about_memory() {
     full.window = Some(Window { kind: 2, reason: 2, since_us: 9_000_000 });
     let stand = stand(Script { statuses: Mutex::new(VecDeque::from([answer(vec![full])])), ..Script::default() }).await;
     let out = stand.run(&["status"]).await.1;
-    assert!(out.contains("!! ОКНО mch_a: без гарантии 1.0 с — FULL (IDLE): отказ теряет память\n"), "{out}");
+    assert!(
+        out.contains("!! WINDOW mch_a: unprotected for 1.0 s — FULL (IDLE): a failure loses the memory\n"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
 async fn watch_redraws_in_place_and_keeps_the_table_while_the_link_is_lost() {
     let statuses = VecDeque::from([
         answer(vec![unit(State::Protected)]),
-        Err(Status::unavailable("перезапуск")),
+        Err(Status::unavailable("restarting")),
         answer(vec![unit(State::Compacting)]),
         // Единственный отказ, после которого ждать нечего, — он и завершает прогон.
-        Err(Status::unauthenticated("токен сменили")),
+        Err(Status::unauthenticated("the token was changed")),
     ]);
     let stand = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
     let (ok, out, err) = stand.run(&["status", "mch_a", "--watch"]).await;
     assert!(stand.asked().iter().all(|asked| asked == "status mch_a"), "{:?}", stand.asked());
-    assert!(!ok && err.contains("не принял токен"), "{err}");
+    assert!(!ok && err.contains("rejected the token"), "{err}");
     let frames: Vec<&str> = out.split("\x1b[H").collect();
     assert_eq!((frames.len(), frames[0]), (4, "\x1b[2J"));
-    assert!(frames[1].contains("PROTECTED") && !frames[1].contains("НЕТ СВЯЗИ"));
-    assert!(frames[2].contains("PROTECTED") && frames[2].contains("НЕТ СВЯЗИ, таблица устарела"));
-    assert!(frames[3].contains("COMPACTING") && !frames[3].contains("НЕТ СВЯЗИ"));
+    assert!(frames[1].contains("PROTECTED") && !frames[1].contains("STALE TABLE"));
+    let stale = "STALE TABLE: the controller refused (Unavailable): restarting";
+    assert!(frames[2].contains("PROTECTED") && frames[2].contains(stale));
+    assert!(frames[3].contains("COMPACTING") && !frames[3].contains("STALE TABLE"));
     assert!(frames[3].ends_with("\x1b[K\n\x1b[J"));
 }
 
@@ -282,7 +332,7 @@ async fn events_are_lines_of_json_from_the_asked_place() {
     assert_eq!(out, line(8) + &line(9));
 
     let (ok, out, err) = stand.run(&["events", "--follow", "--run", "r0", "--after", "3"]).await;
-    assert!(!ok && out.lines().count() == 2 && err.contains("контроллер закрыл поток событий"), "{err}");
+    assert!(!ok && out.lines().count() == 2 && err.contains("the controller closed the event stream"), "{err}");
     // Без --run место относится к нынешнему запуску.
     assert_eq!(stand.asked(), ["status ", "events 7 false r1", "events 3 true r0"]);
 }
@@ -304,7 +354,7 @@ async fn a_wrong_token_is_refused_and_no_token_is_printed() {
     let stand = stand(states(&[State::Protected])).await;
     for args in [&["status"][..], &["events"], &PROTECT] {
         let (ok, out, err) = said(stand.command("wrong-secret-9876", args).output().await.unwrap());
-        assert!(!ok && out.is_empty() && err.contains("не принял токен"), "{err}");
+        assert!(!ok && out.is_empty() && err.contains("rejected the token"), "{err}");
         assert!(!err.contains("wrong-secret"), "{err}");
     }
     let (ok, out, _) = said(stand.command(TOKEN, &["status", "--help"]).output().await.unwrap());
@@ -321,17 +371,82 @@ async fn an_unreachable_controller_is_an_error() {
     stand.address = free.to_string();
     let (ok, out, err) = stand.run(&["status"]).await;
     assert!(!ok && out.is_empty());
-    assert!(err.starts_with("lazarus: нет связи с контроллером: "), "{err}");
+    assert!(err.starts_with("lazarus: no connection to the controller: "), "{err}");
     assert!(!err.contains(TOKEN));
+}
+
+/// Пропускает байты к `to`, пока не позовут `cut`, потом закрывает оба соединения.
+async fn severable(to: String, cut: Arc<Notify>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+            () = cut.notified() => {}
+        }
+    });
+    address
 }
 
 #[tokio::test]
 async fn a_broken_connection_is_not_called_a_refusal() {
-    let statuses = Mutex::new(VecDeque::from([Err(Status::unknown("transport error"))]));
-    let stand = stand(Script { statuses, ..Script::default() }).await;
+    let cut = Arc::new(Notify::new());
+    let mut stand = stand(Script { cut: Some(cut.clone()), ..Script::default() }).await;
+    stand.address = severable(stand.address.clone(), cut).await;
     let (ok, _, err) = stand.run(&PROTECT).await;
     assert!(!ok);
-    assert_eq!(err, "lazarus: контроллер недоступен (Unknown): transport error\n");
+    assert!(err.starts_with("lazarus: the controller is unreachable ("), "{err}");
+}
+
+#[tokio::test]
+async fn an_answer_of_the_controller_is_a_refusal_whatever_its_code() {
+    for (status, code) in [
+        (Status::unavailable("the standby is not written"), "Unavailable"),
+        (Status::unknown("the standby is not written"), "Unknown"),
+        (Status::cancelled("the standby is not written"), "Cancelled"),
+    ] {
+        let statuses = Mutex::new(VecDeque::from([Err(status)]));
+        let stand = stand(Script { statuses, ..Script::default() }).await;
+        let (ok, _, err) = stand.run(&["status"]).await;
+        assert!(!ok);
+        assert_eq!(err, format!("lazarus: the controller refused ({code}): the standby is not written\n"));
+    }
+}
+
+#[tokio::test]
+async fn the_help_and_the_errors_of_the_command_line_are_english() {
+    let stand = stand(Script::default()).await;
+    for command in [&[][..], &["protect"], &["status"], &["dashboard"], &["events"]] {
+        let (ok, out, _) = stand.run(&[command, &["--help"]].concat()).await;
+        assert!(ok && out.contains("Usage:"), "{command:?}: {out}");
+    }
+    assert!(stand.run(&["help"]).await.1.contains("Usage:"));
+    for args in [&[][..], &["nonsense"], &["protect"], &["status", "--watch", "--json"]] {
+        assert!(!stand.run(args).await.0, "{args:?}");
+    }
+    let missing = [
+        (&["--ctrl", ""][..], "lazarus: --ctrl or LAZARUS_CTRL is not set"),
+        (&["--ca", ""], "lazarus: --ca or LAZARUS_CA is not set"),
+        (&["--token", ""], "lazarus: --token or LAZARUS_TOKEN is not set"),
+        (&["--ctrl", "https://ctrl:7600"], "lazarus: the controller address is host:port, without a scheme"),
+        (&["--ctrl", "bad address"], "lazarus: controller address or CA file: "),
+        (&["--ca", "/nonexistent"], "lazarus: CA file /nonexistent: "),
+        (&["--token", "a\nb"], "lazarus: the token has characters that are not allowed"),
+    ];
+    for (flags, said) in missing {
+        // Пустой путь clap не принимает ни флагом, ни из окружения: CA просто не задаём.
+        let mut command = stand.command(TOKEN, &["status"]);
+        match flags {
+            ["--ca", ""] => command.env_remove("LAZARUS_CA"),
+            _ => command.args(flags),
+        };
+        let (ok, _, err) = self::said(command.output().await.unwrap());
+        assert!(!ok && err.starts_with(said), "{flags:?}: {err}");
+    }
+    let (ok, _, err) = stand.run(&["dashboard"]).await;
+    assert_eq!((ok, err.as_str()), (false, "lazarus: dashboard draws only in a terminal\n"));
 }
 
 /// `lazarus dashboard АРГУМЕНТЫ` в псевдотерминале 120×36: дождаться на экране `until`, нажать `key`. Возвращает всё сказанное;
@@ -363,6 +478,7 @@ async fn in_a_terminal(stand: &Stand, args: &str, until: &[&str], key: &[u8]) ->
     };
     let ended = tokio::time::timeout(Duration::from_secs(20), seen).await;
     let said = String::from_utf8_lossy(&said).into_owned();
+    english(&said);
     assert!(ended.is_ok() && pressed, "экран не дождался {until:?} или клавиши: {said:?}");
     assert!(child.wait().await.unwrap().success(), "{said:?}");
     said
@@ -398,7 +514,7 @@ async fn the_dashboard_shows_the_asked_machine_and_the_numbers_of_the_report() {
 #[tokio::test]
 async fn the_dashboard_marks_a_lost_link_and_reads_on_from_the_same_place() {
     let event = Event { at: 7, run: "r1".into(), unit: "mch_a".into(), ..Event::default() };
-    let statuses = VecDeque::from([answer(vec![unit(State::Protected)]), Err(Status::unavailable("перезапуск"))]);
+    let statuses = VecDeque::from([answer(vec![unit(State::Protected)]), Err(Status::unavailable("restarting"))]);
     let stand = stand(Script { events: vec![event], statuses: Mutex::new(statuses), ..Script::default() }).await;
     // Отметка о связи появляется через секунду молчания, к этому времени поток переподключён не раз.
     in_a_terminal(&stand, "", &["connection"], b"q").await;
