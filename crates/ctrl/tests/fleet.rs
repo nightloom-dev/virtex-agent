@@ -2239,17 +2239,6 @@ impl Rig {
         listed.iter().filter(|parked| parked.wanted == virtax::Phase::Stopped).count()
     }
 
-    /// Ждёт, пока у единственной защиты не останется тревог.
-    async fn calm(&self) {
-        tokio::time::timeout(WITHIN, async {
-            while !self.unit().alarm.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("тревога снята");
-    }
-
     async fn parked(&self) {
         tokio::time::timeout(WITHIN, async {
             while self.parkings().await == 0 {
@@ -2304,7 +2293,7 @@ async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
     assert_eq!(rig.parkings().await, 0, "без событий узлов не повторяем");
     rig.fake.return_worker(WORKERS[1]);
     rig.parked().await;
-    rig.calm().await;
+    rig.becomes(|unit| unit.alarm.is_empty()).await;
     assert_eq!(rig.client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 1);
 }
 
@@ -2502,21 +2491,17 @@ async fn overdue_point_that_then_fails_is_told_once() {
 #[tokio::test]
 async fn node_event_during_the_parking_attempt_is_not_forgotten() {
     // Пустой диск стоянки готов позже срока первой попытки, но раньше срока второй.
-    let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(2), ..settings() }).await;
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(5), ..settings() }).await;
     let unit = rig.machine().await;
     let _host = rig.host(0).await;
     published(&rig, &unit).await;
     // Базовой точки нет: сама по себе стоянку второй раз никто не проверит.
-    rig.fake.set_delays(Delays { empty: Duration::from_secs(3), ready: HOUR, ..Delays::default() });
+    rig.fake.set_delays(Delays { empty: Duration::from_secs(6), ready: HOUR, ..Delays::default() });
     rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
     // Первая попытка уже идёт.
     rig.inject(CloudEvent::Nodes).await;
-    let alarm = loop {
-        if let Some(What::Alarm(alarm)) = rig.next().await.what {
-            break alarm;
-        }
-    };
+    let alarm = rig.told(alarm).await;
     assert!(alarm.raised && alarm.text.contains("стоянки нет"), "{alarm:?}");
     rig.parked().await;
-    rig.calm().await;
+    rig.becomes(|unit| unit.alarm.is_empty()).await;
 }
