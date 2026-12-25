@@ -147,6 +147,10 @@ has "$unnamed; waiting: $other"
 # Причина названа — отказ, даже если связь пропадала.
 run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 STUB_CUT_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
 has "**Отказ на 5-м Capture** (not-ready): $(late 1)"
+# Связь пропадала, а waiting называет другое: в файле и то и другое.
+run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 STUB_CUT_AT=5 "STUB_WHY=waits for the pool" EXP1_READY_TIMEOUT=1 \
+    "EXP1_MERGE_WAIT= "
+has "связь пропадала, пока ждали готовности; waiting: its capture as point $(sed -n 1p "$copy/state/stuck") waits for the pool"
 # Имя API не нашлось: point wait выходит с кодом 7 сразу. point get отказывает: его слова в файле. После срока не
 # отвечает machine get: причину не узнать, а прогон идёт дальше.
 run deploy/run/exp-1.sh "${small[@]}" STUB_GONE_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
