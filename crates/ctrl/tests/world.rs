@@ -5,6 +5,7 @@
 //! Поколения короткие, чтобы окна компактификации случались часто. В окне нет `Release`, а гарантии нет только с удаления
 //! точек: оно начинается, когда машина ответила уже в этом окне.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use lazarus_ctrl::machine::{Action, Event, Kind, Machine, PointId, Settings, State};
@@ -60,7 +61,6 @@ struct Seen {
     /// Новый отказ раньше новой базовой точки: поднята из той же `E_last`.
     again: u32,
     promoted: u32,
-    aborted: u32,
     /// Поднятая машина до ответа агента перезагрузилась или остановилась.
     rebooted_raised: u32,
     lost_raised: u32,
@@ -97,8 +97,9 @@ struct World {
     raised: Option<(u64, PointId)>,
     /// Последнее, что вышло наружу: загрузка и сколько её пакетов.
     out: Option<(u32, u64)>,
-    /// Загрузка машины, ответившей в открытом окне.
-    answered: Option<u32>,
+    /// Загрузки машины, ответившие в открытом окне: ответы на `Probe` приходят в любом порядке, и между двумя машина могла
+    /// перезагрузиться.
+    answered: HashSet<u32>,
     /// Точки окна удаляются: обещания нет до его конца или до подъёма из базовой.
     emptied: bool,
     points: Vec<Point>,
@@ -134,7 +135,7 @@ impl World {
             runs: 1,
             raised: None,
             out: None,
-            answered: None,
+            answered: HashSet::new(),
             emptied: false,
             points: Vec::new(),
         }
@@ -186,7 +187,8 @@ impl World {
                 Some(Kind::Full) => seen.full_windows += 1,
                 None => assert!(closes, "окно закрыли не новая базовая точка и не подъём машины"),
             }
-            (self.answered, self.emptied) = (None, self.emptied && after.is_some());
+            self.answered.clear();
+            self.emptied &= after.is_some();
         } else if before.is_some() && self.machine.state() != state {
             match self.machine.state() {
                 State::Failed => seen.failed_in_window += 1,
@@ -202,7 +204,8 @@ impl World {
             }
         }
         if actions.iter().any(|action| matches!(action, Action::Compact { .. })) {
-            assert!(boot.is_none() || self.answered == boot, "удаляют точки машины, которая в окне не отвечала");
+            let silent = boot.is_some_and(|boot| !self.answered.contains(&boot));
+            assert!(!silent, "удаляют точки машины, которая в окне не отвечала");
             self.emptied = true;
         }
         self.check();
@@ -276,7 +279,7 @@ impl World {
     /// Исполнитель и агент. Правила агента — guard-guest-host-ctrl.proto.
     fn call(&mut self, term: u64, action: Action, seen: &mut Seen) -> Option<Event> {
         let boot_id = self.boot_id();
-        // Вызов прошлого поколения: его машины уже нет. Дойти может только вызов агента — по адресу новой.
+        // Вызов прошлого поколения: его машины уже нет, а у новой другой id, и до неё он не дойдёт.
         let past = term != self.machine.term();
         let to_agent = matches!(action, Action::Seal { .. } | Action::Release { .. });
         if let Action::RemovePoint(id) = &action {
@@ -294,16 +297,12 @@ impl World {
             assert!(self.points.iter().all(|p| Some(&p.id) != last || p.state != Kept::Removed), "удалили E_last");
             return (!past).then_some(Event::Compacted { epoch: *upto });
         }
-        if past && !to_agent || to_agent && (self.dead || self.removed) {
+        if past || to_agent && (self.dead || self.removed) {
             return None;
         }
         Some(match action {
             Action::Prepare => Event::Prepared { boot_id },
             Action::Seal { term, epoch } => {
-                if term < self.memory.term {
-                    seen.aborted += 1;
-                    return Some(Event::Failed(action));
-                }
                 self.memory.term = term;
                 if self.points.iter().any(|p| (p.term, p.epoch) == (term, epoch)) {
                     seen.late_seals += 1;
@@ -340,7 +339,7 @@ impl World {
             Action::Status { .. } | Action::Probe { .. } if self.dead || self.removed => return None,
             Action::Status { epoch } => Event::Status { epoch, boot_id },
             Action::Probe { upto } => {
-                self.answered = Some(self.memory.boot);
+                self.answered.insert(self.memory.boot);
                 Event::Probed { upto, boot_id }
             }
             Action::Explain { point } => {
@@ -352,28 +351,22 @@ impl World {
                 (seen.late, seen.layers) = (seen.late + 1, seen.layers + u32::from(layers));
                 Event::Explained { point, layers }
             }
-            Action::Release { term, epoch, run } => {
-                if term < self.memory.term {
-                    seen.aborted += 1;
-                    return Some(Event::Failed(Action::Release { term, epoch, run }));
-                }
-                match self.memory.sealed {
-                    Some((sealed, upto))
-                        if run == format!("run-{}", self.memory.run) && sealed == epoch && term == self.memory.term =>
-                    {
-                        if upto > self.memory.gone {
-                            seen.releases += 1;
-                            (self.memory.gone, self.out) = (upto, Some((self.memory.boot, upto)));
-                            self.check();
-                        }
-                        Event::Released { epoch }
+            Action::Release { term, epoch, run } => match self.memory.sealed {
+                Some((sealed, upto))
+                    if run == format!("run-{}", self.memory.run) && sealed == epoch && term == self.memory.term =>
+                {
+                    if upto > self.memory.gone {
+                        seen.releases += 1;
+                        (self.memory.gone, self.out) = (upto, Some((self.memory.boot, upto)));
+                        self.check();
                     }
-                    _ => {
-                        seen.refused += 1;
-                        Event::ReleaseRefused { epoch }
-                    }
+                    Event::Released { epoch }
                 }
-            }
+                _ => {
+                    seen.refused += 1;
+                    Event::ReleaseRefused { epoch }
+                }
+            },
             // Опоздавший повтор: эту машину уже подняли.
             Action::Fence { term, .. } if self.raised.as_ref().is_some_and(|(raised, _)| *raised == term) => {
                 Event::Fenced
@@ -525,15 +518,13 @@ fn released_output_is_always_in_the_last_point() {
         let mut world = World::new(seed);
         world.live(&mut seen);
     }
-    let Seen {
-        releases, refused, late_seals, restored, again, promoted, aborted, rebooted_raised, lost_raised, ..
-    } = seen;
+    let Seen { releases, refused, late_seals, restored, again, promoted, rebooted_raised, lost_raised, .. } = seen;
     let Seen { generation_windows, full_windows, lost_in_window, .. } = seen;
     assert!(generation_windows > 500 && full_windows > 100 && lost_in_window > 20, "окна не испытаны: {seen:?}");
     let Seen { saved_in_window, failed_in_window, late, layers, never, .. } = seen;
     assert!(saved_in_window > 20 && failed_in_window > 20, "отказы в окнах не испытаны: {seen:?}");
     assert!(late - layers > 100 && layers > 100 && never > 20, "неготовые точки не испытаны: {seen:?}");
     assert!(releases > 20_000 && refused > 500 && late_seals > 100, "тест пустой: {seen:?}");
-    assert!(restored > 500 && again > 10 && promoted > 100 && aborted > 20, "failover не испытан: {seen:?}");
+    assert!(restored > 500 && again > 10 && promoted > 100, "failover не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
 }

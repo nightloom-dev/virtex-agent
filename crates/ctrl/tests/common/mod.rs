@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lazarus_fake_virtax::NETWORK;
+use lazarus_fake_virtax::{NETWORK, WORKERS};
 use tonic::Request;
 use virtax::{Client, Net, Size};
 
@@ -15,10 +15,14 @@ pub fn signed<T>(message: T, token: &str) -> Request<T> {
     request
 }
 
-/// Новая работающая `oci`-машина.
+/// Новая работающая `oci`-машина на первом воркере.
 pub async fn machine(client: &Client) -> String {
+    machine_on(client, WORKERS[0]).await
+}
+
+pub async fn machine_on(client: &Client, worker: &str) -> String {
     let boot = client.disks().from_image("library/redis:8").wait().await.expect("диск");
-    let create = client.machines().create_oci(&boot.id, Size::default()).net(Net::new("net0", NETWORK));
+    let create = client.machines().create_oci(&boot.id, Size::default()).net(Net::new("net0", NETWORK)).on(worker);
     match tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина") {
         virtax::Arrival::Arrived(machine) => machine.id.to_string(),
         other => panic!("машина не дошла: {other:?}"),
