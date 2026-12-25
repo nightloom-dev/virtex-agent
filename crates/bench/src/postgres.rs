@@ -3,6 +3,7 @@
 //! читает в конце отдельный читатель по новому соединению.
 
 use std::io;
+use std::os::unix::ffi::OsStringExt as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,9 +11,9 @@ use anyhow::{Context, Result, anyhow};
 use lazarus_bench::history::{Op, Outcome};
 use lazarus_bench::summary::{Client, Group, Refused};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, sleep, timeout};
-use tokio_postgres::error::Severity;
+use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Config, Error, NoTls, SimpleQueryMessage};
 
 use crate::conn;
@@ -25,7 +26,7 @@ const JOURNAL: &str = "journal";
 const BALANCE: i64 = 1000;
 /// Каждая такая по счёту операция клиента читает сумму.
 const TOTAL_EVERY: u64 = 10;
-const TOTAL_SQL: &str = "SELECT sum(balance)::bigint FROM bench_accounts";
+const TOTAL_SQL: &str = "SELECT coalesce(sum(balance), 0)::bigint FROM bench_accounts";
 const JOURNAL_SQL: &str = "SELECT value FROM bench_journal ORDER BY n";
 
 #[derive(clap::Args)]
@@ -56,6 +57,14 @@ fn refused(e: &Error) -> bool {
     e.as_db_error().is_some_and(|d| d.parsed_severity() == Some(Severity::Error))
 }
 
+/// Почему кончилась задача, ведущая соединение: настоящая причина обрыва у неё, а не у команды.
+fn death(link: Result<Result<(), Error>, JoinError>) -> String {
+    match link {
+        Ok(Err(e)) => why(e),
+        _ => "сервер закрыл соединение".into(),
+    }
+}
+
 /// Первый столбец всех строк ответа, одним обменом с сервером.
 async fn column(pg: &tokio_postgres::Client, sql: &str) -> Result<Vec<String>, Error> {
     let mut values = Vec::new();
@@ -72,20 +81,19 @@ async fn total(pg: &tokio_postgres::Client) -> Result<i64> {
     sum.first().and_then(|s| s.parse().ok()).context("сумма счетов не прочитана")
 }
 
-/// Перевод одной транзакцией. COMMIT идёт отдельным обменом: до него сервер ещё может отказать.
+/// Перевод одной транзакцией и одним обменом с сервером: блокировка счётчика не ждёт ответа клиента, и пропавший клиент
+/// не держит остальных. Отказ до COMMIT кончает весь запрос, COMMIT тогда не выполняется.
 async fn transfer(pg: &tokio_postgres::Client, value: &str, from: u32, to: u32, amount: u32) -> Result<(), Error> {
     // Сначала счётчик: его блокировка держится до COMMIT, и переводы не ждут счетов друг друга по кругу.
-    let body = format!(
+    let sql = format!(
         "BEGIN; \
          UPDATE bench_counter SET n = n + 1; \
          UPDATE bench_accounts SET balance = balance + CASE id WHEN {from} THEN -{amount} ELSE {amount} END \
          WHERE id IN ({from}, {to}); \
-         INSERT INTO bench_journal SELECT n, '{value}' FROM bench_counter"
+         INSERT INTO bench_journal SELECT n, '{value}' FROM bench_counter; \
+         COMMIT"
     );
-    let done = match pg.batch_execute(&body).await {
-        Ok(()) => pg.batch_execute("COMMIT").await,
-        failed => failed,
-    };
+    let done = pg.batch_execute(&sql).await;
     if done.as_ref().is_err_and(refused) {
         pg.batch_execute("ROLLBACK").await?;
     }
@@ -148,17 +156,17 @@ impl Load {
                 let (outcome, broken) = self.outcome(reply.map(|r| r.map(drop)));
                 (ACCOUNTS, Op::Total(sum), outcome, broken, at)
             };
+            let broken = match broken {
+                Some(e) if e.downcast_ref().is_some_and(Error::is_closed) => Some(death((&mut session.link).await)),
+                other => other.map(|e| format!("{e:#}")),
+            };
             if self.history.done(&mut me, op, key, at, outcome, broken)? {
                 break;
             }
             if self.args.live.pause_ms > 0 {
                 let dead = run::pause(&mut session.link, &stop, self.args.live.pause_ms).await;
                 if let Some(end) = dead {
-                    let text = match end {
-                        Ok(Err(e)) => why(e),
-                        _ => "сервер закрыл соединение".into(),
-                    };
-                    self.history.close(&mut me, text)?;
+                    self.history.close(&mut me, death(end))?;
                     break;
                 }
             }
@@ -166,23 +174,26 @@ impl Load {
         Ok(me)
     }
 
-    /// Исход операции для истории и почему соединение больше не годится. `None` — ответа не дождались.
-    fn outcome(&self, reply: Option<Result<()>>) -> (Outcome, Option<String>) {
+    /// Исход операции для истории и ошибка, после которой соединение больше не годится. `None` — ответа не дождались.
+    fn outcome(&self, reply: Option<Result<()>>) -> (Outcome, Option<anyhow::Error>) {
         match reply {
             Some(Ok(())) => (Outcome::Ok, None),
             Some(Err(e)) if e.downcast_ref().is_some_and(refused) => {
                 self.refused.lock().expect("отказы сервера").add(format!("{e:#}"));
                 (Outcome::Fail, None)
             }
-            Some(Err(e)) => (Outcome::Unknown, Some(format!("{e:#}"))),
+            Some(Err(e)) => (Outcome::Unknown, Some(e)),
             None => (Outcome::Unknown, None),
         }
     }
 
-    /// Журнал и сумма по новому соединению.
+    /// Журнал и сумма по новому соединению. Таблиц нет — сервер вернулся без них: переводов и денег не осталось.
     async fn look(&self) -> Result<(Vec<String>, i64)> {
         let (session, _) = self.open(Group::Plain).await?;
-        Ok((column(&session.pg, JOURNAL_SQL).await?, total(&session.pg).await?))
+        match column(&session.pg, JOURNAL_SQL).await {
+            Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok((vec![], 0)),
+            journal => Ok((journal?, total(&session.pg).await?)),
+        }
     }
 
     /// Итоговая сверка: отдельный читатель, а не переподключение клиентов нагрузки. Возвращает, сколько ключей из двух
@@ -207,9 +218,10 @@ impl Load {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let password = std::env::var(PASSWORD).with_context(|| format!("пароль берётся из окружения {PASSWORD}"))?;
+    // Байтами: ошибка о пароле не в UTF-8 напечатала бы его.
+    let password = std::env::var_os(PASSWORD).with_context(|| format!("пароль берётся из окружения {PASSWORD}"))?;
     let mut config = Config::new();
-    config.user(&args.user).dbname(&args.database).password(password);
+    config.user(&args.user).dbname(&args.database).password(password.into_vec());
     let signals = Signals::new()?;
     let history = History::create(&args.live.history)?;
     let load = Arc::new(Load { args, config, history, refused: Mutex::default() });

@@ -1,15 +1,22 @@
 //! `lazarus-bench postgres` против настоящего PostgreSQL: чистый прогон, убитый сервер, откат к старому каталогу данных,
-//! испорченная сумма, отказ сервера, пароль. Времена настоящие: ждём чужой процесс.
+//! пропавшие таблицы, испорченная сумма, отказ сервера, замерший клиент, сброс соединения, пароль. Времена настоящие: ждём чужой процесс.
 
 mod common;
 
+use std::ffi::OsStr;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use common::{Bench, check, closed, free_port, signal, within};
 
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::{Value, json};
+use socket2::SockRef;
 
 const PASSWORD: &str = "bench-only-s3cret";
 const USER: &str = "bench";
@@ -102,9 +109,29 @@ impl Postgres {
 
     /// SQL мимо нагрузки, через unix-сокет.
     fn sql(&self, sql: &str) -> String {
+        run(self.psql().args(["-c", sql])).trim().to_owned()
+    }
+
+    fn psql(&self) -> Command {
         let mut psql = Command::new(program("psql"));
-        psql.arg("-h").arg(&self.dir).args(["-p", &self.port.to_string(), "-U", USER, "-d", "postgres"]);
-        run(psql.args(["-Atqc", sql])).trim().to_owned()
+        psql.arg("-h").arg(&self.dir).args(["-p", &self.port.to_string(), "-U", USER, "-d", "postgres", "-Atq"]);
+        psql
+    }
+
+    /// Копия каталога данных работающего сервера в папку `old`.
+    fn back_up(&self) {
+        run(as_server("pg_basebackup")
+            .current_dir(&self.dir)
+            .args(["-c", "fast", "--no-sync", "-U", USER, "-p", &self.port.to_string(), "-h"])
+            .arg(&self.dir)
+            .arg("-D")
+            .arg(self.dir.join("old")));
+    }
+
+    /// Убивает сервер и поднимает его на копии.
+    fn roll_back(&mut self) {
+        self.kill();
+        self.server = Self::serve(&self.dir, "old", self.port);
     }
 
     fn kill(&mut self) {
@@ -125,7 +152,11 @@ impl Drop for Postgres {
 }
 
 fn load(name: &str, postgres: &Postgres, flags: &[&str]) -> Bench {
-    let to = format!("127.0.0.1:{}", postgres.port);
+    load_at(name, postgres.port, flags)
+}
+
+fn load_at(name: &str, port: u16, flags: &[&str]) -> Bench {
+    let to = format!("127.0.0.1:{port}");
     let args = ["postgres", "--to", &to, "--user", USER, "--database", "postgres"];
     Bench::start(name, &args, flags, &[("LAZARUS_PG_PASSWORD", PASSWORD)])
 }
@@ -189,16 +220,10 @@ fn server_back_on_an_old_data_directory_loses_named_transfers() {
     let mut postgres = Postgres::fresh();
     let bench = load("pg-rollback", &postgres, &["--pause-ms", "1"]);
     within("нагрузка пошла", || bench.lines() > 50);
-    run(as_server("pg_basebackup")
-        .current_dir(&postgres.dir)
-        .args(["-c", "fast", "--no-sync", "-U", USER, "-p", &postgres.port.to_string(), "-h"])
-        .arg(&postgres.dir)
-        .arg("-D")
-        .arg(postgres.dir.join("old")));
+    postgres.back_up();
     let copied = bench.lines();
     within("переводы после копии", || bench.lines() > copied + 100);
-    postgres.kill();
-    postgres.server = Postgres::serve(&postgres.dir, "old", postgres.port);
+    postgres.roll_back();
     let (summary, history) = bench.summary();
     assert_eq!((closed(&summary), &summary["unread"]), (4, &Value::from(0)), "{summary}");
 
@@ -207,6 +232,104 @@ fn server_back_on_an_old_data_directory_loses_named_transfers() {
     assert!(report["violations"].as_array().unwrap().iter().any(|v| v["lost"] == true), "{report}");
     // Старый каталог сам по себе цел: пропали переводы, а не деньги.
     assert!(!kinds(&report).contains(&"SumMismatch"), "{report}");
+}
+
+#[test]
+fn server_back_without_the_tables_loses_every_transfer() {
+    let mut postgres = Postgres::fresh();
+    postgres.back_up();
+    let bench = load("pg-empty", &postgres, &["--pause-ms", "1"]);
+    within("нагрузка пошла", || bench.lines() > 100);
+    postgres.roll_back();
+    let (summary, history) = bench.summary();
+    assert_eq!((closed(&summary), &summary["unread"]), (4, &Value::from(0)), "{summary}");
+
+    let (out, report) = check(&history);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    let lost = report["violations"].as_array().unwrap().iter().filter(|v| v["lost"] == true).count();
+    assert_eq!(lost as u64, summary["acked"].as_u64().unwrap(), "{report}");
+}
+
+#[test]
+fn emptied_accounts_are_a_sum_mismatch_not_a_drop() {
+    let postgres = Postgres::fresh();
+    let bench = load("pg-no-accounts", &postgres, &["--seconds", "2", "--pause-ms", "1"]);
+    within("нагрузка пошла", || bench.lines() > 20);
+    postgres.sql("DELETE FROM bench_accounts");
+    let (summary, history) = bench.summary();
+    assert_eq!(closed(&summary), 0, "{summary}");
+    let (out, report) = check(&history);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert!(kinds(&report).iter().all(|k| *k == "SumMismatch") && !kinds(&report).is_empty(), "{report}");
+}
+
+#[test]
+fn a_frozen_client_leaves_no_transaction_open() {
+    let postgres = Postgres::fresh();
+    let bench = load("pg-frozen", &postgres, &[]);
+    let count = |state: &str| {
+        postgres.sql(&format!("SELECT count(*) FROM pg_stat_activity WHERE usename = 'bench' AND state {state}"))
+    };
+    for _ in 0..20 {
+        let before = bench.lines();
+        within("нагрузка идёт", || bench.lines() > before + 5);
+        signal("-STOP", bench.child.id());
+        // Сам psql тоже `active`.
+        within("сервер доделал посланное", || {
+            count("= 'active' AND pid <> pg_backend_pid()") == "0"
+        });
+        assert_eq!(count("LIKE 'idle in transaction%'"), "0");
+        signal("-CONT", bench.child.id());
+    }
+}
+
+/// Посредник между нагрузкой и сервером. Возвращает порт и обрыв: он сбрасывает соединения клиентов по RST.
+fn proxy(to: u16) -> (u16, impl FnOnce()) {
+    let port = free_port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let pairs = Arc::new(Mutex::new(Vec::new()));
+    let accepted = pairs.clone();
+    thread::spawn(move || {
+        for client in listener.incoming().map(Result::unwrap) {
+            let server = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            for (from, into) in [(&client, &server), (&server, &client)] {
+                let (mut from, mut into) = (from.try_clone().unwrap(), into.try_clone().unwrap());
+                thread::spawn(move || std::io::copy(&mut from, &mut into));
+            }
+            accepted.lock().unwrap().push((client, server));
+        }
+    });
+    let reset = move || {
+        for (client, server) in pairs.lock().unwrap().drain(..) {
+            // Нулевой linger: закрытие последнего дескриптора шлёт RST. Чтения посредника кончаются сами.
+            SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+            client.shutdown(Shutdown::Read).unwrap();
+            let _ = server.shutdown(Shutdown::Both);
+        }
+    };
+    (port, reset)
+}
+
+#[test]
+fn a_drop_with_a_command_in_flight_names_the_socket_error() {
+    let postgres = Postgres::fresh();
+    let (port, reset) = proxy(postgres.port);
+    let bench = load_at("pg-reset", port, &[]);
+    within("нагрузка пошла", || bench.lines() > 20);
+    // Переводы встают на блокировке счётчика, и команда заведомо в пути.
+    let mut holder = postgres.psql();
+    holder.args(["-c", "BEGIN; LOCK bench_counter; SELECT pg_sleep(60)"]).stderr(Stdio::null());
+    let mut holder = holder.spawn().unwrap();
+    within("все клиенты ждут ответа", || {
+        postgres.sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'") == "4"
+    });
+    reset();
+    let (summary, _) = bench.summary();
+    postgres.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event = 'PgSleep'");
+    holder.wait().unwrap();
+    for client in summary["clients"].as_array().unwrap() {
+        assert!(client["closed"]["why"].as_str().unwrap().contains("os error"), "{summary}");
+    }
 }
 
 #[test]
@@ -267,4 +390,12 @@ fn wrong_or_missing_password_is_an_error_that_does_not_show_it() {
         let expected = if password.is_some() { "password authentication failed" } else { "LAZARUS_PG_PASSWORD" };
         assert!(said.contains(expected) && !said.contains(wrong), "{said}");
     }
+
+    let mut bench = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"));
+    bench.args(["postgres", "--to", &format!("127.0.0.1:{}", postgres.port), "--user", USER]);
+    bench.args(["--database", "postgres", "--history"]).arg(&history);
+    let out = bench.env("LAZARUS_PG_PASSWORD", OsStr::from_bytes(b"not-utf8-9f2\xff")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("password authentication failed") && !said.contains("not-utf8-9f2"), "{said}");
 }
