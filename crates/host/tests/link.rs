@@ -685,6 +685,15 @@ async fn a_host_started_without_a_controller_logs_its_return() {
     assert_eq!(stand.host.log().matches("controller is back").count(), 1, "{}", stand.host.log());
 }
 
+/// Всё для хоста, кроме него самого: машин этим тестам не нужно, а контроллер настраивают до его запуска.
+async fn unstarted() -> (Fake, Dir, Cert, Controller) {
+    let fake = Fake::start_free().await.expect("свободный адрес");
+    let dir = Dir::new(&fake);
+    let cert = Cert::new();
+    let controller = Controller::start(any_port(), &cert);
+    (fake, dir, cert, controller)
+}
+
 /// TCP между хостом и контроллером, который можно оборвать без FIN: байты перестают ходить, соединения остаются.
 async fn wire(to: SocketAddr) -> (SocketAddr, watch::Sender<bool>, mpsc::UnboundedReceiver<()>) {
     let listener = TcpListener::bind(any_port()).await.expect("порт");
@@ -712,10 +721,7 @@ async fn wire(to: SocketAddr) -> (SocketAddr, watch::Sender<bool>, mpsc::Unbound
 
 #[tokio::test]
 async fn a_controller_gone_without_fin_is_noticed_by_keepalive() {
-    let fake = Fake::start_free().await.expect("свободный адрес");
-    let dir = Dir::new(&fake);
-    let cert = Cert::new();
-    let mut controller = Controller::start(any_port(), &cert);
+    let (fake, dir, cert, mut controller) = unstarted().await;
     let (at, cut, mut connections) = wire(controller.at).await;
     let _host = HostService::start(&dir.0, fake.ip(), at, &cert.pem);
     let mut link = controller.attached().await;
@@ -730,10 +736,7 @@ async fn a_controller_gone_without_fin_is_noticed_by_keepalive() {
 
 #[tokio::test]
 async fn an_attach_without_an_answer_is_dropped() {
-    let fake = Fake::start_free().await.expect("свободный адрес");
-    let dir = Dir::new(&fake);
-    let cert = Cert::new();
-    let mut controller = Controller::start(any_port(), &cert);
+    let (fake, dir, cert, mut controller) = unstarted().await;
     controller.manners.mute.store(1, Ordering::SeqCst);
     let host = HostService::start(&dir.0, fake.ip(), controller.at, &cert.pem);
     // TLS прошёл, ping отвечают: кроме срока на `Attach` бросить эту попытку некому.
@@ -744,10 +747,7 @@ async fn an_attach_without_an_answer_is_dropped() {
 
 #[tokio::test]
 async fn a_stream_that_lived_long_resets_the_pause() {
-    let fake = Fake::start_free().await.expect("свободный адрес");
-    let dir = Dir::new(&fake);
-    let cert = Cert::new();
-    let mut controller = Controller::start(any_port(), &cert);
+    let (fake, dir, cert, mut controller) = unstarted().await;
     // Пять отказов доводят паузу до наибольшей, 2 с.
     controller.manners.refuse.store(5, Ordering::SeqCst);
     let _host = HostService::start(&dir.0, fake.ip(), controller.at, &cert.pem);
