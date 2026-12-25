@@ -466,6 +466,12 @@ class Ac5(unittest.TestCase):
             "закрыто старой базовой точкой": Run().protect().epochs(3).open().epoch(base=True).close(base=1),
             "закрыто раньше, чем новая базовая точка готова": Run().protect().open().close(base=2).epoch(base=True),
             "в окне выпущена обычная эпоха": Run().protect().open().epoch().epoch(base=True).close(),
+            "без новой базовой точки, а защиту сняли потом": Run()
+            .protect()
+            .open()
+            .close(base=2)
+            .state("PROTECTED", "COMPACTING")
+            .state("UNSPECIFIED"),
         }.items():
             with self.subTest(name), self.assertRaises(v.Broken):
                 v.windows(run.events())
@@ -493,6 +499,12 @@ class Ac5(unittest.TestCase):
         before = Run().protect().epochs(2).failover().open().close()
         with self.assertRaises(v.Broken):
             v.windows(before.events())
+
+    def test_end_of_protection_closes_the_window_too(self):
+        run = Run().protect().epochs(3).open().close(base=0).put(alarm={"text": "", "raised": False})
+        with self.assertRaises(v.Broken):
+            v.windows(run.events())
+        self.assertEqual(len(v.windows(run.state("UNSPECIFIED", "COMPACTING").events())), 1)
 
     def test_share_is_the_time_outside_windows(self):
         run = Run().state("PROTECTED", "ARMING")

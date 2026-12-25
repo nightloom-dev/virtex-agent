@@ -189,14 +189,15 @@ def epochs(log):
 def windows(log):
     """Окна без гарантии, у каждого есть конец, и обычных эпох внутри нет: в окне вывод не выпускают (ADR-0005).
 
-    Закрыть окно вправе базовая точка, готовая внутри него, или точка, из которой после открытия подняли машину.
+    Закрыть окно вправе базовая точка, готовая внутри него, точка, из которой после открытия подняли машину, или конец
+    защиты: из такого окна машина уходит в UNSPECIFIED.
     WindowClosed пишется при подтверждении базовой точки, а EpochDone — после выпуска, поэтому место EpochDone в журнале
     неважно; при отказе между ними его не будет вовсе, но тогда из этой точки и поднимут машину.
     """
     bases = [(e.epoch, e.ready_at) for e in epochs(log) if e.base]
     raised = [(s["epoch"], e["time_us"]) for e in log if (s := e.get("failover")) and s["step"] == "PROMOTED"]
     out, begin = [], None
-    for e in log:
+    for n, e in enumerate(log):
         if e.get("window_opened"):
             if begin:
                 raise Broken(f"окно открыто дважды, событие {e['at']}")
@@ -207,8 +208,9 @@ def windows(log):
             kind, opened, closed = begin["window_opened"]["kind"], begin["time_us"], e["time_us"]
             if c["kind"] != kind:
                 raise Broken(f"открыто окно {kind}, а закрыто {c['kind']}, событие {e['at']}")
-            fresh = [n for n, ready in bases if opened <= ready <= closed] + [n for n, at in raised if at > opened]
-            if c["base_epoch"] not in fresh:
+            fresh = [b for b, ready in bases if opened <= ready <= closed] + [b for b, at in raised if at > opened]
+            after = next((s["to"] for later in log[n + 1 :] if (s := later.get("state"))), None)
+            if c["base_epoch"] not in fresh and after != "UNSPECIFIED":
                 raise Broken(f"окно закрыто, а новой базовой точки в нём не было, событие {e['at']}")
             out.append(Window(kind, opened, closed))
             begin = None
