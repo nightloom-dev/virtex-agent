@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use common::{Bench, check, closed, free_port, signal, within};
+use common::{Bench, check, closed, free_port, red, signal, within};
 
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::{Value, json};
@@ -169,6 +169,18 @@ fn kinds(report: &Value) -> Vec<&str> {
     report["violations"].as_array().unwrap().iter().map(|v| v["kind"].as_str().unwrap()).collect()
 }
 
+/// Сервер вернулся на копии: соединения нагрузки оборваны, сверка всё прочла и нашла нарушения.
+fn after_roll_back(bench: Bench) -> (Value, Value) {
+    let (summary, history) = bench.summary();
+    assert_eq!((closed(&summary), &summary["unread"]), (4, &Value::from(0)), "{summary}");
+    let report = red(&history);
+    (summary, report)
+}
+
+fn lost(report: &Value) -> u64 {
+    report["violations"].as_array().unwrap().iter().filter(|v| v["lost"] == true).count() as u64
+}
+
 #[test]
 fn clean_run_is_green_and_keeps_the_password_to_itself() {
     let postgres = Postgres::fresh();
@@ -224,12 +236,8 @@ fn server_back_on_an_old_data_directory_loses_named_transfers() {
     let copied = bench.lines();
     within("переводы после копии", || bench.lines() > copied + 100);
     postgres.roll_back();
-    let (summary, history) = bench.summary();
-    assert_eq!((closed(&summary), &summary["unread"]), (4, &Value::from(0)), "{summary}");
-
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
-    assert!(report["violations"].as_array().unwrap().iter().any(|v| v["lost"] == true), "{report}");
+    let (_, report) = after_roll_back(bench);
+    assert!(lost(&report) > 0, "{report}");
     // Старый каталог сам по себе цел: пропали переводы, а не деньги.
     assert!(!kinds(&report).contains(&"SumMismatch"), "{report}");
 }
@@ -241,26 +249,8 @@ fn server_back_without_the_tables_loses_every_transfer() {
     let bench = load("pg-empty", &postgres, &["--pause-ms", "1"]);
     within("нагрузка пошла", || bench.lines() > 100);
     postgres.roll_back();
-    let (summary, history) = bench.summary();
-    assert_eq!((closed(&summary), &summary["unread"]), (4, &Value::from(0)), "{summary}");
-
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
-    let lost = report["violations"].as_array().unwrap().iter().filter(|v| v["lost"] == true).count();
-    assert_eq!(lost as u64, summary["acked"].as_u64().unwrap(), "{report}");
-}
-
-#[test]
-fn emptied_accounts_are_a_sum_mismatch_not_a_drop() {
-    let postgres = Postgres::fresh();
-    let bench = load("pg-no-accounts", &postgres, &["--seconds", "2", "--pause-ms", "1"]);
-    within("нагрузка пошла", || bench.lines() > 20);
-    postgres.sql("DELETE FROM bench_accounts");
-    let (summary, history) = bench.summary();
-    assert_eq!(closed(&summary), 0, "{summary}");
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
-    assert!(kinds(&report).iter().all(|k| *k == "SumMismatch") && !kinds(&report).is_empty(), "{report}");
+    let (summary, report) = after_roll_back(bench);
+    assert_eq!(lost(&report), summary["acked"].as_u64().unwrap(), "{report}");
 }
 
 #[test]
@@ -332,16 +322,26 @@ fn a_drop_with_a_command_in_flight_names_the_socket_error() {
     }
 }
 
+/// Счета испорчены мимо нагрузки: клиенты идут дальше, а check называет сумму и только её.
+fn spoiled(name: &str, sql: &str) {
+    let postgres = Postgres::fresh();
+    let bench = load(name, &postgres, &["--seconds", "2", "--pause-ms", "1"]);
+    within("нагрузка пошла", || bench.lines() > 20);
+    postgres.sql(sql);
+    let (summary, history) = bench.summary();
+    assert_eq!(closed(&summary), 0, "{summary}");
+    let report = red(&history);
+    assert!(kinds(&report).iter().all(|k| *k == "SumMismatch") && !kinds(&report).is_empty(), "{report}");
+}
+
 #[test]
 fn spoiled_sum_is_a_sum_mismatch() {
-    let postgres = Postgres::fresh();
-    let bench = load("pg-sum", &postgres, &["--seconds", "2", "--pause-ms", "1"]);
-    within("нагрузка пошла", || bench.lines() > 20);
-    postgres.sql("UPDATE bench_accounts SET balance = balance + 1 WHERE id = 1");
-    let (_, history) = bench.summary();
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
-    assert!(kinds(&report).iter().all(|k| *k == "SumMismatch") && !kinds(&report).is_empty(), "{report}");
+    spoiled("pg-sum", "UPDATE bench_accounts SET balance = balance + 1 WHERE id = 1");
+}
+
+#[test]
+fn emptied_accounts_are_a_sum_mismatch_not_a_drop() {
+    spoiled("pg-no-accounts", "DELETE FROM bench_accounts");
 }
 
 #[test]

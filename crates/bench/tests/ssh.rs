@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{Bench, check, closed, free_port, signal, within};
+use common::{Bench, check, closed, free_port, red, signal, within};
 use lazarus_bench::check::FailuresFile;
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::Value;
@@ -216,8 +216,7 @@ fn rolled_back_memory_of_a_live_session_is_found() {
     let sshd = Sshd::start("rollback", Some(ROLLBACK));
     let (summary, history) = sshd.load("ssh-rollback", &["--seconds", "2", "--pause-ms", "100"]).summary();
     assert_eq!(closed(&summary), 0, "{summary}");
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
+    let report = red(&history);
     let violations = report["violations"].as_array().unwrap();
     for (key, value) in [(":1:v", "2"), (":2:vim", "w2."), (":3:v", "2")] {
         let found = |v: &Value| v["key"].as_str().unwrap().ends_with(key) && v["value"] == value;
