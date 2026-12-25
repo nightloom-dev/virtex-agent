@@ -4,7 +4,7 @@
 mod common;
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,9 @@ use virtax::{Client, Point, PointState, PortProtocol, Size, Target, UsesService}
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
 const HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
+/// Слова virtax 0.1.18 о 64-м слое (docs/architecture/virtax-0.1.18.md).
+const LAYERS: &str = "its capture as point {point} has not gone through yet, and is tried again: its memory on this \
+                      worker has 64 layers, as many as a region may have, and cannot be frozen once more";
 
 /// Окна по простою открывают только тесты окон: прочим они меняли бы E_last посреди проверки.
 fn settings() -> Settings {
@@ -73,8 +76,12 @@ struct Wrapped {
     slow_nodes: Arc<Mutex<Option<Duration>>>,
     /// Следующее чтение этой машины ждёт сигнала.
     holds: Holds,
-    /// Что кластер пишет в `Machine.waiting`.
+    /// Что кластер пишет в `Machine.waiting`, пока у машины есть неготовая точка; `{point}` — её id.
     waiting: Arc<Mutex<Option<String>>>,
+    /// Чтения машины не проходят.
+    unread: Arc<AtomicBool>,
+    /// О проваленных точках кластер не говорит: они просто не готовы.
+    silent: Arc<AtomicBool>,
 }
 
 #[tonic::async_trait]
@@ -87,11 +94,16 @@ impl Inside for Wrapped {
 #[tonic::async_trait]
 impl Cloud for Wrapped {
     async fn machine(&self, machine: &str) -> Result<Option<virtax::Machine>, Failure> {
+        if self.unread.load(Ordering::SeqCst) {
+            return Err(Failure::Retry("кластер недоступен".into()));
+        }
         let waiting = self.waiting.lock().unwrap().clone();
         if let Some(waiting) = waiting {
+            let points = self.real.points(machine).await?;
+            let stuck = points.iter().find(|point| point.state != PointState::Ready);
             let mut read = self.real.machine(machine).await?;
             if let Some(read) = &mut read {
-                read.waiting = Some(waiting);
+                read.waiting = stuck.map(|point| waiting.replace("{point}", point.id.as_ref()));
             }
             return Ok(read);
         }
@@ -118,7 +130,12 @@ impl Cloud for Wrapped {
             // Событие об остановке успевает прийти, пока машина не подготовлена.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.real.points(machine).await
+        let mut points = self.real.points(machine).await?;
+        if self.silent.load(Ordering::SeqCst) {
+            let failed = points.iter_mut().filter(|point| matches!(point.state, PointState::Failed { .. }));
+            failed.for_each(|point| point.state = PointState::Keeping);
+        }
+        Ok(points)
     }
 
     async fn capture(&self, machine: &str, mark: &Mark) -> Result<Point, Failure> {
@@ -211,8 +228,10 @@ struct Rig {
     releases: Arc<Mutex<Vec<Release>>>,
     /// Что агент «говорит» в `StatusAnswer.fault`.
     fault: Arc<Mutex<String>>,
-    /// `Release` до агента не доходит.
+    /// `Release` и `Promote` до агента не доходят.
     mute: Arc<AtomicBool>,
+    /// VMM умрёт сразу после ответа агента на `Release` этой эпохи.
+    dies: Arc<AtomicU64>,
     /// Что ушло из машины к моменту `Promote`.
     promotes: Promotes,
 }
@@ -244,10 +263,12 @@ async fn rig(settings: Settings) -> Rig {
         slow_nodes: Arc::default(),
         holds: Arc::default(),
         waiting: Arc::default(),
+        unread: Arc::default(),
+        silent: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
-    let (releases, fault, past, mute, promotes) = Default::default();
-    Rig { fake: Arc::new(fake), client, cloud, link, fleet, at: 0, past, releases, fault, mute, promotes }
+    let (releases, fault, past, mute, dies, promotes) = Default::default();
+    Rig { fake: Arc::new(fake), client, cloud, link, fleet, at: 0, past, releases, fault, mute, dies, promotes }
 }
 
 impl Rig {
@@ -287,6 +308,7 @@ impl Rig {
             journal: self.fleet.journal().clone(),
             fault: self.fault.clone(),
             mute: self.mute.clone(),
+            dies: self.dies.clone(),
             promotes: self.promotes.clone(),
         };
         tasks.spawn(async move {
@@ -415,14 +437,16 @@ struct Relay {
     journal: Arc<Journal>,
     fault: Arc<Mutex<String>>,
     mute: Arc<AtomicBool>,
+    dies: Arc<AtomicU64>,
     promotes: Promotes,
 }
 
 impl Relay {
     async fn forward(self, command: CtrlSaid) {
         let CtrlSaid { call, machine, method, request, .. } = command;
-        if method == ReleaseRequest::METHOD {
-            let epoch = ReleaseRequest::decode(request.as_slice()).unwrap().epoch;
+        let release = || ReleaseRequest::decode(request.as_slice()).unwrap().epoch;
+        let released = (method == ReleaseRequest::METHOD).then(release);
+        if let Some(epoch) = released {
             let points = self.cloud.points(&machine).await.unwrap_or_default();
             let ready = points.iter().any(|point| {
                 point.state == PointState::Ready && Mark::read(&point.labels).is_some_and(|mark| mark.epoch == epoch)
@@ -438,10 +462,16 @@ impl Relay {
             self.promotes.lock().unwrap().push((machine.clone(), sent));
         }
         let mut answered = Answered { call, ..Default::default() };
-        let asked = match method == ReleaseRequest::METHOD && self.mute.load(Ordering::SeqCst) {
-            true => Err(Status::unavailable("Release придержан")),
+        let held = (released.is_some() || method == PromoteRequest::METHOD) && self.mute.load(Ordering::SeqCst);
+        let asked = match held {
+            true => Err(Status::unavailable("вызов придержан")),
             false => self.cloud.call(&machine, &method, request).await,
         };
+        if asked.is_ok() && released == Some(self.dies.load(Ordering::SeqCst)) {
+            // Ответ уже в пути, а кластер о смерти ещё не говорит.
+            self.cloud.deaf.store(true, Ordering::SeqCst);
+            self.fake.kill_vmm(&machine).expect("VMM убит");
+        }
         match asked {
             Ok(answer) => answered.answer = answer,
             Err(status) => (answered.code, answered.error) = (status.code() as u32, status.message().to_owned()),
@@ -1008,6 +1038,14 @@ impl Rig {
         .expect("старые диски удалены");
     }
 
+    /// Перезагрузка воркера быстрее `dead_after`: о ней говорит только новый `boot_id` машин.
+    fn reboot(&self, worker: &str) {
+        self.fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+        self.fake.kill_worker(worker);
+        self.fake.return_worker(worker);
+        self.fake.set_delays(Delays::default());
+    }
+
     /// Ещё треть секунды машина остаётся защищённой тем же поколением.
     async fn no_second_failover(&self) {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1127,12 +1165,8 @@ async fn killed_vmm_and_reboot_on_a_live_worker_are_failed_over_too() {
     rig.dirty(&hosts[1], &second, "again").await;
     let epoch = rig.released(&unit).await.epoch;
     let old = rig.record(&second).await;
-    // Перезагрузка быстрее `dead_after`: о ней говорит только новый boot_id.
     let boot = rig.status(&second).await.boot_id;
-    rig.fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
-    rig.fake.kill_worker(WORKERS[1]);
-    rig.fake.return_worker(WORKERS[1]);
-    rig.fake.set_delays(Delays::default());
+    rig.reboot(WORKERS[1]);
     tokio::time::timeout(WITHIN, async {
         while rig.status(&second).await.boot_id == boot {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1381,12 +1415,22 @@ struct Seen {
     opened_us: u64,
     closed_us: u64,
     epochs: usize,
+    /// Закрыто подъёмом машины, а не новой базовой точкой.
+    raised: bool,
 }
 
-/// Окна журнала с проверкой порядка: пары одного вида, внутри эпох нет, первая после окна — новая базовая.
+/// Окна журнала с проверкой порядка: пары одного вида, внутри эпох нет, первая после окна — новая базовая, а после отказа
+/// окно закрыто сразу за `PROMOTED` и той же точкой.
 fn windows(log: &[Event]) -> Vec<Seen> {
     let (mut seen, mut open, mut epochs, mut base_due) = (Vec::<Seen>::new(), None, 0, None);
+    let mut promoted = None;
     for event in log {
+        let raised = match &event.what {
+            Some(What::Failover(step)) => (step.step() == Step::Promoted).then_some(step.epoch),
+            Some(What::Alarm(_)) => promoted,
+            _ => None,
+        };
+        let promoted = std::mem::replace(&mut promoted, raised);
         match &event.what {
             Some(What::WindowOpened(opened)) => {
                 assert!(open.is_none(), "окно открыто дважды: {event:?}");
@@ -1396,10 +1440,11 @@ fn windows(log: &[Event]) -> Vec<Seen> {
             Some(What::WindowClosed(closed)) => {
                 let (opened, opened_us) = open.take().expect("закрыто неоткрытое окно");
                 assert_eq!(closed.kind, opened.kind, "{event:?}");
-                assert!(closed.base_epoch > opened.base_epoch, "{closed:?}");
-                base_due = Some(closed.base_epoch);
+                let raised = promoted == Some(closed.base_epoch);
+                assert!(raised || closed.base_epoch > opened.base_epoch, "{closed:?}");
+                base_due = (!raised).then_some(closed.base_epoch);
                 let (kind, reason, closed_us) = (opened.kind(), opened.reason(), event.time_us);
-                seen.push(Seen { kind, reason, opened_us, closed_us, epochs });
+                seen.push(Seen { kind, reason, opened_us, closed_us, epochs, raised });
                 epochs = 0;
             }
             Some(What::Epoch(done)) => {
@@ -1437,6 +1482,61 @@ impl Rig {
             }
         }
     }
+
+    /// Ждёт, пока `Status` машины не станет таким.
+    async fn becomes(&self, such: impl Fn(&Unit) -> bool) -> Unit {
+        let waited = tokio::time::timeout(WITHIN, async {
+            while !such(&self.unit()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        waited.await.unwrap_or_else(|_| panic!("не дождались: {:?}", self.unit()));
+        self.unit()
+    }
+
+    /// Эпохи точек машины, которые есть в кластере.
+    async fn marked(&self, machine: &str) -> Vec<u64> {
+        let points = self.cloud.points(machine).await.expect("точки");
+        let mut epochs: Vec<_> = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|m| m.epoch).collect();
+        epochs.sort_unstable();
+        epochs
+    }
+
+    /// Поколение [`pairs`] и окно, которое само не кончится: точки удалены, а снимок новой базовой висит.
+    async fn stuck_window(&mut self, host: &Host) -> WindowOpened {
+        let Unit { unit, machine, .. } = self.unit();
+        self.dirty(host, &machine, "first").await;
+        let epoch = self.released(&unit).await.epoch + 1;
+        // Висеть должен снимок окна, а не этой эпохи.
+        self.mute.store(true, Ordering::SeqCst);
+        self.dirty(host, &machine, "second").await;
+        self.becomes(|unit| unit.epoch == epoch).await;
+        *self.cloud.hangs.lock().unwrap() = Some(machine.clone());
+        self.mute.store(false, Ordering::SeqCst);
+        let opened = self.told(opened).await;
+        self.points_settle(&machine, usize::from(opened.base_epoch > 0)).await;
+        opened
+    }
+}
+
+fn alarm(what: What) -> Option<Alarm> {
+    match what {
+        What::Alarm(alarm) => Some(alarm),
+        _ => None,
+    }
+}
+
+fn opened(what: What) -> Option<WindowOpened> {
+    match what {
+        What::WindowOpened(opened) => Some(opened),
+        _ => None,
+    }
+}
+
+/// Поколения по две эпохи, полное — каждое `full_every`-е окно.
+fn pairs(full_every: u32) -> machine::Settings {
+    let merge = Duration::from_millis(30);
+    machine::Settings { generation: 2, full_every, merge, idle: Duration::MAX, ..Default::default() }
 }
 
 fn closed_windows(unit: &Unit) -> u64 {
@@ -1545,6 +1645,7 @@ async fn point_that_does_not_get_ready_opens_a_window_and_then_passes() {
         ..Default::default()
     };
     let (mut rig, machine, host) = brisk_guarded(late).await;
+    *rig.cloud.waiting.lock().unwrap() = Some(LAYERS.into());
     let packets = rig.load(&host, &machine, |unit| closed_windows(unit) >= 1).await;
     assert_eq!(rig.fake.sent(&machine), packets);
     let seen = windows(&rig.past);
@@ -1570,6 +1671,38 @@ fn overdue(log: &[Event]) -> usize {
     points.len()
 }
 
+/// Пул закрыт дольше двух сроков (SPEC §4.6): окна нет, точки целы, и та же эпоха выходит, когда он вернулся.
+#[tokio::test]
+async fn closed_pool_costs_no_point_and_the_same_epoch_passes_later() {
+    let ready = Duration::from_millis(300);
+    let soon = machine::Settings { ready, idle: Duration::MAX, ..Default::default() };
+    let (mut rig, machine, host) = brisk_guarded(soon).await;
+    rig.dirty(&host, &machine, "before").await;
+    rig.released(&machine).await;
+    // На занятой машине за этот срок могла не успеть и точка обычной эпохи.
+    let (before, late) = (rig.unit(), overdue(&rig.past));
+    rig.fake.stop_pool();
+    rig.cloud.unread.store(true, Ordering::SeqCst);
+    rig.dirty(&host, &machine, "held").await;
+    // Не прочитана и машина: и об этом говорит тревога, а читать пробуют снова.
+    let unread = rig.told(alarm).await;
+    assert!(unread.raised && unread.text.contains("не готова за 300ms: кластер недоступен"), "{unread:?}");
+    rig.cloud.unread.store(false, Ordering::SeqCst);
+    let unnamed = rig.told(alarm).await;
+    assert!(unnamed.raised && unnamed.text.contains("кластер не говорит почему"), "{unnamed:?}");
+    tokio::time::sleep(ready * 5 / 2).await;
+    let now = rig.unit();
+    assert_eq!((now.state(), now.epoch, &now.point), (State::Protected, before.epoch, &before.point));
+    assert_eq!((now.alarm, now.counters.expect("счётчики").windows), (unnamed.text, 0));
+    assert_eq!(rig.marked(&machine).await, [1, 2, 3]);
+
+    rig.fake.start_pool();
+    let done = rig.released(&machine).await;
+    assert_eq!((done.epoch, done.chain), (3, 2));
+    assert_eq!(rig.fake.sent(&machine), ["before", "held"]);
+    assert_eq!((overdue(&rig.past) - late, rig.unit().alarm), (1, String::new()));
+}
+
 #[tokio::test]
 async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name() {
     let soon = machine::Settings {
@@ -1581,18 +1714,13 @@ async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name
     let (mut rig, machine, host) = brisk_guarded(soon).await;
     rig.fake.stop_pool();
     rig.dirty(&host, &machine, "p").await;
-    let opened = rig.told(|what| match what {
-        What::WindowOpened(opened) => Some(opened),
-        _ => None,
-    });
-    assert_eq!(opened.await.kind(), WindowKind::Generation);
-    let alarm = rig.told(|what| match what {
-        What::Alarm(alarm) => Some(alarm),
-        _ => None,
-    });
-    assert!(alarm.await.text.contains("полной компактификацией"));
+    // О слоях кластер говорит только со второго срока: машину читают на каждом.
+    rig.told(alarm).await;
+    *rig.cloud.waiting.lock().unwrap() = Some(LAYERS.into());
+    assert_eq!(rig.told(opened).await.kind(), WindowKind::Generation);
+    while !rig.told(alarm).await.text.contains("полной компактификацией") {}
     assert_eq!(overdue(&rig.past), 2);
-    let unit = rig.unit();
+    let unit = rig.becomes(|unit| unit.epoch == 0).await;
     assert!(unit.counters.as_ref().expect("счётчики").points_failed >= 2, "{unit:?}");
     assert_eq!((unit.epoch, unit.point.as_str()), (0, ""));
     assert_eq!((unit.state(), unit.window.map(|window| window.kind())), (State::Compacting, Some(WindowKind::Full)));
@@ -1634,11 +1762,7 @@ async fn window_of_two(rig: &mut Rig, host: &Host, machine: &str) -> WindowOpene
         rig.dirty(host, machine, &format!("p{n}")).await;
         rig.released(machine).await;
     }
-    rig.told(|what| match what {
-        What::WindowOpened(opened) => Some(opened),
-        _ => None,
-    })
-    .await
+    rig.told(opened).await
 }
 
 fn two() -> machine::Settings {
@@ -1654,14 +1778,11 @@ async fn generation_window_removes_all_points_but_the_base_and_later_ones() {
     let boot_id = rig.status(&machine).await.boot_id;
     rig.cloud.capture(&machine, &Mark { term: 1, epoch: 1000, boot_id }).await.expect("точка");
     let base = window_of_two(&mut rig, &host, &machine).await.base_epoch;
-    assert_eq!(rig.unit().epoch, base);
     rig.points_settle(&machine, 2).await;
+    assert_eq!((rig.unit().epoch, rig.unit().chain), (base, 0));
     // Удалять больше нечего, а новая базовая ещё не снята: выдержка на слияние.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let points = rig.cloud.points(&machine).await.expect("точки");
-    let mut left: Vec<_> = points.iter().filter_map(|point| Mark::read(&point.labels)).map(|m| m.epoch).collect();
-    left.sort_unstable();
-    assert_eq!(left, [base, 1000]);
+    assert_eq!(rig.marked(&machine).await, [base, 1000]);
     assert!(rig.unit().window.is_some());
 }
 
@@ -1686,13 +1807,131 @@ async fn what_the_cluster_says_about_the_point_is_an_alarm_until_it_is_ready() {
     // Ответ Capture мог ещё не дойти.
     tokio::time::sleep(Duration::from_millis(100)).await;
     rig.inject(CloudEvent::Machine { machine: machine.clone() }).await;
-    let alarm = |what| match what {
-        What::Alarm(alarm) => Some(alarm),
-        _ => None,
-    };
     assert_eq!(rig.told(alarm).await, Alarm { text: why.clone(), raised: true });
     rig.fake.start_pool();
     assert_eq!(rig.told(alarm).await, Alarm { text: why, raised: false });
+}
+
+/// [`served`], которая уже выпустила `p0`: запись машины, хосты и порт.
+async fn served_once(machine: machine::Settings) -> (Rig, virtax::Machine, [Option<Host>; 2], String) {
+    let mut rig = rig(brisk(machine)).await;
+    let (unit, hosts, port) = served(&mut rig).await;
+    rig.dirty(hosts[0].as_ref().expect("хост"), &unit, "p0").await;
+    rig.released(&unit).await;
+    let old = rig.record(&unit).await;
+    (rig, old, hosts, port)
+}
+
+impl Rig {
+    /// Машину `old` поднимают из точки этой эпохи. `Promote` придержан: до него целы все три её точки.
+    async fn raised_without_a_loss(&mut self, old: &virtax::Machine, port: &str, epoch: u64, written: &[&str]) {
+        let unit = old.id.to_string();
+        self.step(2, Step::Running).await;
+        assert_eq!(self.marked(&unit).await, [1, 2, 3]);
+        self.mute.store(false, Ordering::SeqCst);
+        self.state(&unit, State::Protected).await;
+        let new = self.moved(old, port, 2, epoch, WORKERS[1]).await;
+        assert_eq!(self.fake.written(&new), written);
+    }
+}
+
+/// Отказ в окне поколения (SPEC §4.4): откат к его базовой точке. Всё, что было до неё, цело, само поколение потеряно.
+#[tokio::test]
+async fn machine_lost_in_a_generation_window_is_raised_from_the_base_point() {
+    let (mut rig, old, hosts, port) = served_once(pairs(12)).await;
+    let (unit, host) = (old.id.to_string(), hosts[0].as_ref().expect("хост"));
+    rig.dirty(host, &unit, "p1").await;
+    rig.released(&unit).await;
+    let base = rig.epoch(&unit).await;
+    let opened = rig.stuck_window(host).await;
+    assert_eq!((opened.kind(), opened.base_epoch), (WindowKind::Generation, base.epoch));
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.failed_over(&unit).await;
+    let new = rig.moved(&old, &port, 2, base.epoch, WORKERS[1]).await;
+    assert_eq!(rig.fake.written(&new), ["p0", "p1"]);
+    let seen = windows(&rig.past);
+    let seen: Vec<_> = seen.iter().map(|window| (window.kind, window.raised)).collect();
+    assert_eq!(seen, [(WindowKind::Generation, false), (WindowKind::Generation, true)]);
+}
+
+/// Отказ в полном окне: поднимать не из чего. Окно закрывает новая защита — и той машины, что уже поднял failover.
+#[tokio::test]
+async fn machine_lost_in_a_full_window_fails_and_the_next_protection_closes_it() {
+    let mut rig = rig(brisk(pairs(1))).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.failed_over(&unit).await;
+    let machine = rig.unit().machine;
+    let host = hosts[1].as_ref().expect("хост");
+    let opened = rig.stuck_window(host).await;
+    assert_eq!((opened.kind(), opened.base_epoch), (WindowKind::Full, 0));
+    // После такого отказа машина работает, и её можно защитить снова.
+    rig.reboot(WORKERS[1]);
+    rig.dirty(host, &machine, "lost").await;
+    rig.state(&unit, State::Failed).await;
+    let lost = rig.unit();
+    assert!(lost.alarm.contains("окно нечем закрыть") && lost.window.is_some(), "{lost:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((rig.machines().await, rig.steps(3)), (vec![machine.clone()], vec![]));
+    assert!(windows(&rig.past).is_empty());
+
+    *rig.cloud.hangs.lock().unwrap() = None;
+    rig.fleet.protect(&machine, WORKERS[0]);
+    rig.state(&unit, State::Protected).await;
+    let now = rig.unit();
+    assert_eq!((now.machine, now.window, now.alarm), (machine, None, String::new()));
+    rig.epoch(&unit).await;
+    let seen = windows(&rig.past);
+    assert_eq!((seen.len(), seen[0].kind, seen[0].raised), (1, WindowKind::Full, false));
+}
+
+/// VMM умер сразу после последнего `Release` поколения, и окно открылось у машины, которой уже нет (ADR-0005).
+#[tokio::test]
+async fn vmm_killed_right_before_the_window_costs_no_point() {
+    for (full_every, kind) in [(12, WindowKind::Generation), (1, WindowKind::Full)] {
+        let (mut rig, old, hosts, port) = served_once(pairs(full_every)).await;
+        let (unit, host) = (old.id.to_string(), hosts[0].as_ref().expect("хост"));
+        rig.dies.store(3, Ordering::SeqCst);
+        rig.dirty(host, &unit, "p1").await;
+        assert_eq!(rig.told(opened).await.kind(), kind);
+        // Агента спрашивают снова и снова.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = rig.unit();
+        assert_eq!((now.window.is_some(), now.epoch, now.chain), (true, 3, 2));
+        assert_eq!(rig.marked(&unit).await, [1, 2, 3]);
+
+        rig.mute.store(true, Ordering::SeqCst);
+        rig.cloud.deaf.store(false, Ordering::SeqCst);
+        rig.inject(CloudEvent::Machine { machine: unit }).await;
+        rig.raised_without_a_loss(&old, &port, 3, &["p0", "p1"]).await;
+        let seen = windows(&rig.past);
+        assert_eq!((seen.len(), seen[0].kind, seen[0].raised), (1, kind, true));
+    }
+}
+
+/// Машина перезагрузилась во время снимка: точки не будет никогда, кластер об этом молчит, нового вывода нет.
+#[tokio::test]
+async fn machine_rebooted_during_capture_is_raised_from_the_last_point() {
+    let ready = Duration::from_millis(300);
+    let soon = machine::Settings { ready, idle: Duration::MAX, ..Default::default() };
+    let (mut rig, old, hosts, port) = served_once(soon).await;
+    let unit = old.id.to_string();
+    rig.cloud.silent.store(true, Ordering::SeqCst);
+    rig.mute.store(true, Ordering::SeqCst);
+    rig.fake.stop_pool();
+    rig.dirty(hosts[0].as_ref().expect("хост"), &unit, "held").await;
+    tokio::time::timeout(WITHIN, async {
+        while rig.marked(&unit).await != [1, 2, 3] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Capture принят");
+    rig.reboot(WORKERS[0]);
+    rig.fake.start_pool();
+    assert_eq!(rig.state(&unit, State::Fencing).await, "машина перезагрузилась: другой boot_id");
+    rig.raised_without_a_loss(&old, &port, 2, &["p0"]).await;
+    assert_eq!(rig.unit().counters.expect("счётчики").windows, 0);
 }
 
 impl Rig {
@@ -1811,17 +2050,19 @@ async fn label_set_after_the_verdict_does_not_stop_the_failover() {
 
 #[tokio::test]
 async fn window_open_when_protection_ends_is_closed() {
-    let (mut rig, machine, host) = brisk_guarded(two()).await;
-    let opened = window_of_two(&mut rig, &host, &machine).await;
-    rig.switch_off(&machine).await;
-    rig.stop(&machine).await;
-    let closed = rig.told(|what| match what {
-        What::WindowClosed(closed) => Some(closed),
-        _ => None,
-    });
-    let closed = closed.await;
-    assert_eq!((closed.kind, closed.base_epoch), (opened.kind, opened.base_epoch));
-    rig.ended(&machine).await;
+    for full_every in [12, 1] {
+        let (mut rig, machine, host) = brisk_guarded(pairs(full_every)).await;
+        let opened = rig.stuck_window(&host).await;
+        rig.switch_off(&machine).await;
+        rig.stop(&machine).await;
+        let closed = rig.told(|what| match what {
+            What::WindowClosed(closed) => Some(closed),
+            _ => None,
+        });
+        let closed = closed.await;
+        assert_eq!((closed.kind, closed.base_epoch), (opened.kind, opened.base_epoch));
+        rig.ended(&machine).await;
+    }
 }
 
 /// Новый контроллер: события о метке он не видел, а `--label` стёр и `lazarus.standby`.

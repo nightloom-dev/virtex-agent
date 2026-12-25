@@ -22,6 +22,8 @@ const BOOT_ID: &str = "lazarus.boot_id";
 pub(crate) const STANDBY: &str = "lazarus.standby";
 /// Метка, которой человек кончает защиту машины (ADR-0021).
 const PROTECT: (&str, &str) = ("lazarus.protect", "off");
+/// Слова `Machine.waiting` о пределе слоёв памяти: ничего другого virtax об этой причине не говорит.
+pub(crate) const LAYERS: &str = "layers, as many as a region may have";
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.
 const QUEUED: usize = 64;
 
