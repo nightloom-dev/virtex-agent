@@ -130,7 +130,8 @@ message WindowOpened {         // записано до удаления пер�
   WindowReason reason = 2;
   uint64 base_epoch = 3;       // куда откатит отказ; 0 — некуда
 }
-message WindowClosed { WindowKind kind = 1; uint64 base_epoch = 2; }   // новая базовая точка подтверждена
+// Новая базовая точка подтверждена, машину подняли из точки (сразу после STEP_PROMOTED) или защиту сняли.
+message WindowClosed { WindowKind kind = 1; uint64 base_epoch = 2; }
 message FailoverStep {
   enum Step {
     STEP_UNSPECIFIED = 0;
