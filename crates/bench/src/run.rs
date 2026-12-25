@@ -112,7 +112,7 @@ impl History {
 }
 
 pub fn client(client: u32, group: Group) -> Client {
-    Client { client, group, acked: 0, closed: None, changed: None, longest_us: 0, latencies: vec![] }
+    Client { client, group, acked: 0, closed: None, opened_us: None, changed: None, longest_us: 0, latencies: vec![] }
 }
 
 /// Ждёт конца прогона и ещё `grace`.

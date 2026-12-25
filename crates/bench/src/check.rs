@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{Op, Outcome, Record};
-use crate::summary::{Moment, UPTIME_BACK};
+use crate::summary::{Client, UPTIME_BACK};
 
 const NEVER: i64 = i64::MAX;
 const ALWAYS: i64 = i64::MIN;
@@ -193,20 +193,21 @@ impl Failures<'_> {
         (inside, suspects.contains(&Class::Unclear) && !suspects.contains(&Class::Outside))
     }
 
-    /// Нарушение «сессия клиента стала другой» в ответе, полученном в `changed.at_us`. Откат к базовой точке возвращает ту же
-    /// оболочку той же загрузки и объясняет только uptime назад — с мига прежнего ответа. Другие PID и boot_id сравниваются с
-    /// тем, что клиент видел с начала сессии.
-    pub fn changed(&self, history: &[Record], client: u32, changed: &Moment) -> Violation {
-        let mine = || history.iter().filter(|r| r.client == client && !matches!(r.op, Op::Closed(_)));
-        // Вызов операции, на которую пришёл этот ответ; прежний ответ — последний из операций до неё.
+    /// Нарушение «сессия клиента стала другой»; `None` — не становилась. Откат к базовой точке возвращает ту же оболочку той
+    /// же загрузки и объясняет только uptime назад — с мига прежнего ответа. Других PID и boot_id он не даёт никогда: сессии,
+    /// которой в точке нет, он рвёт соединение.
+    pub fn changed(&self, history: &[Record], client: &Client) -> Option<Violation> {
+        let changed = client.changed.as_ref()?;
+        let mine = || history.iter().filter(|r| r.client == client.client && !matches!(r.op, Op::Closed(_)));
+        // Вызов операции, на которую пришёл этот ответ; прежний ответ — последний из операций до неё, а если их не было,
+        // то ответ при открытии.
         let asked = mine().map(|r| r.call_us).filter(|t| *t <= changed.at_us).max().unwrap_or(changed.at_us);
         let before = mine().filter(|r| r.call_us < asked && r.outcome == Outcome::Ok);
-        let alive = before.filter_map(|r| r.return_us).max().unwrap_or(asked);
-        let first = mine().map(|r| r.call_us).min().unwrap_or(ALWAYS);
-        let since = if changed.why == UPTIME_BACK { alive } else { first };
+        let alive = before.filter_map(|r| r.return_us).max().or(client.opened_us).unwrap_or(asked);
+        let since = if changed.why == UPTIME_BACK { alive } else { ALWAYS };
         let (in_window, unclear) = self.judge(alive, changed.at_us, since);
-        let found = violation(Kind::Changed, &format!("клиент {client}"), &changed.why);
-        Violation { in_window, unclear: unclear && !in_window, ..found }
+        let found = violation(Kind::Changed, &format!("клиент {}", client.client), &changed.why);
+        Some(Violation { in_window, unclear: unclear && !in_window, ..found })
     }
 }
 

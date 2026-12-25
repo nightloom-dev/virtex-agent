@@ -418,7 +418,10 @@ pub async fn run(args: Args) -> Result<()> {
         let key = format!("b{:x}:{client}:{}", load.history.start_us, if vim { "vim" } else { "v" });
         let mut me = run::client(client, group);
         match in_time(load.open(group != Group::NoKeepalive, vim)).await {
-            Ok((link, life)) => connected.push(Session { me, link, key, vim, life, checked: false }),
+            Ok((link, life)) => {
+                me.opened_us = life.is_some().then(|| load.history.now());
+                connected.push(Session { me, link, key, vim, life, checked: false });
+            }
             Err(why) => {
                 load.history.close(&mut me, why)?;
                 failed.push(me);

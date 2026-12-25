@@ -313,7 +313,7 @@ fn another_shell_in_a_live_session_is_not_the_same() {
         let records = records(history);
         for client in summary["clients"].as_array().unwrap() {
             if client["client"] == 2 {
-                assert!(client["changed"].is_null(), "{summary}");
+                assert!(client["changed"].is_null() && client["opened_us"].is_null(), "{summary}");
                 continue;
             }
             assert_eq!(client["changed"]["why"], "другой PID", "{summary}");
@@ -321,6 +321,9 @@ fn another_shell_in_a_live_session_is_not_the_same() {
             let mine = records.iter().filter(|r| r.client == client["client"]);
             let times: Vec<i64> = mine.filter_map(|r| r.return_us).collect();
             assert!((times[0]..=times[times.len() - 1] + 1_000_000).contains(&at), "{summary}");
+            // Ответ при открытии — раньше первой операции: сессии начинают шагать, когда открыты все.
+            let first = records.iter().find(|r| r.client == client["client"]).unwrap().call_us;
+            assert!(client["opened_us"].as_i64().is_some_and(|t| (0..=first).contains(&t)), "{summary}");
         }
     };
     // Четвёртая команда — посреди прогона.
