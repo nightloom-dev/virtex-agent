@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contracts::lazarus::event::What;
-use contracts::lazarus::failover_step;
 use contracts::lazarus::{self as proto, ReleaseRequest, SealRequest, StatusAnswer, StatusRequest};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -68,8 +67,8 @@ struct Armed {
 /// Чем кончилась задача.
 enum Done {
     Prepared(Result<Armed, Status>),
-    /// Годен ли новый резервный воркер; первым — машина, на которую писали метку.
-    Standby(String, String, Reply, Result<(), Status>),
+    /// Годен ли проверяемый резервный воркер; первым — машина, которую читали и помечали.
+    Standby(String, Result<(), Status>),
     /// `Status` после `PointReady` этой эпохи.
     Checked(u64, StatusAnswer),
     Event(Event),
@@ -79,8 +78,10 @@ enum Done {
     Machine(String, Option<Box<virtax::Machine>>),
     Polled(Option<StatusAnswer>),
     Restored(Box<Raised>),
-    /// Точки старых машин удалены.
-    Cleaned,
+    /// Точки и диски этих старых машин удалены.
+    Cleaned(Vec<String>),
+    /// Защиту кончили до решения о failover: почему.
+    Unprotected(&'static str),
 }
 
 /// Этапы текущей эпохи: когда начаты и сколько заняли.
@@ -129,8 +130,8 @@ struct Runner {
     inbox: mpsc::UnboundedReceiver<Input>,
     /// Неразобранные вызовы `Protect` в порядке прихода: ждут конца подготовки или проверки предыдущего.
     waiting: VecDeque<(String, Reply)>,
-    /// Новый резервный воркер сейчас проверяется.
-    checking: bool,
+    /// `Protect`, который сейчас проверяется. Здесь, а не в задаче: оборванная задача не должна уронить ответ.
+    checking: Option<(String, Reply)>,
     /// Счётчик потерь агента на прошлом ответе `Status`.
     dropped: u32,
     place: Arc<Mutex<Place>>,
@@ -141,7 +142,7 @@ struct Runner {
     alarms: Alarms,
     /// Идущий failover.
     failover: Option<Arc<Recovery>>,
-    /// Машины прошлых поколений и их диски: удаляются вместе с точками.
+    /// Машины прошлых поколений и их диски, пока не удалены вместе с точками.
     old: Vec<(String, Vec<DiskId>)>,
     term: u64,
     /// `None` — ещё не подготовлена.
@@ -151,6 +152,8 @@ struct Runner {
     /// Вид окна, открытого в журнале: закрывают тем же.
     opened: Option<proto::WindowKind>,
     polling: bool,
+    /// Почему защиту пора кончить (ADR-0021).
+    ended: Option<&'static str>,
 }
 
 pub(crate) async fn run(
@@ -171,7 +174,7 @@ pub(crate) async fn run(
         standby: standby.clone(),
         inbox,
         waiting: reply.map(|reply| (standby, reply)).into_iter().collect(),
-        checking: false,
+        checking: None,
         dropped: 0,
         place,
         machine,
@@ -186,10 +189,11 @@ pub(crate) async fn run(
         trace: Trace::default(),
         opened: None,
         polling: false,
+        ended: None,
     };
     runner.changed(proto::State::Unspecified, "protect");
     // Halted-автомат событий не принимает: работа окончена, вызовы в пути обрываются.
-    while runner.machine.state() != State::Failed {
+    while runner.machine.state() != State::Failed && runner.ended.is_none() {
         let deadline = runner.machine.deadline().map(|at| runner.began + at);
         tokio::select! {
             input = runner.inbox.recv() => match input {
@@ -206,6 +210,26 @@ pub(crate) async fn run(
                 runner.apply(Event::Tick, "");
             }
             _ = poll.tick() => runner.poll(),
+        }
+    }
+    if let Some(why) = runner.ended {
+        runner.retire(why).await;
+    }
+}
+
+/// Удаляет все точки этих машин и названные диски, повторяя, пока не выйдет.
+pub(crate) async fn discard(common: &Common, machines: &[(String, Vec<DiskId>)]) {
+    for (machine, disks) in machines {
+        let removing = || async {
+            remove_all(common, machine, None, u64::MAX).await?;
+            for disk in disks {
+                within(common.settings.cloud_timeout, common.cloud.failover().remove_disk(disk.as_ref())).await?;
+            }
+            Ok::<_, Failure>(())
+        };
+        while let Err(why) = removing().await {
+            tracing::warn!(machine, ?why, "точки и диски не удалены");
+            tokio::time::sleep(common.settings.machine.retry).await;
         }
     }
 }
@@ -261,7 +285,8 @@ impl Runner {
             Done::Checked(..) | Done::Captured(..) | Done::Machine(..) | Done::Restored(_) if past => {}
             Done::Machine(id, _) if id != self.id => {}
             Done::Polled(_) if past => self.polling = false,
-            Done::Cleaned => {}
+            Done::Cleaned(gone) => self.old.retain(|(id, _)| !gone.contains(id)),
+            Done::Unprotected(why) => self.ended = Some(why),
             Done::Restored(raised) => self.restored(*raised),
             // Выпустить что-то после перезагрузки без контроллера может решить только оператор.
             Done::Prepared(Ok(armed)) if armed.rebooted && self.waiting.is_empty() => {
@@ -289,8 +314,8 @@ impl Runner {
                 self.stand_by();
             }
             Done::Prepared(Err(refusal)) => self.refuse(&refusal),
-            Done::Standby(id, standby, reply, fit) => {
-                self.checking = false;
+            Done::Standby(id, fit) => {
+                let Some((standby, reply)) = self.checking.take() else { return };
                 // Пока проверяли, начался failover: куда поднимать, уже решено. Прошёл — метка на прежней машине.
                 if self.failing_over() || id != self.id {
                     self.waiting.push_front((standby, reply));
@@ -299,6 +324,10 @@ impl Runner {
                         self.standby = standby;
                         self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
                         self.check_standby();
+                    }
+                    // Отказ мог быть из-за метки: тогда кончаем защиту.
+                    if fit.is_err() {
+                        self.look();
                     }
                     // Спросивший мог уйти.
                     let _ = reply.try_send(fit);
@@ -317,8 +346,13 @@ impl Runner {
                 self.points(vec![*point]);
             }
             Done::Points(points) => self.points(points),
-            // Мы машину не останавливали и не удаляли: остановленная или пропавшая потеряна.
-            Done::Machine(_, None) => self.apply(Event::NodeDead, "записи о машине нет"),
+            // Во время failover это решает его первый шаг: после решения защиту уже не кончить (ADR-0021).
+            Done::Machine(_, now) if !self.failing_over() && cloud::unprotected(now.as_deref()).is_some() => {
+                self.ended = cloud::unprotected(now.as_deref());
+            }
+            // Пропажа во время failover — наших рук дело.
+            Done::Machine(_, None) => {}
+            // Мы машину не останавливали: остановленная потеряна.
             Done::Machine(_, Some(now)) if now.phase == Phase::Stopped => {
                 let why = format!("машина остановилась на {}", self.worker);
                 self.apply(Event::NodeDead, &why);
@@ -399,26 +433,54 @@ impl Runner {
             alarms: self.alarms.clone(),
             memo: Default::default(),
         });
-        failover.tell(&self.common, failover_step::Step::Verdict);
         self.failover = Some(failover);
     }
 
     /// Удаляет все точки и диски старых машин: новая базовая подтверждена, поднимать из них больше нечего.
     fn clean(&mut self) {
-        for (old, disks) in std::mem::take(&mut self.old) {
-            let common = self.common.clone();
-            self.reread("старые точки и диски не удалены", move || {
-                let (common, old, disks) = (common.clone(), old.clone(), disks.clone());
-                async move {
-                    for point in common.cloud.points(&old).await? {
-                        common.cloud.remove_point(point.id.as_ref()).await?;
-                    }
-                    for disk in disks {
-                        common.cloud.failover().remove_disk(disk.as_ref()).await?;
-                    }
-                    Ok(Done::Cleaned)
-                }
-            });
+        // Из `self.old` они уходят только удалёнными: конец защиты обрывает эту задачу и доделывает сам.
+        let old = self.old.clone();
+        if old.is_empty() {
+            return;
+        }
+        let common = self.common.clone();
+        self.spawn(async move {
+            discard(&common, &old).await;
+            Done::Cleaned(old.into_iter().map(|(id, _)| id).collect())
+        });
+    }
+
+    /// Защита окончена (ADR-0021): точки удаляются, открытое окно закрывается, из `Status` машина пропадает. Агенту
+    /// ничего не говорим: вывод остаётся запертым.
+    async fn retire(mut self, why: &'static str) {
+        // Сначала оборвать вызовы в пути: запоздавший `Capture` оставил бы точку.
+        self.jobs.shutdown().await;
+        let mut gone = std::mem::take(&mut self.old);
+        gone.push((self.id.clone(), Vec::new()));
+        discard(&self.common, &gone).await;
+        // Приём закрыт до записи в журнал, чтобы новый `Protect` начал заново.
+        self.inbox.close();
+        if let Some(kind) = self.opened.take() {
+            let base_epoch = self.machine.e_last().map_or(0, |(epoch, _)| epoch);
+            self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
+        }
+        self.alarms.clear();
+        let (from, to) = (self.state(), proto::State::Unspecified);
+        tracing::info!(unit = self.unit, machine = self.id, ?from, why, "защита окончена");
+        self.tell(What::State(proto::StateChanged { from: from.into(), to: to.into(), why: why.to_owned() }));
+        self.common.journal.forget(&self.unit);
+        self.turn_away(&Status::failed_precondition(format!("защита окончена: {why}")));
+    }
+
+    /// Отвечает отказом всем ждущим `Protect`; приём уже закрыт.
+    fn turn_away(&mut self, refusal: &Status) {
+        while let Ok(input) = self.inbox.try_recv() {
+            if let Input::Protect { standby, reply } = input {
+                self.waiting.push_back((standby, reply));
+            }
+        }
+        for (_, reply) in self.checking.take().into_iter().chain(self.waiting.drain(..)) {
+            let _ = reply.try_send(Err(refusal.clone()));
         }
     }
 
@@ -438,36 +500,33 @@ impl Runner {
             let text = format!("защита не начата: {}", refusal.message());
             self.tell(What::Alarm(proto::Alarm { text, raised: true }));
         }
-        while let Ok(input) = self.inbox.try_recv() {
-            if let Input::Protect { standby, reply } = input {
-                self.waiting.push_back((standby, reply));
-            }
-        }
-        for (_, reply) in self.waiting.drain(..) {
-            let _ = reply.try_send(Err(refusal.clone()));
-        }
+        self.turn_away(refusal);
     }
 
     /// Разбирает ждущие `Protect` подготовленной машины по одному: действует последний пришедший. Новый резервный
     /// воркер должен быть в кластере.
     fn stand_by(&mut self) {
-        while self.boot_id.is_some() && !self.checking {
+        while self.boot_id.is_some() && self.checking.is_none() {
             let Some((standby, reply)) = self.waiting.pop_front() else { return };
-            if standby == self.standby {
-                let _ = reply.try_send(Ok(()));
-                continue;
-            }
+            let same = standby == self.standby;
             // Прошлому поколению выпускать нечего, а поднимают уже на выбранном (ADR-0006).
             if self.failing_over() {
                 let refusal = Status::failed_precondition("идёт failover: резервный воркер уже не сменить");
-                let _ = reply.try_send(Err(refusal));
+                let _ = reply.try_send(if same { Ok(()) } else { Err(refusal) });
                 continue;
             }
-            self.checking = true;
+            self.checking = Some((standby.clone(), reply));
             let (common, id) = (self.common.clone(), self.id.clone());
             self.spawn(async move {
                 let limit = common.settings.cloud_timeout;
                 let marked = async {
+                    // О метке события может и не быть: повтор Protect читает запись сам (ADR-0021).
+                    if let Some(why) = cloud::unprotected(common.cloud.machine(&id).await?.as_ref()) {
+                        return Err(Failure::Refused(why.to_owned()));
+                    }
+                    if same {
+                        return Ok(());
+                    }
                     known_worker(&*common.cloud, &standby).await?;
                     common.cloud.set_standby(&id, &standby).await
                 };
@@ -475,7 +534,7 @@ impl Runner {
                     Failure::Refused(why) => Status::failed_precondition(why),
                     Failure::Retry(why) => Status::unavailable(format!("резервный воркер не записан: {why}")),
                 });
-                Done::Standby(id, standby, reply, fit)
+                Done::Standby(id, fit)
             });
         }
     }
@@ -786,7 +845,8 @@ impl Runner {
 /// Шаг failover; отказ — `Failed`, повторит автомат.
 async fn recover(common: &Common, failover: &Recovery, action: Action) -> Done {
     let done = if matches!(action, Action::Fence { .. }) {
-        failover.fence(common).await.map(|()| Done::Event(Event::Fenced))
+        let fenced = |off: Option<_>| off.map_or(Done::Event(Event::Fenced), Done::Unprotected);
+        failover.fence(common).await.map(fenced)
     } else {
         failover.restore(common).await.map(|raised| Done::Restored(Box::new(raised)))
     };
@@ -900,6 +960,9 @@ async fn attempt(common: &Common, id: &str, standby: &str) -> Result<Option<Arme
     let refused = |why: String| Err(Failure::Refused(why));
     let cloud = &common.cloud;
     let Some(machine) = cloud.machine(id).await? else { return Ok(None) };
+    if let Some(why) = cloud::unprotected(Some(&machine)) {
+        return refused(format!("{why}: защита этой машины окончена"));
+    }
     if machine.shape.kind != virtax::Kind::Oci {
         return refused("машина не oci: агенту в ней не жить".to_owned());
     }

@@ -47,6 +47,8 @@ pub struct Raise<'a> {
 pub trait Failover: Send + Sync {
     /// Пишет на точку `E_last` метку решения. Решение с большим `term` назад не переписывается.
     async fn decide(&self, point: &str, term: u64) -> Result<(), Failure>;
+    /// Поколение решения, записанного на точке; нет точки или решения — `None`.
+    async fn decision(&self, point: &str) -> Result<Option<u64>, Failure>;
     /// Просит остановить машину силой и не ждёт: на мёртвом воркере фаза так и останется `running`.
     async fn stop(&self, machine: &str) -> Result<(), Failure>;
     /// Пока живой воркер машину не остановил — `Retry`. Диски остаются.
@@ -87,6 +89,10 @@ impl Failover for Virtax {
         let update = self.client.point(point).update();
         labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await?;
         Ok(())
+    }
+
+    async fn decision(&self, point: &str) -> Result<Option<u64>, Failure> {
+        Ok(found(self.client.point(point).get().await)?.and_then(|now| decided(&now.labels)))
     }
 
     async fn stop(&self, machine: &str) -> Result<(), Failure> {

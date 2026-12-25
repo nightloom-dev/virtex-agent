@@ -12,7 +12,7 @@ use tonic::{Code, Status};
 use virtax::{DiskId, Phase, PublicPort};
 
 use crate::alarms::{Alarms, Cause};
-use crate::cloud::{Failure, STANDBY};
+use crate::cloud::{self, Failure, STANDBY};
 use crate::failover::{Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
 use crate::unit::within;
@@ -92,21 +92,6 @@ impl Recovery {
         }
     }
 
-    /// Запись старой машины, прочитанная до решения. Общий шаг всех причин failover: проверке, не остановили ли машину
-    /// намеренно (ADR-0021), место здесь. Читается один раз: после переводов и удаления портов у машины уже нет.
-    async fn lost(&self, common: &Common) -> Result<Record, Failure> {
-        if let Some(record) = lock(&self.memo).record.clone() {
-            return Ok(record);
-        }
-        let limit = common.settings.cloud_timeout;
-        let machine = within(limit, common.cloud.machine(&self.old)).await?;
-        let disks = machine.iter().flat_map(|now| now.shape.blocks().map(|block| block.disk.clone())).collect();
-        let ports = within(limit, common.cloud.failover().ports(&self.old)).await?;
-        let record = Record { disks, ports };
-        lock(&self.memo).record = Some(record.clone());
-        Ok(record)
-    }
-
     /// Уводит порты на стоянку, если она есть. Не вышло — тревога и дальше: потерять соединения лучше, чем машину.
     async fn park(&self, common: &Common, ports: &[PublicPort]) {
         if ports.is_empty() {
@@ -129,23 +114,43 @@ impl Recovery {
         }
     }
 
-    /// Решение, `Stop`, порты на стоянку, `Remove`.
-    pub(crate) async fn fence(&self, common: &Common) -> Result<(), Failure> {
+    /// Решение, `Stop`, порты на стоянку, `Remove`. `Some` — защиту кончили раньше решения, и ничего из этого не сделано:
+    /// это общая проверка всех причин failover (ADR-0021). Запись старой машины помнится с решения: после переводов и
+    /// удаления портов у машины уже нет.
+    pub(crate) async fn fence(&self, common: &Common) -> Result<Option<&'static str>, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
-        let record = self.lost(common).await?;
+        let known = lock(&self.memo).record.clone();
+        let record = match known {
+            Some(record) => record,
+            None => {
+                let machine = within(limit, common.cloud.machine(&self.old)).await?;
+                // Решение этого поколения могло записаться, а ответ потеряться.
+                if let Some(why) = cloud::unprotected(machine.as_ref())
+                    && within(limit, cloud.decision(&self.point)).await? < Some(self.term)
+                {
+                    return Ok(Some(why));
+                }
+                let disks = machine.iter().flat_map(|now| now.shape.blocks().map(|block| block.disk.clone())).collect();
+                let ports = within(limit, cloud.ports(&self.old)).await?;
+                Record { disks, ports }
+            }
+        };
+        self.tell(common, Step::Verdict);
         within(limit, cloud.decide(&self.point, self.term)).await?;
+        lock(&self.memo).record = Some(record.clone());
         within(limit, cloud.stop(&self.old)).await?;
         self.park(common, &record.ports).await;
         within(limit, cloud.remove(&self.old)).await?;
         self.tell(common, Step::Fenced);
-        Ok(())
+        Ok(None)
     }
 
     /// Диски, машина, порты, агент, `Promote`. Поднятая машина, потерянная до конца, тоже результат: что с ней делать,
     /// решает автомат.
     pub(crate) async fn restore(&self, common: &Common) -> Result<Raised, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
-        let record = self.lost(common).await?;
+        let record = lock(&self.memo).record.clone();
+        let record = record.ok_or_else(|| Failure::Refused("подъём без решения о failover".to_owned()))?;
         let copies: BTreeMap<_, _> = within(limit, cloud.copy_disks(&self.point, self.term)).await?;
         self.tell(common, Step::Disks);
         let marks = [(STANDBY, self.standby.as_str()), (UNIT, self.unit.as_str())];

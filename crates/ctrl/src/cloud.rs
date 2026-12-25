@@ -20,12 +20,21 @@ const EPOCH: &str = "lazarus.epoch";
 const BOOT_ID: &str = "lazarus.boot_id";
 /// Метка защищаемой машины: по ней новый запуск находит, что защищать и где поднимать.
 pub(crate) const STANDBY: &str = "lazarus.standby";
+/// Метка, которой человек кончает защиту машины (ADR-0021).
+const PROTECT: (&str, &str) = ("lazarus.protect", "off");
 /// События, которые получатель ещё не забрал; дальше поток ждёт его.
 const QUEUED: usize = 64;
 
 /// Поколение контроллера с метки машины; без неё — первое.
 pub(crate) fn term(labels: &BTreeMap<String, String>) -> u64 {
     labels.get(TERM).and_then(|term| term.parse().ok()).unwrap_or(1)
+}
+
+/// Почему защита машины окончена, судя по её записи; `None` — не окончена. Решения о failover сильнее (ADR-0021).
+pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
+    let Some(machine) = record else { return Some("записи о машине нет: удалил человек") };
+    let (label, off) = PROTECT;
+    machine.labels.get(label).is_some_and(|value| value == off).then_some("метка lazarus.protect=off")
 }
 
 /// Почему действие не вышло.
@@ -97,7 +106,7 @@ pub trait Cloud: Inside {
     async fn remove_point(&self, point: &str) -> Result<(), Failure>;
     /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
     async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
-    /// Машины под защитой: те, что помечены [`Cloud::set_standby`].
+    /// Машины под защитой, помеченные [`Cloud::set_standby`], и те, где защиту кончил человек (ADR-0021).
     async fn protected(&self) -> Result<Vec<Machine>, Failure>;
     /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются.
     async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure>;
@@ -187,7 +196,7 @@ impl Cloud for Virtax {
 
     async fn protected(&self) -> Result<Vec<Machine>, Failure> {
         let mut machines = self.client.machines().list().await?;
-        machines.retain(|machine| machine.labels.contains_key(STANDBY));
+        machines.retain(|machine| machine.labels.contains_key(STANDBY) || unprotected(Some(machine)).is_some());
         Ok(machines)
     }
 

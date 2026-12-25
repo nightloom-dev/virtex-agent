@@ -114,6 +114,11 @@ impl Journal {
         (unit.epoch, unit.chain, unit.point) = (0, 0, String::new());
     }
 
+    /// Защиту сняли: машины в `Status` больше нет, события о ней остаются.
+    pub(crate) fn forget(&self, id: &str) {
+        lock(&self.inner).units.remove(id);
+    }
+
     /// То, о чём событий нет. Машину, которой в журнале нет, не заводит.
     pub(crate) fn update(&self, id: &str, change: impl FnOnce(&mut Unit, &mut Counters)) {
         if let Some(unit) = lock(&self.inner).units.get_mut(id) {
