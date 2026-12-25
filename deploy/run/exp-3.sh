@@ -67,7 +67,7 @@ point() {
     seal_held || die "Seal перед снимком: в очереди пусто или агент не ответил: $(<"$VX_ERROR")"
     within "$AGENT_WAIT_S" "очередь в /proc машины" queue
     capture "$MACHINE" "$EXP3_READY_TIMEOUT"
-    [[ $CAPTURE_STATE == ready ]] || die "точка не готова ($CAPTURE_STATE): $CAPTURE_ERROR"
+    [[ $CAPTURE_STATE == ready ]] || die "Capture кончился как $CAPTURE_STATE. $CAPTURE_ERROR"
     silent "без Release, когда точка готова" || return 0
     say "- Эпоха $GUARD_EPOCH запечатана, удержано пакетов: $HELD, в очереди ядра: $QUEUED. Точка готова за \
 $READY_MS мс, ответа у клиента нет."

@@ -241,7 +241,7 @@ capture_late() {
     elif [[ $why == *"$1"*layers* ]]; then
         CAPTURE_STATE=not-ready CAPTURE_ERROR="не готова за $2 с: $why"
     else
-        CAPTURE_ERROR=${cut:-"не готова за $2 с, а слоёв этой точки причиной virtax не назвал${why:+; waiting: $why}"}
+        CAPTURE_ERROR=${cut:-"не готова за $2 с, а слоёв этой точки причиной virtax не назвал"}${why:+; waiting: $why}
     fi
 }
 
