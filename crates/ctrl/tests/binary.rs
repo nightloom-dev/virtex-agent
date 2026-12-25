@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{Heartbeat, HostSaid, ProtectRequest, State, Unit, UnitsRequest};
 use contracts::{CTRL_NAME, CTRL_PORT};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
@@ -139,9 +141,13 @@ fn ctrl(environment: &[(&str, String)]) -> Process {
 }
 
 async fn connect(process: &Process, ca: &str) -> Channel {
+    connect_to(process, ca, CTRL_PORT).await
+}
+
+async fn connect_to(process: &Process, ca: &str, port: u16) -> Channel {
     let trust = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)).domain_name(CTRL_NAME);
     let endpoint =
-        Channel::from_shared(format!("https://127.0.0.1:{CTRL_PORT}")).expect("адрес").tls_config(trust).expect("TLS");
+        Channel::from_shared(format!("https://127.0.0.1:{port}")).expect("адрес").tls_config(trust).expect("TLS");
     let until = Instant::now() + WITHIN;
     loop {
         match endpoint.connect().await {
@@ -157,6 +163,61 @@ async fn attach(channel: &Channel, token: &str) -> Option<Code> {
     let heartbeat = Heartbeat { worker: "worker-1".into(), sequence: 1 };
     let said = tokio_stream::iter([HostSaid { said: Some(Said::Heartbeat(heartbeat)) }]);
     LinkClient::new(channel.clone()).attach(signed(said, token)).await.err().map(|e| e.code())
+}
+
+/// Посредник до контроллера на свободном порту. С поднятым флагом не читает и не пишет, но соединение держит: так
+/// выглядит хост, замерший без FIN и RST.
+async fn relay(frozen: Arc<AtomicBool>) -> (u16, JoinSet<()>) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("порт");
+    let port = listener.local_addr().expect("адрес").port();
+    let mut serving = JoinSet::new();
+    serving.spawn(async move {
+        let (host, _) = listener.accept().await.expect("соединение");
+        let ctrl = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, CTRL_PORT)).await.expect("контроллер");
+        let (host, ctrl) = (host.into_split(), ctrl.into_split());
+        let pump = async |mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf| {
+            let mut bytes = [0; 4096];
+            loop {
+                let read = from.read(&mut bytes).await.unwrap_or_default();
+                if frozen.load(Ordering::SeqCst) || read == 0 {
+                    break;
+                }
+                if to.write_all(&bytes[..read]).await.is_err() {
+                    break;
+                }
+            }
+            // Половины соединения не роняем: это закрыло бы его.
+            std::future::pending::<()>().await;
+        };
+        tokio::join!(pump(host.0, ctrl.1), pump(ctrl.0, host.1));
+    });
+    (port, serving)
+}
+
+async fn linked(channel: &Channel) -> bool {
+    let asked = signed(UnitsRequest::default(), OPERATOR);
+    let answer = OperatorClient::new(channel.clone()).status(asked).await.expect("Status").into_inner();
+    answer.workers.iter().find(|worker| worker.name == "worker-1").expect("воркер").linked
+}
+
+/// Хост с открытым потоком замирает: контроллер замечает это пингами HTTP/2.
+// Поломка: в `main.rs` нет обеих строк `http2_keepalive`. Проверено: без них поток замершего хоста открыт и через 10 с.
+async fn frozen_host_loses_its_stream(channel: &Channel, process: &Process, ca: &str) {
+    let frozen = Arc::new(AtomicBool::new(false));
+    let (port, _relay) = relay(frozen.clone()).await;
+    let through = connect_to(process, ca, port).await;
+    let (say, said) = mpsc::channel(1);
+    let request = signed(ReceiverStream::new(said), HOST);
+    let _commands = LinkClient::new(through).attach(request).await.expect("поток хоста");
+    assert!(linked(channel).await);
+    frozen.store(true, Ordering::SeqCst);
+    // Ждём не дольше 10 с: без срока ответа на пинг (20 с по умолчанию) тоже красно.
+    let until = Instant::now() + Duration::from_secs(10);
+    while linked(channel).await {
+        assert!(Instant::now() < until, "поток замершего хоста открыт: {}", process.said());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(say);
 }
 
 async fn status(channel: &Channel) -> Vec<Unit> {
@@ -235,6 +296,7 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
         assert_eq!(refused.code(), Code::Unauthenticated);
     }
     assert!(status(&channel).await.is_empty());
+    frozen_host_loses_its_stream(&channel, &first, &ca).await;
     // Второй `Protect` меняет резервный воркер: после перезапуска действует он.
     for standby in [STANDBY, "worker-1"] {
         let protect = ProtectRequest { machine: id.clone(), standby: standby.into() };

@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,7 @@ use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_ctrl::failover::Failover;
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::journal::Journal;
-use lazarus_ctrl::link::{Inside, Link};
+use lazarus_ctrl::link::{Inside, Link, LinkEvent};
 use lazarus_ctrl::machine;
 use lazarus_ctrl::operator::Operator;
 use lazarus_fake_virtax::{Delays, Fake, Reach, WORKERS};
@@ -41,6 +42,9 @@ use virtax::{Client, Point, PointState, PortProtocol, Size, Target, UsesService}
 const WITHIN: Duration = Duration::from_secs(20);
 const HOUR: Duration = Duration::from_secs(3600);
 const HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
+/// Срок heartbeat у воркера, чьё молчание тест не проверяет: сам `Link` считает 300 мс, и занятая машина роняла бы в
+/// `SUSPECT` посторонние тесты. Пропажу короче этого разводке не отдаём.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// Слова virtax 0.1.18 о 64-м слое (docs/architecture/virtax-0.1.18.md).
 const LAYERS: &str = "its capture as point {point} has not gone through yet, and is tried again: its memory on this \
                       worker has 64 layers, as many as a region may have, and cannot be frozen once more";
@@ -82,6 +86,12 @@ struct Wrapped {
     unread: Arc<AtomicBool>,
     /// О проваленных точках кластер не говорит: они просто не готовы.
     silent: Arc<AtomicBool>,
+    /// Эту точку кластер называет проваленной.
+    failed: Arc<Mutex<Option<String>>>,
+    /// Воркеры, о чьём молчании разводка узнаёт сразу, без [`PATIENCE`].
+    sharp: Arc<Mutex<HashSet<String>>>,
+    /// Что о heartbeat отдано разводке: воркер и пропал ли он.
+    beats: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 #[tonic::async_trait]
@@ -134,6 +144,10 @@ impl Cloud for Wrapped {
         if self.silent.load(Ordering::SeqCst) {
             let failed = points.iter_mut().filter(|point| matches!(point.state, PointState::Failed { .. }));
             failed.for_each(|point| point.state = PointState::Keeping);
+        }
+        if let Some(failed) = self.failed.lock().unwrap().as_deref() {
+            let named = points.iter_mut().filter(|point| point.id.to_string() == failed);
+            named.for_each(|point| point.state = PointState::Failed { why: "пул полон".into() });
         }
         Ok(points)
     }
@@ -241,9 +255,50 @@ type Promotes = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
 fn fleet_of(cloud: &Wrapped, settings: Settings) -> (Link, Arc<Fleet>) {
     let (link, heard) = Link::new(Token::new("host").unwrap(), cloud.clone());
+    let heard = patient(link.clone(), heard, cloud.clone());
     let table = format!("{}={},{}={}", WORKERS[0], HOSTS[0], WORKERS[1], HOSTS[1]);
     let fleet = Fleet::start(Arc::new(cloud.clone()), link.clone(), heard, table, settings);
     (link, Arc::new(fleet))
+}
+
+/// Стоит между `Link` и разводкой: пропажу heartbeat отдаёт, когда молчание дошло до срока этого воркера, а вернувшийся
+/// раньше — ни пропажи, ни возврата.
+fn patient(
+    link: Link,
+    mut heard: mpsc::UnboundedReceiver<LinkEvent>,
+    cloud: Wrapped,
+) -> mpsc::UnboundedReceiver<LinkEvent> {
+    let (tell, told) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut waiting = HashSet::new();
+        let pass = |event: LinkEvent| {
+            let beat = match &event {
+                LinkEvent::HeartbeatLost { worker } => Some((worker.clone(), true)),
+                LinkEvent::HeartbeatBack { worker } => Some((worker.clone(), false)),
+                LinkEvent::Dirty { .. } => None,
+            };
+            cloud.beats.lock().unwrap().extend(beat);
+            // Получателя нет, когда защиту уронили.
+            let _ = tell.send(event);
+        };
+        loop {
+            tokio::select! {
+                event = heard.recv() => match event {
+                    Some(LinkEvent::HeartbeatLost { worker }) => drop(waiting.insert(worker)),
+                    Some(LinkEvent::HeartbeatBack { worker }) if waiting.remove(&worker) => {}
+                    Some(event) => pass(event),
+                    None => return,
+                },
+                () = tokio::time::sleep(Duration::from_millis(10)), if !waiting.is_empty() => {}
+            }
+            let sharp = cloud.sharp.lock().unwrap().clone();
+            let patience = |worker: &String| if sharp.contains(worker) { Duration::ZERO } else { PATIENCE };
+            for worker in waiting.extract_if(|worker| link.heard(worker).1 >= patience(worker)) {
+                pass(LinkEvent::HeartbeatLost { worker });
+            }
+        }
+    });
+    told
 }
 
 async fn rig(settings: Settings) -> Rig {
@@ -265,6 +320,9 @@ async fn rig(settings: Settings) -> Rig {
         waiting: Arc::default(),
         unread: Arc::default(),
         silent: Arc::default(),
+        failed: Arc::default(),
+        sharp: Arc::default(),
+        beats: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past, mute, dies, promotes) = Default::default();
@@ -318,6 +376,11 @@ impl Rig {
             }
         });
         Host { say, beat: beating, _tasks: tasks }
+    }
+
+    /// Тест про молчание этого воркера: пропажа heartbeat доходит через 300 мс, как в `Link`.
+    fn sharp(&self, n: usize) {
+        self.cloud.sharp.lock().unwrap().insert(WORKERS[n].into());
     }
 
     async fn quiet(&mut self) {
@@ -561,6 +624,7 @@ async fn lost_stream_suspects_then_goes_around_and_dead_node_fences() {
     let machine = rig.machine().await;
     let (host, stranger) = (rig.host(0).await, rig.host(1).await);
     rig.protected(&machine).await;
+    rig.sharp(0);
 
     // Чужой воркер о машине не говорит: принятый чужой boot_id увёл бы её в FENCING.
     let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id: "чужой".into() };
@@ -658,6 +722,7 @@ async fn heartbeat_lost_before_the_base_point_is_the_reason_of_suspect() {
     let mut rig = rig(settings()).await;
     let machine = rig.machine().await;
     let host = rig.host(0).await;
+    rig.sharp(0);
     host.beat.abort();
     // Heartbeat пропадает через 300 мс молчания.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -700,8 +765,18 @@ async fn reread_catches_up_with_events_that_passed_by() {
     rig.cloud.deaf.store(true, Ordering::SeqCst);
     rig.fake.set_delays(Delays { ready: Duration::from_millis(200), ..Delays::default() });
     rig.dirty(&host, &machine, "p").await;
-    // Точка давно готова, но сказать об этом некому.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Точка этой эпохи готова — вторая после базовой, — но сказать об этом некому.
+    tokio::time::timeout(WITHIN, async {
+        loop {
+            let points = rig.cloud.points(&machine).await.expect("точки");
+            if points.iter().filter(|point| point.state == PointState::Ready).count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("точка эпохи готова");
     rig.quiet().await;
     assert!(rig.fake.sent(&machine).is_empty());
     rig.inject(CloudEvent::Reread).await;
@@ -2267,4 +2342,178 @@ async fn name_and_labels_of_the_disk_survive_two_failovers() {
     assert_eq!(disk.labels["lazarus.term"], "3");
     let all = rig.client.disks().list().label("owner", "me").await.expect("диски");
     assert_eq!(all.iter().filter(|disk| !disk.frozen).count(), 1, "{all:?}");
+}
+
+/// Машины на разных воркерах, обе под защитой, с резервными друг у друга.
+async fn apart(rig: &mut Rig) -> ([String; 2], [Host; 2]) {
+    let machines =
+        [common::machine_on(&rig.client, WORKERS[0]).await, common::machine_on(&rig.client, WORKERS[1]).await];
+    let hosts = [rig.host(0).await, rig.host(1).await];
+    for (n, machine) in machines.iter().enumerate() {
+        rig.fleet.protect(machine, WORKERS[1 - n]);
+        rig.state(machine, State::Protected).await;
+        rig.epoch(machine).await;
+    }
+    (machines, hosts)
+}
+
+impl Rig {
+    /// Эта защита проводит эпоху и ни разу не выходила из `PROTECTED`.
+    async fn untouched(&mut self, machine: &str, host: &Host) {
+        self.dirty(host, machine, "p").await;
+        self.released(machine).await;
+        let left = self.past.iter().any(|event| {
+            let from_protected = matches!(&event.what, Some(What::State(change)) if change.from() == State::Protected);
+            event.unit == machine && from_protected
+        });
+        assert!(!left, "{:#?}", self.past);
+    }
+}
+
+// Поломка: весть об узле или heartbeat получают все машины — убраны сверка воркера и в `fleet::tell_worker`, и в
+// `Runner::heard` (каждой по отдельности хватает). Проверено: с такой правкой красные этот тест и следующий.
+#[tokio::test]
+async fn death_of_one_node_fences_only_its_machine() {
+    let mut rig = rig(settings()).await;
+    let ([first, second], hosts) = apart(&mut rig).await;
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+    assert_eq!(rig.state(&first, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
+    rig.untouched(&second, &hosts[1]).await;
+}
+
+#[tokio::test]
+async fn lost_heartbeat_of_one_worker_suspects_only_its_machine() {
+    let mut rig = rig(settings()).await;
+    let ([first, second], hosts) = apart(&mut rig).await;
+    rig.sharp(0);
+    hosts[0].beat.abort();
+    rig.state(&first, State::Suspect).await;
+    rig.untouched(&second, &hosts[1]).await;
+}
+
+// Поломка: `route_cloud` о смерти узла говорит только по событию — убран `tell_worker` в `follow_nodes`. Проверено:
+// с такой правкой тест красный.
+#[tokio::test]
+async fn dead_node_found_by_reading_the_nodes_again_fences_only_its_machine() {
+    let mut rig = rig(settings()).await;
+    let ([first, second], hosts) = apart(&mut rig).await;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    rig.fake.kill_worker(WORKERS[0]);
+    tokio::time::timeout(WITHIN, async {
+        while rig.cloud.nodes().await.expect("узлы").iter().all(|node| node.alive) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("узел мёртв");
+    rig.inject(CloudEvent::Nodes).await;
+    assert_eq!(rig.state(&first, State::Fencing).await, format!("узел {} мёртв", WORKERS[0]));
+    rig.cloud.deaf.store(false, Ordering::SeqCst);
+    rig.untouched(&second, &hosts[1]).await;
+}
+
+// Поломка: вернувшийся heartbeat не убирает воркера из `silent` (нет `remove` в `route_link`). Проверено: с такой
+// правкой защита после возврата уходит в `SUSPECT`, тест красный.
+#[tokio::test]
+async fn worker_whose_heartbeat_came_back_is_not_silent_for_a_new_protection() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.sharp(0);
+    host.beat.abort();
+    let told = |rig: &Rig, lost: bool| {
+        let beats = rig.cloud.beats.clone();
+        tokio::time::timeout(WITHIN, async move {
+            while !beats.lock().unwrap().contains(&(WORKERS[0].into(), lost)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    told(&rig, true).await.expect("пропажа");
+    drop(host);
+    let _host = rig.host(0).await;
+    told(&rig, false).await.expect("возврат");
+    // Дальше молчание не проверяется.
+    rig.cloud.sharp.lock().unwrap().clear();
+
+    rig.protected(&machine).await;
+    let suspected =
+        rig.past.iter().any(|event| matches!(&event.what, Some(What::State(change)) if change.to() == State::Suspect));
+    assert!(!suspected, "{:#?}", rig.past);
+}
+
+// Поломка: проваленную точку пишут на каждое слово о ней — убрана проверка `trace.failed` в `Runner::point_failed`.
+// Проверено: с такой правкой о точке два события, тест красный.
+#[tokio::test]
+async fn overdue_point_that_then_fails_is_told_once() {
+    let ready = Duration::from_millis(300);
+    let machine = machine::Settings { ready, idle: Duration::MAX, ..Default::default() };
+    let mut rig = rig(Settings { machine, ..settings() }).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.protected(&machine).await;
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    rig.dirty(&host, &machine, "p").await;
+    let overdue = loop {
+        if let Some(What::PointFailed(failed)) = rig.next().await.what {
+            break failed;
+        }
+    };
+    assert_eq!(overdue.why, "не готова за срок");
+
+    *rig.cloud.failed.lock().unwrap() = Some(overdue.point.clone());
+    rig.inject(CloudEvent::Reread).await;
+    // Проваленную точку автомат удаляет: слово кластера дошло.
+    tokio::time::timeout(WITHIN, async {
+        loop {
+            let points = rig.cloud.points(&machine).await.expect("точки");
+            if points.iter().all(|point| point.id.to_string() != overdue.point) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("проваленная удалена");
+
+    let journal = rig.fleet.journal().read(0);
+    let failures = journal.iter().filter_map(|event| match &event.what {
+        Some(What::PointFailed(failed)) => Some(failed.point.as_str()),
+        _ => None,
+    });
+    let failures: Vec<_> = failures.collect();
+    assert_eq!(failures.iter().filter(|point| **point == overdue.point).count(), 1, "{failures:?}");
+    // Снятая взамен тоже может не уложиться в срок: счётчик считает точки.
+    let distinct: HashSet<_> = failures.iter().collect();
+    assert_eq!(rig.unit().counters.expect("счётчики").points_failed, distinct.len() as u64);
+}
+
+// Поломка: событие узла посреди попытки завести стоянку забыто — в `Runner::done` `if again || past` заменено на
+// `if past`. Проверено: с такой правкой стоянки нет и тревога висит, тест красный.
+#[tokio::test]
+async fn node_event_during_the_parking_attempt_is_not_forgotten() {
+    // Пустой диск стоянки готов позже срока первой попытки, но раньше срока второй.
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(2), ..settings() }).await;
+    let unit = rig.machine().await;
+    let _host = rig.host(0).await;
+    published(&rig, &unit).await;
+    // Базовой точки нет: сама по себе стоянку второй раз никто не проверит.
+    rig.fake.set_delays(Delays { empty: Duration::from_secs(3), ready: HOUR, ..Delays::default() });
+    rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    // Первая попытка уже идёт.
+    rig.inject(CloudEvent::Nodes).await;
+    let alarm = loop {
+        if let Some(What::Alarm(alarm)) = rig.next().await.what {
+            break alarm;
+        }
+    };
+    assert!(alarm.raised && alarm.text.contains("стоянки нет"), "{alarm:?}");
+    rig.parked().await;
+    tokio::time::timeout(WITHIN, async {
+        while !rig.unit().alarm.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("тревога снята");
 }

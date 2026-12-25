@@ -4,10 +4,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use contracts::GuardCall;
+use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest};
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
 use lazarus_ctrl::failover::{Failover, Raise, decided};
+use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
+use prost::Message;
 use tokio::sync::mpsc::Receiver;
+use tonic::{Code, Status};
 use virtax::{
     Block, Bytes, Client, DiskId, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size, Target,
     UsesService,
@@ -513,4 +518,43 @@ async fn copy_takes_name_and_labels_from_the_old_disk() {
     // Старого диска уже нет — не ошибка.
     cloud.remove_disk(old["boot"].as_ref()).await.expect("старый диск");
     cloud.copy_disks(&point, 5, &old).await.expect("копии без старого диска");
+}
+
+/// Вызов агента запасным путём: `Inside/Call`.
+async fn ask<C: GuardCall>(cloud: &Virtax, machine: &str, request: C) -> Result<C::Answer, Status> {
+    let answer = cloud.call(machine, C::METHOD, request.encode_to_vec()).await?;
+    Ok(C::Answer::decode(answer.as_slice()).expect("ответ агента"))
+}
+
+// Поломки: в `Virtax::call` чужое имя сервиса; куски ответа не складываются в `bytes`; коды отказа агента сливаются в
+// один. Проверено всеми тремя правками. Подделка отвечает одним куском: склейку нескольких тест не видит.
+#[tokio::test]
+async fn agent_is_called_through_the_cluster_and_keeps_its_answer_and_codes() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    cloud.add_guest(&machine).await.expect("сервис");
+    let status = tokio::time::timeout(WITHIN, async {
+        loop {
+            match ask(&cloud, &machine, StatusRequest {}).await {
+                Ok(status) => break status,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("агент слушает");
+
+    let SealAnswer { held, boot_id, run } =
+        ask(&cloud, &machine, SealRequest { term: 2, epoch: 5 }).await.expect("Seal");
+    assert!(held == 0 && !boot_id.is_empty() && !run.is_empty(), "{held} {boot_id} {run}");
+    let now = ask(&cloud, &machine, StatusRequest {}).await.expect("Status");
+    assert_eq!(now, StatusAnswer { term: 2, sealed: 5, boot_id, ..status });
+
+    let old = ask(&cloud, &machine, SealRequest { term: 1, epoch: 6 }).await.expect_err("term позади");
+    assert_eq!(old.code(), Code::Aborted, "{old}");
+    let unsealed = ReleaseRequest { term: 2, epoch: 9, run };
+    let refused = ask(&cloud, &machine, unsealed).await.expect_err("эпоха не запечатана");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    let gone = ask(&cloud, "mch-none", StatusRequest {}).await.expect_err("нет машины");
+    assert_eq!(gone.code(), Code::NotFound, "{gone}");
 }
