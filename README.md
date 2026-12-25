@@ -92,7 +92,7 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
    | `LAZARUS_INGRESS_AT` | a second address of the control server, for the ingress node |
    | `LAZARUS_OUTSIDE_IF`, `LAZARUS_DNS` | the workers' uplink interface and a DNS server they can use |
    | `LAZARUS_NVME_*`, `LAZARUS_WORKER*_HOST_ID` | the shared pool; host ids come from `uuidgen` |
-   | `LAZARUS_POOL_SIZE` | `single` only: size of the pool file |
+   | `LAZARUS_POOL_SIZE` | `single` only: size of the pool file, for example `2TiB`; the file is sparse |
    | `LAZARUS_HOST_IMAGE`, `LAZARUS_GUEST_IMAGE`, `LAZARUS_DEMO_IMAGE` | names of the three images in your registry; every build needs a new tag |
    | `LAZARUS_CTRL_BIN` | the controller binary |
 
@@ -159,8 +159,11 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **The wall clock inside the machine.** virtax sets it again at every capture, so under load it may step several times a
   second. Seen in an emulated cluster. The monotonic clock is not touched: measure intervals with it.
 - **One controller and one ingress node.** Losing either is not survived in this version.
-- **Pool space.** In emulation every epoch took at least 64 MiB of the pool per disk and did not give it back while the
-  disk existed. Until this is measured on real hardware, plan the pool generously.
+- **Every epoch makes the disk's chain one layer longer**, and virtax 0.1.18 has no way to shorten it. virtax counts at
+  least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. An empty layer takes almost no real
+  disk, so declare the pool larger than the disk. A longer chain also makes each epoch slower: in an emulated cluster a
+  point took twice as long to become ready at 1,200 layers. A planned move to a short disk is designed (ADR-0023) and not
+  written yet.
 - **Root inside the machine is trusted.** It can remove the rule that holds the packets.
 
 ## In this repository
