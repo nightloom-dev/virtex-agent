@@ -270,6 +270,15 @@ fn with_last() -> Machine {
     m
 }
 
+/// Она же, потерянная и поднятая из этой `E_last` поколением `TERM + 1`.
+fn raised() -> Machine {
+    let mut m = with_last();
+    m.handle(ms(0), Event::NodeDead);
+    m.handle(ms(0), Event::Fenced);
+    m.handle(ms(0), restored());
+    m
+}
+
 #[test]
 fn failover_takes_a_new_term_and_hears_nothing_about_the_old_machine() {
     let mut m = with_last();
@@ -306,10 +315,7 @@ fn failover_takes_a_new_term_and_hears_nothing_about_the_old_machine() {
 
 #[test]
 fn until_the_new_base_point_a_loss_raises_from_the_same_e_last() {
-    let mut m = with_last();
-    m.handle(ms(0), Event::NodeDead);
-    m.handle(ms(0), Event::Fenced);
-    m.handle(ms(0), restored());
+    let mut m = raised();
     assert_eq!(m.handle(ms(0), Event::NodeDead), [fence(TERM + 2, 2, "p2")]);
     m.handle(ms(0), Event::Fenced);
     m.handle(ms(0), restored());
@@ -405,19 +411,45 @@ fn last_epoch_of_generation(more: Settings) -> Machine {
 fn compact(keep: Option<&str>, upto: u64) -> Action {
     Action::Compact { keep: keep.map(point), upto }
 }
+fn probe(upto: u64) -> Action {
+    Action::Probe { upto }
+}
+fn probed(upto: u64) -> Event {
+    Event::Probed { upto, boot_id: boot() }
+}
+fn explain(name: &str) -> Action {
+    Action::Explain { point: point(name) }
+}
+fn explained(name: &str, layers: bool) -> Event {
+    Event::Explained { point: point(name), layers }
+}
+
+/// Машина в открытом окне ответила, и точки удалены.
+fn emptied(m: &mut Machine, at: u64, upto: u64) {
+    assert!(matches!(m.handle(ms(at), probed(upto))[..], [Action::Compact { .. }]));
+    assert_eq!(m.handle(ms(at), Event::Compacted { epoch: upto }), []);
+}
+
+/// Точка `name` эпохи `epoch` снята в `at` и за срок не готова из-за слоёв.
+fn out_of_layers(m: &mut Machine, at: u64, epoch: u64, name: &str) {
+    m.handle(ms(at), sealed(epoch, 1));
+    m.handle(ms(at), Event::Captured { epoch, point: point(name) });
+    assert_eq!(m.deadline(), Some(ms(at + 10_000)));
+    assert_eq!(m.handle(ms(at + 10_000), Event::Tick), [explain(name)]);
+    assert_eq!(m.handle(ms(at + 10_000), explained(name, true)), [probe(epoch)]);
+}
 
 #[test]
 fn generation_window_runs_its_steps_in_order_and_releases_only_after_the_new_base() {
     let mut m = last_epoch_of_generation(settings());
     assert_eq!((m.compaction(), m.chain()), (None, 2));
-    // Release последней эпохи подтверждён — окно.
-    assert_eq!(
-        m.handle(ms(0), Event::Released { epoch: 3 }),
-        [Action::RemovePoint(point("p2")), compact(Some("base"), 3)]
-    );
+    // Release последней эпохи подтверждён — окно. Пока машина не ответила, целы все точки, и прошлая тоже.
+    assert_eq!(m.handle(ms(0), Event::Released { epoch: 3 }), [probe(3)]);
     assert_eq!(m.compaction(), Some(Compaction { kind: Kind::Generation, reason: Reason::Epochs }));
+    assert_eq!((m.state(), m.e_last(), m.chain()), (State::Compacting, Some((3, &point("p3"))), 2));
+    assert_eq!(m.handle(ms(0), probed(3)), [compact(Some("base"), 3)]);
     // E_last отступила к базовой: остальное удаляется.
-    assert_eq!((m.state(), m.e_last()), (State::Compacting, Some((1, &point("base")))));
+    assert_eq!((m.state(), m.e_last(), m.chain()), (State::Compacting, Some((1, &point("base"))), 0));
     assert_eq!(m.handle(ms(5), dirty()), []);
     assert_eq!(m.deadline(), None, "пока точки не удалены, ждать нечего");
     assert_eq!(m.handle(ms(10), Event::Compacted { epoch: 3 }), []);
@@ -436,6 +468,7 @@ fn generation_window_runs_its_steps_in_order_and_releases_only_after_the_new_bas
 fn window_waits_for_the_heartbeat() {
     let mut m = last_epoch_of_generation(settings());
     m.handle(ms(0), Event::Released { epoch: 3 });
+    m.handle(ms(0), probed(3));
     assert_eq!(m.handle(ms(0), Event::HeartbeatLost), []);
     assert_eq!(m.state(), State::Suspect);
     assert_eq!(m.handle(ms(10), Event::Compacted { epoch: 3 }), []);
@@ -452,17 +485,52 @@ fn window_waits_for_the_heartbeat() {
 fn point_overdue_opens_a_window_and_the_second_one_makes_it_full() {
     let mut m = protected();
     open_epoch(&mut m, 0, 2);
-    m.handle(ms(20), sealed(2, 1));
-    m.handle(ms(20), Event::Captured { epoch: 2, point: point("stuck") });
-    assert_eq!(m.deadline(), Some(ms(10_020)));
-    assert_eq!(m.handle(ms(10_020), Event::Tick), [compact(Some("base"), 2)]);
+    out_of_layers(&mut m, 20, 2, "stuck");
     assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Generation));
-    m.handle(ms(10_020), Event::Compacted { epoch: 2 });
+    emptied(&mut m, 10_020, 2);
     assert_eq!(m.handle(ms(12_020), Event::Tick), [seal(3)]);
-    m.handle(ms(12_020), sealed(3, 1));
-    m.handle(ms(12_020), Event::Captured { epoch: 3, point: point("again") });
-    assert_eq!(m.handle(ms(22_020), Event::Tick), [compact(None, 3)]);
-    assert_eq!((m.compaction().map(|window| window.kind), m.e_last()), (Some(Kind::Full), None));
+    out_of_layers(&mut m, 12_020, 3, "again");
+    // Базовая цела, пока машина не ответит и в ставшем полным окне.
+    assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Full));
+    assert_eq!(m.e_last(), Some((1, &point("base"))));
+    assert_eq!(m.handle(ms(22_020), probed(3)), [compact(None, 3)]);
+    assert_eq!(m.e_last(), None);
+}
+
+/// Пул закрыт: на каждом сроке причину спрашивают заново, точек не трогают и ждут ту же.
+#[test]
+fn overdue_point_with_another_reason_is_only_waited_for() {
+    let mut m = waiting_capture();
+    m.handle(ms(0), Event::Captured { epoch: 2, point: point("slow") });
+    for at in [10_000, 20_000, 30_000] {
+        assert_eq!(m.deadline(), Some(ms(at)));
+        assert_eq!(m.handle(ms(at), Event::Tick), [explain("slow")]);
+        assert_eq!(m.deadline(), None, "ответа ещё нет");
+        assert_eq!(m.handle(ms(at), explained("other", true)), [], "опоздавший ответ о другой точке");
+        assert_eq!(m.handle(ms(at), explained("slow", false)), []);
+        assert_eq!((m.state(), m.compaction()), (State::Protected, None));
+        assert_eq!(m.e_last(), Some((1, &point("base"))));
+    }
+    assert_eq!(m.handle(ms(30_001), explained("slow", true)), [], "ответ на прошлый вопрос");
+    assert_eq!(m.handle(ms(30_001), ready(2, "slow")), [Action::Status { epoch: 2 }]);
+    assert_eq!(m.handle(ms(30_001), status(2)), [release(2)]);
+}
+
+/// Машину не прочитали — спросить снова; в тишине окно не открыть, и после неё причину спрашивают заново.
+#[test]
+fn reason_of_an_overdue_point_is_asked_until_it_is_known() {
+    let mut m = waiting_capture();
+    m.handle(ms(0), Event::Captured { epoch: 2, point: point("slow") });
+    m.handle(ms(10_000), Event::Tick);
+    assert_eq!(m.handle(ms(10_000), Event::Failed(explain("slow"))), []);
+    assert_eq!(m.handle(ms(10_100), Event::Tick), [explain("slow")]);
+    m.handle(ms(10_100), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(10_200), explained("slow", true)), []);
+    assert_eq!((m.compaction(), m.deadline()), (None, None));
+    assert_eq!(m.handle(ms(10_300), Event::HeartbeatBack), []);
+    assert_eq!(m.deadline(), Some(ms(10_200)), "срок отодвинут на длину тишины");
+    assert_eq!(m.handle(ms(10_300), Event::Tick), [explain("slow")]);
+    assert_eq!(m.handle(ms(10_300), explained("slow", true)), [probe(2)]);
 }
 
 /// Без базовой точки удалять нечего, а срок не крутит вхолостую.
@@ -474,6 +542,20 @@ fn overdue_base_point_of_a_new_protection_is_only_waited_for() {
     assert_eq!((m.deadline(), m.handle(ms(60_000), Event::Tick)), (None, vec![]));
 }
 
+/// После failover срок есть и у базовой точки, но окна нет: удалять нечего, а `E_last` старой машины трогать нельзя.
+#[test]
+fn overdue_base_point_after_a_failover_opens_no_window() {
+    let mut m = raised();
+    m.handle(ms(0), sealed(3, 0));
+    m.handle(ms(0), Event::Captured { epoch: 3, point: point("new") });
+    assert_eq!(m.handle(ms(10_000), Event::Tick), [explain("new")]);
+    assert_eq!(m.handle(ms(10_000), explained("new", true)), []);
+    assert_eq!((m.state(), m.compaction(), m.deadline()), (State::Arming, None, Some(ms(20_000))));
+    // Точки не будет никогда: машина перезагрузилась во время снимка.
+    let rebooted = Event::Dirty { boot_id: "boot-2".into() };
+    assert_eq!(m.handle(ms(20_000), rebooted), [fence(TERM + 2, 2, "p2")]);
+}
+
 #[test]
 fn idle_ends_the_generation_early_but_not_an_empty_one() {
     let mut m = based(Settings { idle_from: 1, ..Settings::default() });
@@ -482,7 +564,7 @@ fn idle_ends_the_generation_early_but_not_an_empty_one() {
     confirm(&mut m, 2, "p2");
     m.handle(ms(100), Event::Released { epoch: 2 });
     assert_eq!(m.deadline(), Some(ms(2100)));
-    assert_eq!(m.handle(ms(2100), Event::Tick), [compact(Some("base"), 2)]);
+    assert_eq!(m.handle(ms(2100), Event::Tick), [probe(2)]);
     assert_eq!(m.compaction(), Some(Compaction { kind: Kind::Generation, reason: Reason::Idle }));
 }
 
@@ -510,7 +592,7 @@ fn twelfth_window_of_forty_epoch_generations_is_full() {
         at += 100;
         let Some(window) = m.compaction() else { continue };
         seen.push((window.kind, std::mem::take(&mut epochs)));
-        m.handle(ms(at), Event::Compacted { epoch });
+        emptied(&mut m, at, epoch);
         at += 2000;
         epoch += 1;
         assert_eq!(m.handle(ms(at), Event::Tick), [seal(epoch)]);
@@ -535,7 +617,7 @@ fn every_full_every_window_drops_the_base_point() {
         confirm(&mut m, epoch, &format!("p{epoch}"));
         m.handle(ms(at), Event::Released { epoch });
         kinds.push(m.compaction().expect("окно").kind);
-        m.handle(ms(at), Event::Compacted { epoch });
+        emptied(&mut m, at, epoch);
         epoch += 1;
         assert_eq!(m.handle(ms(at + 2000), Event::Tick), [seal(epoch)]);
         close_window(&mut m, epoch);
@@ -548,14 +630,49 @@ fn every_full_every_window_drops_the_base_point() {
 fn machine_lost_in_a_window_goes_back_to_the_base_and_without_it_fails() {
     let mut m = last_epoch_of_generation(settings());
     m.handle(ms(0), Event::Released { epoch: 3 });
-    let fence = Action::Fence { term: TERM + 1, epoch: 1, point: point("base") };
-    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence]);
-    assert_eq!(m.compaction(), None);
+    emptied(&mut m, 0, 3);
+    let window = m.compaction();
+    assert!(window.is_some());
+    // Воркер замолчал раньше, чем его признали мёртвым: новой машины это не касается.
+    m.handle(ms(0), Event::HeartbeatLost);
+    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence(TERM + 1, 1, "base")]);
+    assert_eq!(m.handle(ms(0), Event::Fenced), [restore(TERM + 1, 1, "base")]);
+    // И поднятая потеряна: окно всё ещё открыто.
+    assert_eq!(m.handle(ms(0), Event::RestoredLost), [fence(TERM + 2, 1, "base")]);
+    m.handle(ms(0), Event::Fenced);
+    assert_eq!(m.compaction(), window);
+    assert_eq!(m.handle(ms(0), restored()), [Action::Seal { term: TERM + 2, epoch: 2 }]);
+    assert_eq!((m.state(), m.compaction(), m.generations()), (State::Arming, None, 0));
 
     let mut m = last_epoch_of_generation(Settings { full_every: 1, ..settings() });
     m.handle(ms(0), Event::Released { epoch: 3 });
+    emptied(&mut m, 0, 3);
+    let window = m.compaction();
     assert_eq!(m.handle(ms(0), Event::NodeDead), []);
-    assert_eq!(m.state(), State::Failed);
+    assert_eq!((m.state(), m.compaction()), (State::Failed, window), "окно закрыть нечем");
+}
+
+/// Машина умерла или перезагрузилась до открытия окна, а узнали об этом после: ни одной точки не удалено.
+#[test]
+fn window_removes_nothing_until_the_same_machine_answers() {
+    for full_every in [12, 1] {
+        let opened = || {
+            let mut m = last_epoch_of_generation(Settings { full_every, ..settings() });
+            assert_eq!(m.handle(ms(0), Event::Released { epoch: 3 }), [probe(3)]);
+            m
+        };
+        let mut m = opened();
+        assert_eq!(m.handle(ms(0), status(3)), [], "этот ответ мог уйти до окна");
+        assert_eq!(m.handle(ms(0), Event::Failed(probe(3))), []);
+        assert_eq!(m.handle(ms(100), Event::Tick), [probe(3)]);
+        m.handle(ms(100), Event::HeartbeatLost);
+        assert_eq!(m.handle(ms(100), probed(3)), [], "новых шагов окна без heartbeat нет");
+        assert_eq!(m.handle(ms(200), Event::HeartbeatBack), [probe(3)]);
+        assert_eq!(m.handle(ms(200), Event::NodeDead), [fence(TERM + 1, 3, "p3")]);
+
+        let another = Event::Probed { upto: 3, boot_id: "boot-2".into() };
+        assert_eq!(opened().handle(ms(0), another), [fence(TERM + 1, 3, "p3")]);
+    }
 }
 
 /// Эпоха с выпуском в момент `at`.
@@ -601,7 +718,7 @@ fn rare_output_does_not_open_a_window_after_every_epoch() {
         m.handle(ms(at + 2020), Event::Tick);
         if m.compaction().is_some() {
             windows += 1;
-            m.handle(ms(at + 2020), Event::Compacted { epoch });
+            emptied(&mut m, at + 2020, epoch);
             epoch += 1;
             assert_eq!(m.handle(ms(at + 4020), Event::Tick), [seal(epoch)]);
             close_window(&mut m, epoch);
@@ -635,7 +752,8 @@ fn silence_of_the_heartbeat_does_not_count_against_the_point() {
 
     // Внутри окна то же: иначе удалили бы и последнюю базовую.
     m.handle(ms(20_000), Event::Tick);
-    m.handle(ms(20_000), Event::Compacted { epoch: 2 });
+    m.handle(ms(20_000), explained("slow", true));
+    emptied(&mut m, 20_000, 2);
     assert_eq!(m.handle(ms(22_000), Event::Tick), [seal(3)]);
     m.handle(ms(22_000), sealed(3, 1));
     m.handle(ms(22_000), Event::Captured { epoch: 3, point: point("again") });

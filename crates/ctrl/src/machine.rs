@@ -62,7 +62,7 @@ pub enum Kind {
 /// Почему открыто окно.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// Поколение кончилось: по числу эпох, по слоям или по сроку готовности точки.
+    /// Поколение кончилось: по числу эпох или по слоям — своему счёту либо словам кластера о неготовой точке.
     Epochs,
     Idle,
 }
@@ -121,6 +121,14 @@ pub enum Action {
         run: String,
     },
     RemovePoint(PointId),
+    /// Точка не готова за срок: спросить кластер, почему.
+    Explain {
+        point: PointId,
+    },
+    /// Окно открыто: ответит ли агент. Не [`Action::Status`]: ответ на тот мог уйти ещё до окна.
+    Probe {
+        upto: u64,
+    },
     /// Окно: удалить все точки машины, кроме `keep`. Снятые после эпохи `upto` не трогать: опоздавший повтор удалил бы
     /// новую базовую.
     Compact {
@@ -184,6 +192,16 @@ pub enum Event {
     ReleaseRefused {
         epoch: u64,
     },
+    /// Почему этой точки всё ещё нет: упёрлась ли память машины в предел слоёв.
+    Explained {
+        point: PointId,
+        layers: bool,
+    },
+    /// Агент ответил на [`Action::Probe`].
+    Probed {
+        upto: u64,
+        boot_id: String,
+    },
     /// [`Action::Compact`] выполнено.
     Compacted {
         epoch: u64,
@@ -205,6 +223,7 @@ pub enum Event {
     RestoredLost,
 }
 
+/// `Ready.late` — срок вышел, а почему, ещё не знаем. `Probe` — окно открыто, но, пока машина не ответит, точки целы.
 #[derive(Debug)]
 enum Step {
     Prepare,
@@ -212,7 +231,8 @@ enum Step {
     Window { until: Duration },
     Seal { epoch: u64 },
     Capture { epoch: u64 },
-    Ready { epoch: u64, point: PointId, until: Option<Duration> },
+    Ready { epoch: u64, point: PointId, until: Option<Duration>, late: bool },
+    Probe { upto: u64 },
     Compact { upto: u64 },
     Merge { until: Duration },
     Confirm { epoch: u64, point: PointId },
@@ -241,7 +261,7 @@ pub struct Machine {
     chain: u32,
     /// Поколений после полной компактификации.
     generations: u32,
-    /// Точек подряд не стали готовыми за срок.
+    /// Точек подряд не стали готовыми за срок из-за слоёв.
     stuck: u32,
     /// Когда простой кончит поколение.
     idle_at: Option<Duration>,
@@ -321,7 +341,12 @@ impl Machine {
         self.last.as_ref().map(|kept| (kept.epoch, &kept.point))
     }
 
-    /// Открытое окно без гарантии.
+    /// Эпоха базовой точки: к ней откатит отказ, когда окно удалит остальные.
+    pub fn base(&self) -> Option<u64> {
+        self.base.as_ref().map(|kept| kept.epoch)
+    }
+
+    /// Открытое окно без гарантии. Отказ его не закрывает: гарантия вернётся с поднятой машиной.
     pub fn compaction(&self) -> Option<Compaction> {
         self.compaction
     }
@@ -354,7 +379,7 @@ impl Machine {
             // Без heartbeat окно стоит, и новое не открывается (A-22).
             _ if self.silent.is_some() => None,
             Step::Merge { until } => Some(until),
-            Step::Ready { until, .. } if self.may_compact() => until,
+            Step::Ready { until, late: false, .. } => until,
             Step::Idle if self.idle_counts() => self.idle_at,
             _ => None,
         };
@@ -406,8 +431,10 @@ impl Machine {
             Event::Captured { epoch, point } => {
                 if matches!(self.step, Step::Capture { epoch: e } if e == epoch) {
                     if !self.failed_points.contains(&point) {
-                        let until = now.checked_add(self.settings.ready);
-                        return self.go(Step::Ready { epoch, point, until });
+                        // Первой точки новой защиты просто ждут: ни окна, ни failover без неё нет.
+                        let timed = self.last.is_some() || self.compaction.is_some();
+                        let until = now.checked_add(self.settings.ready).filter(|_| timed);
+                        return self.go(Step::Ready { epoch, point, until, late: false });
                     }
                     // Названа уже проваленная точка: снимка нет, а этот вызов закончен — нужен следующий.
                     self.retry_at.get_or_insert(now + self.settings.retry);
@@ -451,9 +478,29 @@ impl Machine {
                 {
                     let base = self.base.as_ref().map(|kept| &kept.point);
                     let old = previous.take().filter(|p| Some(p) != base);
-                    let mut actions: Vec<_> = old.map(Action::RemovePoint).into_iter().collect();
-                    actions.extend(self.next_epoch(now));
-                    return actions;
+                    let next = self.next_epoch(now);
+                    // Открылось окно — прошлую точку удалит оно, когда машина ответит.
+                    let old = old.filter(|_| self.compaction.is_none()).map(Action::RemovePoint);
+                    return old.into_iter().chain(next).collect();
+                }
+            }
+            Event::Explained { point, layers } if self.silent.is_none() => {
+                if let Step::Ready { point: awaited, until, late: late @ true, .. } = &mut self.step
+                    && *awaited == point
+                {
+                    // Без базовой точки и вне окна удалять нечего, а E_last старой машины трогать нельзя.
+                    if layers && (self.base.is_some() || self.compaction.is_some()) {
+                        return self.overdue();
+                    }
+                    (*until, *late) = (now.checked_add(self.settings.ready), false);
+                }
+            }
+            Event::Probed { upto, boot_id } => {
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
+                if matches!(self.step, Step::Probe { upto: asked } if asked == upto) && self.silent.is_none() {
+                    return self.compact();
                 }
             }
             Event::Compacted { epoch } => {
@@ -480,8 +527,9 @@ impl Machine {
                 // Молчание связи — не простой машины и не медленная точка: оба срока отодвигаются на его длину.
                 let quiet = now.saturating_sub(since);
                 self.idle_at = self.idle_at.map(|at| at.saturating_add(quiet));
-                if let Step::Ready { until, .. } = &mut self.step {
-                    *until = until.map(|at| at.saturating_add(quiet));
+                if let Step::Ready { until, late, .. } = &mut self.step {
+                    // Ответ о причине мог прийти в тишине и пропасть: спросим снова.
+                    (*until, *late) = (until.map(|at| at.saturating_add(quiet)), false);
                 }
                 // Повторяем только придержанное: Release и шаг окна. Остальные вызовы уже в пути или ждут срока повтора.
                 if matches!(self.step, Step::Release { .. }) || self.compaction.is_some() {
@@ -497,8 +545,9 @@ impl Machine {
                 if let Some(lost) = self.rebooted(&boot_id) {
                     return lost;
                 }
-                // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21).
-                (self.base, self.silent) = (None, None);
+                // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21). Поэтому
+                // кончилось и окно, в котором машину потеряли.
+                (self.base, self.compaction) = (None, None);
                 if let Some(kept) = &self.last {
                     (self.epoch, self.depth) = (kept.epoch, kept.depth);
                 }
@@ -506,7 +555,7 @@ impl Machine {
             }
             Event::RestoredLost if matches!(self.step, Step::Restore) => return self.lose_machine(),
             Event::Fenced | Event::Restored { .. } | Event::RestoredLost => {}
-            Event::Prepared { .. } | Event::Rejected => {}
+            Event::Prepared { .. } | Event::Rejected | Event::Explained { .. } => {}
         }
         Vec::new()
     }
@@ -534,7 +583,8 @@ impl Machine {
             return Vec::new();
         }
         self.term += 1;
-        (self.compaction, self.chain, self.stuck) = (None, 0, 0);
+        // Молчал воркер старой машины. Окно остаётся открытым, пока не поднята новая.
+        (self.silent, self.chain, self.stuck) = (None, 0, 0);
         self.go(Step::Fence)
     }
 
@@ -559,11 +609,6 @@ impl Machine {
         let previous = self.last.replace(kept).map(|old| old.point);
         actions.extend(self.go(Step::Release { epoch, previous }));
         actions
-    }
-
-    /// Окно есть из чего открыть. Без базовой точки и вне окна удалять нечего, а E_last старой машины трогать нельзя.
-    fn may_compact(&self) -> bool {
-        self.base.is_some() || self.compaction.is_some()
     }
 
     /// Набралось ли в поколении столько точек, чтобы простой его кончил. Пустое не кончает никогда.
@@ -591,10 +636,15 @@ impl Machine {
     fn open(&mut self, reason: Reason) -> Vec<Action> {
         let kind = self.kind(reason);
         self.compaction = Some(Compaction { kind, reason });
-        self.compact()
+        self.probe()
     }
 
-    /// Начинает окно с удаления точек. E_last отступает к базовой, а в полном окне её нет.
+    /// Машина могла умереть прямо перед окном: пока не ответит, все точки целы (ADR-0005).
+    fn probe(&mut self) -> Vec<Action> {
+        self.go(Step::Probe { upto: self.epoch })
+    }
+
+    /// Удаляет точки. E_last отступает к базовой, а в полном окне её нет.
     fn compact(&mut self) -> Vec<Action> {
         if self.compaction.is_some_and(|window| window.kind == Kind::Full) {
             (self.base, self.last) = (None, None);
@@ -605,7 +655,7 @@ impl Machine {
         self.go(Step::Compact { upto: self.epoch })
     }
 
-    /// Точка не готова за срок: окно, а вторая подряд — полное.
+    /// Точка не готова за срок из-за слоёв: окно, а вторая такая подряд — полное.
     fn overdue(&mut self) -> Vec<Action> {
         self.stuck += 1;
         match &mut self.compaction {
@@ -613,7 +663,7 @@ impl Machine {
                 if self.stuck >= 2 {
                     window.kind = Kind::Full;
                 }
-                self.compact()
+                self.probe()
             }
             None => self.open(Reason::Epochs),
         }
@@ -632,6 +682,8 @@ impl Machine {
         let term = self.term;
         match self.step {
             _ if self.silent.is_some() && self.compaction.is_some() => None,
+            Step::Ready { ref point, late: true, .. } => Some(Action::Explain { point: point.clone() }),
+            Step::Probe { upto } => Some(Action::Probe { upto }),
             Step::Compact { upto } => {
                 Some(Action::Compact { keep: self.base.as_ref().map(|base| base.point.clone()), upto })
             }
@@ -684,11 +736,13 @@ impl Machine {
             actions.extend(self.seal());
         } else if matches!(self.step, Step::Merge { until } if past(until)) && self.silent.is_none() {
             actions.extend(self.merged());
-        } else if matches!(self.step, Step::Ready { until: Some(until), .. } if past(until))
-            && self.silent.is_none()
-            && self.may_compact()
+        } else if self.silent.is_none()
+            && let Step::Ready { until: Some(until), late: late @ false, .. } = &mut self.step
+            && past(*until)
         {
-            actions.extend(self.overdue());
+            *late = true;
+            self.retry_at = None;
+            actions.extend(self.call());
         } else if matches!(self.step, Step::Idle)
             && self.idle_counts()
             && self.silent.is_none()

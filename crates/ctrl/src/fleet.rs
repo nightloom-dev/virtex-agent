@@ -115,8 +115,8 @@ impl Fleet {
 
     /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
     /// готовится дальше, конец виден в журнале. `machine` — id защиты или текущей машины. Повтор для защищаемой машины
-    /// меняет резервный воркер, после `FAILED` начинает заново. Во время failover тому же резервному — успех, другому —
-    /// отказ (ADR-0006).
+    /// меняет резервный воркер, после `FAILED` начинает заново под прежним id защиты. Во время failover тому же
+    /// резервному — успех, другому — отказ (ADR-0006).
     pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
@@ -126,7 +126,10 @@ impl Fleet {
             // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
             let _ = unit.inbox.send(Input::Protect { standby, reply });
         } else {
-            begin(&self.common, &mut units, machine, standby, Some(reply));
+            // Окно, в котором машину потеряли, закроет только та же защита. На пустой id журнал отдал бы всех.
+            let known = self.common.journal.units(machine).into_iter().find(|_| !machine.is_empty());
+            let (unit, machine) = known.map_or((machine.to_owned(), machine.to_owned()), |u| (u.unit, u.machine));
+            begin(&self.common, &mut units, unit, machine, standby, Some(reply));
         }
         answered
     }
@@ -148,20 +151,21 @@ impl Fleet {
     }
 }
 
-/// Заводит исполнителя машины на место прежнего.
+/// Заводит исполнителя машины на место прежнего. `id` — защиты.
 fn begin(
     common: &Arc<Common>,
     units: &mut HashMap<String, Unit>,
-    machine: &str,
+    id: String,
+    machine: String,
     standby: String,
     reply: Option<Reply>,
 ) {
     // Закончившая запись держит id своей последней машины и перехватила бы события новой.
     units.retain(|_, unit| !unit.inbox.is_closed());
     let (inbox, received) = mpsc::unbounded_channel();
-    let place = Arc::new(Mutex::new(Place { machine: machine.to_owned(), worker: None }));
-    units.insert(machine.to_owned(), Unit { inbox, place: place.clone() });
-    tokio::spawn(unit::run(common.clone(), machine.to_owned(), (standby, reply), place, received));
+    let place = Arc::new(Mutex::new(Place { machine, worker: None }));
+    units.insert(id.clone(), Unit { inbox, place: place.clone() });
+    tokio::spawn(unit::run(common.clone(), id, (standby, reply), place, received));
 }
 
 /// Защищает помеченные машины. Успевший раньше `protect` оператора главнее метки.
@@ -187,7 +191,7 @@ async fn restore(common: Arc<Common>, units: Units) {
         let new = common.journal.expect(&id, &machine.name, cloud::term(&machine.labels), &standby);
         let mut units = lock(&units);
         if new && units.get(&id).is_none_or(|unit| unit.inbox.is_closed()) {
-            begin(&common, &mut units, &id, standby, None);
+            begin(&common, &mut units, id.clone(), id, standby, None);
         }
     }
     while ended.join_next().await.is_some() {}
