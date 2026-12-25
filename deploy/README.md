@@ -16,6 +16,10 @@
 3. `just secrets`.
 4. `just install base --dry-run`, затем `just install base`. Ключи кластера появятся в `.virtax-state/`: сохранить,
    без них повторный `up` невозможен. Ключ API из `.virtax-state/api-key` и адрес — в `.env`.
+   Каждый `just install` без `--dry-run` после `up` ставит на control-узел службу `lazarus-raft-watch`
+   (`deploy/raft-watch.sh`): раз в 2 с она закрывает соединения Raft к порту 7402, молчащие 20 с, — иначе вернувшийся
+   после потери питания воркер бывает `alive`, но машин не запускает. Что закрыто и что не закрылось — в
+   `journalctl -u lazarus-raft-watch`.
 5. `vx cluster version --json` — `build` равен `b987270b0e13a273`, `differing` пуст (так отвечает 0.1.18). Прогоны
    сверяют это и номер релиза на control-узле сами.
 6. Образы: `just images`, `just check-images`, затем `just publish` (нужен `docker login`; тег в `LAZARUS_*_IMAGE` —

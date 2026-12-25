@@ -247,6 +247,82 @@ clean "${values[@]}" LAZARUS_LAYOUT=cluster LAZARUS_INGRESS_AT=192.0.2.10 "$copy
 out=$(up_stubbed)
 [[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"
 
+# install.sh ставит службу raft-watch после up в обоих режимах, --dry-run — нет. Установщик, ssh и sudo — подставные.
+mkdir "$copy/unit"
+cat >"$copy/unit/ssh" <<'EOF'
+#!/bin/sh
+for last; do target=$prev prev=$last; done
+echo "ssh $target" >>"$CALLS"
+exec sh -c "$last"
+EOF
+cat >"$copy/unit/sudo" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$CALLS"
+[ "$1" != install ] || [ -f "$4" ]
+EOF
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho "installer $*" >>"$CALLS"\n' >"$copy/.lazarus-state/bin/virtax-install-$VIRTAX_VERSION"
+chmod +x "$copy/unit/ssh" "$copy/unit/sudo"
+for mode in base full; do
+    for dry in "" --dry-run; do
+        : >"$copy/calls"
+        clean "${values[@]}" LAZARUS_LAYOUT=single CALLS="$copy/calls" PATH="$copy/unit:$PATH" \
+            "$copy/deploy/install.sh" $mode $dry || die "install.sh $mode $dry не прошёл"
+        calls=$(<"$copy/calls")
+        if [[ -n $dry ]]; then
+            [[ $calls == "installer up "*--dry-run && $calls != *$'\n'* ]] || die "$mode --dry-run что-то ставит: $calls"
+            continue
+        fi
+        [[ $calls == "installer up "*$'\n'"ssh u@192.0.2.10"$'\n'* ]] || die "$mode: служба ставится не после up: $calls"
+        for want in " /usr/local/bin/lazarus-raft-watch" "lazarus-raft-watch.service /etc/systemd/system/" \
+            "systemctl enable lazarus-raft-watch" "systemctl restart lazarus-raft-watch"; do
+            [[ $calls == *"$want"* ]] || die "$mode: при установке нет '$want': $calls"
+        done
+    done
+done
+
+# raft-watch.sh на подставном ss — не ядро. sleep пускает один проход цикла. Записи — как у ss -Htin: вторая строка с
+# табуляцией, нулевые поля пропущены. ss -K, как настоящий, ругается и при удаче; с STUB_NO_DESTROY молча не закрывает.
+mkdir "$copy/watch"
+cat >"$copy/watch/sleep" <<'EOF'
+#!/bin/sh
+[ ! -e "$W/slept" ] && : >"$W/slept"
+EOF
+cat >"$copy/watch/ss" <<'EOF'
+#!/bin/bash
+conn() { # СВОЙ_ПОРТ ЧУЖОЙ_ПОРТ СВЕДЕНИЯ
+    printf '0 0 192.0.2.10:%s 192.0.2.20:%s\n\t cubic rto:204 %s rcv_space:14480\n' "$@"
+}
+case $* in
+    "-Htin state established dport = :"*)
+        for c in "40001 7402 lastsnd:25000 lastrcv:31000 lastack:31000" "40002 7402 lastsnd:12 lastrcv:31000" \
+            "40003 7402 lastsnd:31000 lastrcv:8" "40004 7402 lastsnd:31000" "40005 7402 lastrcv:31000" \
+            "40006 7403 lastsnd:90000 lastrcv:90000"; do
+            read -r own port info <<<"$c"
+            [[ $* != *":$port" ]] || conn "$own" "$port" "$info"
+        done ;;
+    "-K src "*)
+        echo "$3 $5" >>"$W/killed"
+        [ -n "${STUB_NO_DESTROY:-}" ] || echo "RTNETLINK answers: Invalid argument" >&2 ;;
+    "-Htn state established src "*)
+        [ -z "${STUB_NO_DESTROY:-}" ] || echo "0 0 $5 $7" ;;
+    *) echo "подставной ss: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$copy/watch/sleep" "$copy/watch/ss"
+raft_watch() {
+    rm -f "$copy/slept" "$copy/killed"
+    clean W="$copy" PATH="$copy/watch:$PATH" "$@" "$copy/deploy/raft-watch.sh" >"$copy/log" 2>"$copy/err" ||
+        die "raft-watch: $(<"$copy/err")"
+    [[ -s $copy/killed ]] || die "raft-watch ничего не закрыл: $(<"$copy/log") $(<"$copy/err")"
+    [[ $(<"$copy/killed") == "192.0.2.10:40001 192.0.2.20:7402" ]] || die "raft-watch закрыл не то: $(<"$copy/killed")"
+    [[ $(<"$copy/log") == *"192.0.2.20:7402 молчит 31000 мс"* ]] || die "raft-watch не назвал соединение: $(<"$copy/log")"
+}
+raft_watch
+[[ ! -s $copy/err ]] || die "raft-watch: ошибка при удачном закрытии: $(<"$copy/err")"
+raft_watch STUB_NO_DESTROY=1
+[[ $(<"$copy/err") == *"ошибка: соединение 192.0.2.10:40001"*"не закрылось"* ]] || die "raft-watch молчит: $(<"$copy/err")"
+
 "$ROOT/deploy/test-faults.sh"
 "$ROOT/deploy/test-exp-1.sh"
 "$ROOT/deploy/test-exp-3.sh"

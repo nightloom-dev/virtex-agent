@@ -13,6 +13,8 @@
 
 - `just demo`, `just bench`, `just chaos` — точки входа из README.
 - `deploy/run/exp-<n>.sh` — эксперименты Go/No-Go.
+- `just install` без `--dry-run` после `up` ставит на control-узел `lazarus-raft-watch` (`deploy/raft-watch.sh`):
+  соединения к 7402, молчащие 20 с, закрываются; 7403 не трогает. Права — только `CAP_NET_ADMIN`.
 - `deploy/cluster.toml.example` (кластер), `deploy/cluster-single.toml.example` (один сервер) — шаблоны;
   `deploy/render.sh base|full` собирает из них `cluster.toml`, в git он не попадает.
 - `just first-day`, `secrets`, `install`, `virtax-secrets`, `images`, `ctrl`, `check-deploy`; порядок — `deploy/README.md`.
