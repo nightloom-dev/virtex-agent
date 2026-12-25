@@ -341,7 +341,7 @@ fn spoiled_sum_is_a_sum_mismatch() {
 
 #[test]
 fn emptied_accounts_are_a_sum_mismatch_not_a_drop() {
-    spoiled("pg-no-accounts", "DELETE FROM bench_accounts");
+    spoiled("pg-no-accounts", "TRUNCATE bench_accounts");
 }
 
 #[test]
