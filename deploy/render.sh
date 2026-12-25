@@ -23,7 +23,7 @@ else
         die "LAZARUS_CA: в $LAZARUS_CA нужен ровно один сертификат"
     # Без строк BEGIN и END: по первому PEM в настройках узла virtax-install узнаёт свой кластер.
     # shellcheck disable=SC2034  # читается как ${!name} ниже
-    LAZARUS_CA_BODY=$(grep -v '^-----' "$LAZARUS_CA" | tr -d '\r\n')
+    LAZARUS_CA_BODY=$(sed -n '/^-----BEGIN CERTIFICATE/,/^-----END CERTIFICATE/{//!p}' "$LAZARUS_CA" | tr -d '\r\n')
     if [[ -z ${LAZARUS_STORE_ID:-} && -r $SECRETS/store-id ]]; then
         LAZARUS_STORE_ID=$(<"$SECRETS/store-id")
     fi

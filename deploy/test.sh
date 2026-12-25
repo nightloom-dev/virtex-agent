@@ -221,6 +221,10 @@ values=(LAZARUS_PUBLIC_ADDRESS=203.0.113.10 LAZARUS_OUTSIDE_IF=eth0 LAZARUS_DNS=
     LAZARUS_NVME_NGUID=00000000-0000-4000-8000-0000000000aa LAZARUS_STORE_ID=sto_0123456789abcdef0123
     LAZARUS_HOST_IMAGE=registry.example.com/lazarus-host:t LAZARUS_GUEST_IMAGE=registry.example.com/lazarus-guest:t)
 
+# В файле CA кроме сертификата бывают текст и ключ: на узлы уходит только тело сертификата.
+{ openssl x509 -in "$dir/ca.pem" -text && cat "$dir/ctrl.key"; } >"$copy/ca-text-key.pem"
+values+=(LAZARUS_CA="$copy/ca-text-key.pem")
+
 # Часть правил (два узла на одном адресе) установщик проверяет только в настоящем up, после осмотра узлов. Заглушка ssh
 # отвечает на этот осмотр («сервер и его boot_id» по ssh-цели), на остальные скрипты молча и ничего не выполняет.
 # Дальше сверки ключей кластера up с ней не идёт.

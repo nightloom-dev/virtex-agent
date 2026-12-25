@@ -52,8 +52,8 @@
 
 ## Что deploy отдаёт другим модулям (выбор модуля, не контракт)
 
-- `lazarus-host`: `config` = `{ctrl: "https://адрес:7600", ca: "<PEM>"}`, токен — переменная `LAZARUS_TOKEN`.
-  Имя в сертификате — `lazarus-ctrl`.
+- `lazarus-host`: `config` = `{ctrl: "https://адрес:7600", ca: "<сертификат без строк BEGIN и END>"}` (с целым PEM
+  virtax-install откажет в следующем `up`), токен — переменная `LAZARUS_TOKEN`. Имя в сертификате — `lazarus-ctrl`.
 - `lazarus-ctrl` (окружение юнита): `VIRTAX_API`, `VIRTAX_API_KEY`, `LAZARUS_TLS_CERT`, `LAZARUS_TLS_KEY` (файлы PEM),
   `LAZARUS_HOST_TOKEN`, `LAZARUS_OPERATOR_TOKEN` (значения). Аргументов нет. `VIRTAX_API` — это `LAZARUS_CONTROL_AT`.
 - `LAZARUS_WORKER_ADDRS` (там же): таблица адресов воркеров `имя=адрес,имя=адрес` для сверки потока хоста (ADR-0013).
