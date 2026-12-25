@@ -15,6 +15,8 @@ use crate::table::clean;
 
 /// Меньше — вместо экрана просьба увеличить окно.
 const MIN: (u16, u16) = (100, 30);
+/// Строк о воркерах, не больше.
+const WORKERS: usize = 4;
 /// Столько последних эпох на графике.
 const EPOCHS: usize = 120;
 /// Предел цепочки слоёв virtax и длина поколения ctrl (`generation`): контракт их не несёт.
@@ -201,7 +203,7 @@ impl Model {
         let mut lines = vec![Line::from(head)];
         lines.push(title("WORKERS"));
         let unit = self.unit();
-        lines.extend(self.workers.iter().take(4).map(|worker| worker_line(worker, unit)));
+        workers(&mut lines, &self.workers, unit);
         let Some(unit) = unit else {
             let what = match self.asked.as_str() {
                 "" => "a protected machine".to_owned(),
@@ -212,7 +214,7 @@ impl Model {
         };
         let empty = Track::default();
         let track = self.tracks.get(&unit.unit).unwrap_or(&empty);
-        self.machine(&mut lines, unit, track, usize::from(width));
+        self.machine(&mut lines, unit, track, (usize::from(width), usize::from(height)));
         // Под failover и счётчики — 7 строк, под метки и стадии графика — 4: остальное ему.
         let rows = usize::from(height).saturating_sub(lines.len() + 11).max(3);
         graph(&mut lines, track, usize::from(width), rows);
@@ -221,7 +223,7 @@ impl Model {
         lines
     }
 
-    fn machine(&self, lines: &mut Vec<Line<'static>>, unit: &Unit, track: &Track, width: usize) {
+    fn machine(&self, lines: &mut Vec<Line<'static>>, unit: &Unit, track: &Track, (width, height): (usize, usize)) {
         lines.push(title(&format!("MACHINE {}  {}", clean(&unit.name), clean(&unit.machine))));
         let style = match unit.state() {
             State::Protected => Style::new().fg(Color::Green),
@@ -259,15 +261,22 @@ impl Model {
             let text = format!("no guarantee for {open:.1} s: a failure now {then}");
             Line::styled(text, Style::new().fg(color).add_modifier(Modifier::BOLD))
         }));
-        // Тревоге — две строки: причина отказа бывает длинной.
+        // Тревоге — две строки; длинной — сколько можно взять у графика, оставив ему три.
         let alarm: Vec<char> = match unit.alarm.as_str() {
             "" => Vec::new(),
             alarm => format!("ALARM: {}", clean(alarm)).chars().collect(),
         };
-        let mut parts = alarm.chunks(width);
-        for _ in 0..2 {
-            lines.push(Line::styled(parts.next().map(String::from_iter).unwrap_or_default(), red()));
+        let mut parts: Vec<String> = alarm.chunks(width).map(String::from_iter).collect();
+        let most = height.saturating_sub(lines.len() + 14).max(2);
+        if parts.len() > most {
+            parts.truncate(most);
+            if let Some(last) = parts.last_mut() {
+                last.pop();
+                last.push('…');
+            }
         }
+        parts.resize(parts.len().max(2), String::new());
+        lines.extend(parts.into_iter().map(|part| Line::styled(part, red())));
     }
 
     fn failover(&self, lines: &mut Vec<Line<'static>>, track: &Track) {
@@ -334,6 +343,28 @@ fn title(text: &str) -> Line<'static> {
     Line::styled(text.to_owned(), Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
 }
 
+/// Воркеры машины и резервный — всегда на экране; не помещаются все — про остальных одна строка.
+fn workers(lines: &mut Vec<Line<'static>>, all: &[Worker], unit: Option<&Unit>) {
+    let pinned = |worker: &Worker| unit.is_some_and(|unit| worker.name == unit.worker || worker.name == unit.standby);
+    let mut spare = match all.len() {
+        few @ ..=WORKERS => few,
+        _ => (WORKERS - 1).saturating_sub(all.iter().filter(|worker| pinned(worker)).count()),
+    };
+    let before = lines.len();
+    for worker in all {
+        if pinned(worker) {
+            lines.push(worker_line(worker, unit));
+        } else if spare > 0 {
+            spare -= 1;
+            lines.push(worker_line(worker, unit));
+        }
+    }
+    let hidden = all.len() - (lines.len() - before);
+    if hidden > 0 {
+        lines.push(Line::raw(format!("{hidden} more")));
+    }
+}
+
 fn worker_line(worker: &Worker, unit: Option<&Unit>) -> Line<'static> {
     let role = unit.map_or("", |unit| match (worker.name == unit.worker, worker.name == unit.standby) {
         (true, true) => "machine, standby",
@@ -343,7 +374,7 @@ fn worker_line(worker: &Worker, unit: Option<&Unit>) -> Line<'static> {
     });
     let (alive, color) = if worker.alive { ("alive", Color::Green) } else { ("DEAD", Color::Red) };
     Line::from(vec![
-        Span::raw(format!("{:<16}", clean(&worker.name))),
+        Span::raw(format!("{:<15} ", clean(&worker.name))),
         Span::styled(format!("{alive:<7}"), Style::new().fg(color)),
         Span::raw(format!(
             "{:<11}silent {:>6} ms   {role}",
@@ -353,26 +384,27 @@ fn worker_line(worker: &Worker, unit: Option<&Unit>) -> Line<'static> {
     ])
 }
 
-/// Столбик на эпоху; не помещаются все — последние по ширине. p50 и p99 — по всем 120.
+/// Столбик на эпоху; не помещаются все — последние по ширине. p50, p99 и верх шкалы — по тем, что на графике.
 fn graph(lines: &mut Vec<Line<'static>>, track: &Track, width: usize, rows: usize) {
-    let mut sorted: Vec<f64> = track.epochs.iter().map(Sample::ms).collect();
+    // Окно, после которого эпох ещё не было, тоже занимает колонку.
+    let room = width - usize::from(track.unmarked.is_some());
+    let shown = || track.epochs.iter().skip(track.epochs.len().saturating_sub(room));
+    let mut sorted: Vec<f64> = shown().map(Sample::ms).collect();
     sorted.sort_by(f64::total_cmp);
     // Ближайший ранг.
     let rank = |percent: usize| sorted.get((sorted.len() * percent).div_ceil(100).saturating_sub(1)).copied();
     let max = sorted.last().copied().unwrap_or_default();
     let numbers = match (rank(50), rank(99)) {
         (Some(p50), Some(p99)) => {
-            let shown = sorted.len().min(width);
-            format!("last {shown} epochs · p50 {p50:.0} ms · p99 {p99:.0} ms · top {max:.0} ms · ▲ base ■ window")
+            let count = sorted.len();
+            format!("last {count} epochs · p50 {p50:.0} ms · p99 {p99:.0} ms · top {max:.0} ms · ▲ base ■ window")
         }
         _ => "no epochs yet".to_owned(),
     };
     lines.push(title(&format!("OUTPUT DELAY  {numbers}")));
     let mut columns: Vec<(f64, bool, Option<WindowKind>)> =
-        track.epochs.iter().map(|sample| (sample.ms(), sample.base, sample.window)).collect();
-    // Окно, после которого эпох ещё не было.
+        shown().map(|sample| (sample.ms(), sample.base, sample.window)).collect();
     columns.extend(track.unmarked.map(|kind| (0.0, false, Some(kind))));
-    let columns = &columns[columns.len().saturating_sub(width)..];
     for row in (0..rows).rev() {
         let bars: String = columns
             .iter()

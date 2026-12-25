@@ -334,10 +334,11 @@ async fn a_broken_connection_is_not_called_a_refusal() {
     assert_eq!(err, "lazarus: контроллер недоступен (Unknown): transport error\n");
 }
 
-/// `lazarus dashboard` в псевдотерминале 120×36: дождаться на экране `until`, нажать `key`. Возвращает всё сказанное;
+/// `lazarus dashboard АРГУМЕНТЫ` в псевдотерминале 120×36: дождаться на экране `until`, нажать `key`. Возвращает всё сказанное;
 /// первая и последняя строки — режим терминала до и после.
-async fn in_a_terminal(stand: &Stand, until: &[&str], key: &[u8]) -> String {
-    let line = format!("stty -g; stty rows 36 cols 120; '{}' dashboard; stty -g", env!("CARGO_BIN_EXE_lazarus"));
+async fn in_a_terminal(stand: &Stand, args: &str, until: &[&str], key: &[u8]) -> String {
+    let binary = env!("CARGO_BIN_EXE_lazarus");
+    let line = format!("stty -g; stty rows 36 cols 120; '{binary}' dashboard {args}; stty -g");
     let mut command = Command::new("script");
     command.args(["-qec", &line, "/dev/null"]).env("LAZARUS_CTRL", &stand.address).env("LAZARUS_CA", &stand.ca);
     command.env("LAZARUS_TOKEN", TOKEN).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
@@ -372,7 +373,7 @@ async fn the_dashboard_leaves_the_terminal_as_it_was() {
     for key in [&b"q"[..], b"\x03", b"\x1b"] {
         let event = Event { at: 1, run: "r1".into(), unit: "mch_a".into(), ..Event::default() };
         let stand = stand(Script { events: vec![event], ..states(&[State::Protected]) }).await;
-        let said = in_a_terminal(&stand, &["WORKERS", "redis"], key).await;
+        let said = in_a_terminal(&stand, "", &["WORKERS", "redis"], key).await;
         let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
         assert!(lines[lines.len() - 1].ends_with(lines[0]), "{said:?}");
         let at = |code: &str| said.rfind(code).unwrap_or_else(|| panic!("нет {code:?} в {said:?}"));
@@ -381,12 +382,26 @@ async fn the_dashboard_leaves_the_terminal_as_it_was() {
 }
 
 #[tokio::test]
+async fn the_dashboard_shows_the_asked_machine_and_the_numbers_of_the_report() {
+    let other =
+        Unit { unit: "mch_b".into(), machine: "mch_b".into(), name: "postgres".into(), ..unit(State::Protected) };
+    let statuses = VecDeque::from([answer(vec![other, unit(State::Protected)])]);
+    let stand = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
+    let report = stand.ca.with_extension("json");
+    std::fs::write(&report, r#"{"losses":{"outside":4242,"in_window":17}}"#).unwrap();
+    let args = format!("mch_a --report '{}'", report.display());
+    let said = in_a_terminal(&stand, &args, &["redis", "4242"], b"q").await;
+    std::fs::remove_file(&report).unwrap();
+    assert!(!said.contains("postgres"), "{said:?}");
+}
+
+#[tokio::test]
 async fn the_dashboard_marks_a_lost_link_and_reads_on_from_the_same_place() {
     let event = Event { at: 7, run: "r1".into(), unit: "mch_a".into(), ..Event::default() };
     let statuses = VecDeque::from([answer(vec![unit(State::Protected)]), Err(Status::unavailable("перезапуск"))]);
     let stand = stand(Script { events: vec![event], statuses: Mutex::new(statuses), ..Script::default() }).await;
     // Отметка о связи появляется через секунду молчания, к этому времени поток переподключён не раз.
-    in_a_terminal(&stand, &["connection"], b"q").await;
+    in_a_terminal(&stand, "", &["connection"], b"q").await;
     let asked: Vec<String> = stand.asked().into_iter().filter(|asked| asked.starts_with("events")).collect();
     assert_eq!(asked[..2], ["events 0 true r1", "events 7 true r1"]);
 }

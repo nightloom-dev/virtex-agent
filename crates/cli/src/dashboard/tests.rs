@@ -182,9 +182,14 @@ fn a_failover_is_timed_and_then_summed_up() {
     tell(&mut model, 16_900_000, step(Step::Verdict, 2));
     tell(&mut model, 17_200_000, step(Step::Fenced, 2));
     model.status(status(Unit { term: 2, ..unit(State::Restoring) }));
-    let midway = screen(&model);
-    assert_eq!(midway[6], "┃   R E S T O R I N G   ┃");
-    assert_eq!(midway[30..32], ["in progress: 15.2 s", "verdict 12.1 · fenced 12.4 · disks …"]);
+    let midway = like_working(&[
+        (5, "┏━━━━━━━━━━━━━━━━━━━━━━━┓"),
+        (6, "┃   R E S T O R I N G   ┃"),
+        (8, "term 2   epoch 4   generation 0"),
+        (30, "in progress: 15.2 s"),
+        (31, "verdict 12.1 · fenced 12.4 · disks …"),
+    ]);
+    assert_eq!(screen(&model), midway);
 
     tell(&mut model, 19_000_000, turned(State::Protected));
     tell(&mut model, 20_000_000, step(Step::Promoted, 2));
@@ -233,6 +238,54 @@ fn an_alarm_is_shown_as_sent_and_server_text_cannot_drive_the_terminal() {
 }
 
 #[test]
+fn a_long_alarm_takes_more_lines_and_shows_where_it_is_cut() {
+    let alarmed = |length: usize| {
+        let mut model = working();
+        let alarm = format!("{}END", "x".repeat(length - 3));
+        model.status(status(Unit { alarm, ..unit(State::Protected) }));
+        model
+    };
+    let first = format!("ALARM: {}", "x".repeat(113));
+    let second = format!("{}END", "x".repeat(34));
+    assert_eq!(screen(&alarmed(150)), like_working(&[(11, &first), (12, &second)]));
+
+    // Четыре причины: лишние строки берутся у графика, конец на месте.
+    let shown = screen(&alarmed(301));
+    assert_eq!(shown[13], format!("{}END", "x".repeat(65)));
+    assert!(shown[14].starts_with("OUTPUT DELAY") && shown[35] == "Lost writes: —", "{shown:?}");
+
+    let shown = text(&drawn(&alarmed(900), (100, 30), 0, None));
+    assert_eq!(shown[15], format!("{}…", "x".repeat(99)));
+    assert!(shown[16].starts_with("OUTPUT DELAY") && shown[29] == "Lost writes: —", "{shown:?}");
+}
+
+#[test]
+fn the_workers_of_the_machine_are_never_hidden() {
+    let mut model = working();
+    let mut answer = status(Unit { worker: "worker-5".into(), ..unit(State::Suspect) });
+    for name in ["worker-3", "worker-4-long-name", "worker-5"] {
+        answer.workers.push(Worker { name: name.into(), ..Worker::default() });
+    }
+    model.status(answer);
+    let shown = screen(&model);
+    assert_eq!(
+        shown[2..7],
+        [
+            "worker-1        alive  stream up  silent     40 ms",
+            "worker-2        alive  stream up  silent     60 ms   standby",
+            "worker-5        DEAD   NO STREAM  silent      0 ms   machine",
+            "2 more",
+            "MACHINE redis  mch_a",
+        ]
+    );
+
+    let mut answer = status(unit(State::Protected));
+    answer.workers[0].name = "worker-1-long-name".into();
+    model.status(answer);
+    assert_eq!(screen(&model)[2], "worker-1-long-name alive  stream up  silent     40 ms");
+}
+
+#[test]
 fn a_lost_link_keeps_the_picture_and_the_report_gives_lost_writes() {
     let buffer = drawn(&working(), (120, 36), 3, Some((0, 7)));
     let expected = like_working(&[
@@ -248,10 +301,17 @@ fn without_a_machine_the_screen_waits_and_a_small_one_asks_for_room() {
         let mut model = Model::new(asked.into());
         let empty = UnitsAnswer { units: Vec::new(), ..status(unit(State::Protected)) };
         model.status(if asked.is_empty() { empty } else { status(unit(State::Protected)) });
-        let shown = screen(&model);
-        assert_eq!(shown[..2], ["lazarus dashboard · q quits", "WORKERS"]);
-        assert_eq!(shown[4..6], [String::new(), format!("waiting for {what}…")]);
-        assert!(shown[6..].iter().all(String::is_empty), "{shown:?}");
+        let waiting = format!("waiting for {what}…");
+        let mut expected = vec![
+            "lazarus dashboard · q quits",
+            "WORKERS",
+            "worker-1        alive  stream up  silent     40 ms",
+            "worker-2        alive  stream up  silent     60 ms",
+            "",
+            &waiting,
+        ];
+        expected.resize(36, "");
+        assert_eq!(screen(&model), expected);
     }
     for (width, height) in [(99, 30), (100, 29)] {
         let shown = text(&drawn(&working(), (width, height), 0, None));
@@ -291,4 +351,16 @@ fn the_graph_keeps_the_last_120_epochs() {
     assert!(shown[13].starts_with("OUTPUT DELAY  last 120 epochs · p50 25 ms · p99 25 ms · top 25 ms"));
     assert_eq!(shown[24], "█".repeat(120));
     assert!(text(&drawn(&model, (100, 30), 0, None))[13].starts_with("OUTPUT DELAY  last 100 epochs"));
+
+    // Выброс левее края графика не входит ни в проценты, ни в верх шкалы.
+    tell(&mut model, 1, epoch(5_000_000, false));
+    for _ in 0..110 {
+        tell(&mut model, 1, epoch(8_000, false));
+    }
+    assert!(screen(&model)[13].contains("last 120 epochs · p50 25 ms · p99 25 ms · top 5017 ms"));
+    let narrow = text(&drawn(&model, (100, 30), 0, None));
+    assert!(narrow[13].contains("last 100 epochs · p50 25 ms · p99 25 ms · top 25 ms"), "{}", narrow[13]);
+    // Колонку занимает и окно, после которого эпох ещё не было.
+    tell(&mut model, 2, What::WindowOpened(WindowOpened { kind: 1, reason: 1, base_epoch: 4 }));
+    assert!(text(&drawn(&model, (100, 30), 0, None))[13].contains("last 99 epochs"));
 }
