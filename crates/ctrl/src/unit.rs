@@ -71,13 +71,15 @@ enum Done {
     Prepared(Result<Armed, Status>),
     /// Годен ли проверяемый резервный воркер; первым — машина, которую читали и помечали.
     Standby(String, Result<(), Status>),
-    /// `Status` после `PointReady` этой эпохи.
-    Checked(u64, StatusAnswer),
+    /// Событие из ответа на `Status` и счётчик потерь оттуда же.
+    Checked(Event, u32),
     Event(Event),
     Captured(u64, Box<Point>),
     Points(Vec<Point>),
     /// Прочитанная машина и её id: пока читали, она могла смениться.
     Machine(String, Option<Box<virtax::Machine>>),
+    /// Машина, чья точка не готова за срок, и её агент, если ответил.
+    Late(PointId, Result<Option<Box<virtax::Machine>>, Failure>, Option<StatusAnswer>),
     Polled(Option<StatusAnswer>),
     /// Есть ли стоянка под порты машины.
     Parked(Result<(), Failure>),
@@ -153,8 +155,6 @@ struct Runner {
     boot_id: Option<String>,
     worker: String,
     trace: Trace,
-    /// Вид окна, открытого в журнале: закрывают тем же.
-    opened: Option<proto::WindowKind>,
     polling: bool,
     /// Стоянку сейчас заводят; `true` — после этого проверить ещё раз.
     parking: Option<bool>,
@@ -164,7 +164,7 @@ struct Runner {
 
 pub(crate) async fn run(
     common: Arc<Common>,
-    id: String,
+    unit: String,
     // Без `reply` — машину подобрали по метке, оператор о ней не просил.
     (standby, reply): (String, Option<Reply>),
     place: Arc<Mutex<Place>>,
@@ -172,10 +172,11 @@ pub(crate) async fn run(
 ) {
     let machine = Machine::new(common.settings.machine, 1);
     let mut poll = tokio::time::interval(common.settings.poll);
-    let alarms = Alarms::new(common.journal.clone(), id.clone());
+    let alarms = Alarms::new(common.journal.clone(), unit.clone());
+    let id = lock(&place).machine.clone();
     let mut runner = Runner {
         common,
-        unit: id.clone(),
+        unit,
         id,
         standby: standby.clone(),
         inbox,
@@ -193,7 +194,6 @@ pub(crate) async fn run(
         boot_id: None,
         worker: String::new(),
         trace: Trace::default(),
-        opened: None,
         polling: false,
         parking: None,
         ended: None,
@@ -290,7 +290,8 @@ impl Runner {
         let past = term != self.machine.term();
         match done {
             Done::Event(event) if self.machine.stale(term, &event) => {}
-            Done::Checked(..) | Done::Captured(..) | Done::Machine(..) | Done::Restored(_) if past => {}
+            Done::Checked(..) | Done::Captured(..) | Done::Late(..) if past => {}
+            Done::Machine(..) | Done::Restored(_) if past => {}
             Done::Machine(id, _) if id != self.id => {}
             Done::Polled(_) if past => self.polling = false,
             Done::Parked(parked) => {
@@ -356,9 +357,9 @@ impl Runner {
                 }
                 self.stand_by();
             }
-            Done::Checked(epoch, status) => {
-                self.count_drops(status.dropped);
-                self.apply(Event::Status { epoch, boot_id: status.boot_id }, "");
+            Done::Checked(event, dropped) => {
+                self.count_drops(dropped);
+                self.apply(event, "");
             }
             Done::Event(event) => self.apply(event, ""),
             // Точка могла быть готовой или проваленной уже в ответе.
@@ -385,6 +386,7 @@ impl Runner {
                     self.settle(worker.to_string());
                 }
             }
+            Done::Late(point, read, agent) => self.late(point, read, agent),
             Done::Polled(status) => {
                 self.polling = false;
                 let Some(status) = status else { return };
@@ -482,7 +484,7 @@ impl Runner {
         discard(&self.common, &gone).await;
         // Приём закрыт до записи в журнал, чтобы новый `Protect` начал заново.
         self.inbox.close();
-        if let Some(kind) = self.opened.take() {
+        if let Some(kind) = self.common.journal.opened(&self.unit) {
             let base_epoch = self.machine.e_last().map_or(0, |(epoch, _)| epoch);
             self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
         }
@@ -589,6 +591,7 @@ impl Runner {
             Event::Dirty { boot_id }
             | Event::Sealed { boot_id, .. }
             | Event::Status { boot_id, .. }
+            | Event::Probed { boot_id, .. }
             | Event::Restored { boot_id } => self.boot_id.as_ref() != Some(boot_id),
             _ => false,
         };
@@ -597,34 +600,24 @@ impl Runner {
         let state = self.state();
         let status = matches!(event, Event::Status { .. });
         let confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
-        // До события: выпуск последней эпохи поколения открывает окно и обнуляет счёт.
-        let chain = self.machine.chain();
         let window = self.machine.compaction();
-        let ticked = matches!(event, Event::Tick);
-        let awaited = self.machine.awaited().cloned();
         let actions = self.machine.handle(self.began.elapsed(), event);
-        // `Tick` уводит автомат от ожидаемой точки только по сроку (A-36).
-        if let Some(point) = awaited.filter(|_| ticked && self.machine.awaited().is_none()) {
-            self.point_failed(self.trace.epoch, &point, "не готова за срок".to_owned());
-        }
-        let now_confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
-        let new_point = status && now_confirmed != confirmed;
-        if new_point {
-            self.confirmed();
+        if self.machine.e_last().map(|(epoch, _)| epoch) != confirmed {
+            self.last_changed(status);
             // Порт могли открыть уже после `Protect`.
-            if self.machine.chain() == 0 {
+            if status && self.machine.chain() == 0 {
                 self.park();
             }
         }
         // Второй ответ на повторённый Release эпоху не закрывает: `since` уже снят.
         if released && self.trace.release.since.take().is_some() {
-            self.epoch_done(chain);
+            self.epoch_done();
         }
         // Базовая точка новой машины выпущена.
-        if closed && chain == 0 && self.state() != proto::State::Arming {
+        if closed && self.machine.chain() == 0 && self.state() != proto::State::Arming {
             self.clean();
         }
-        self.windows(window, new_point);
+        self.windows(window);
         if self.state() != state {
             let why = match why {
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
@@ -645,57 +638,99 @@ impl Runner {
         }
     }
 
-    /// Подтверждена новая E_last.
-    fn confirmed(&self) {
-        let Some((epoch, point)) = self.machine.e_last() else { return };
-        self.alarms.set(Cause::Capture, None);
-        self.alarms.set(Cause::Full, None);
+    /// E_last сменилась: подтверждена новая (`confirmed`) или отступила вместе с удалением точек.
+    fn last_changed(&self, confirmed: bool) {
+        let e_last = self.machine.e_last().map(|(epoch, point)| (epoch, point.0.clone()));
+        if confirmed {
+            self.alarms.set(Cause::Capture, None);
+            self.alarms.set(Cause::Full, None);
+        }
         self.common.journal.update(&self.unit, |unit, counters| {
-            (unit.epoch, unit.chain) = (epoch, self.machine.chain());
-            unit.point.clone_from(&point.0);
-            counters.epochs += 1;
+            (unit.epoch, unit.point) = e_last.unwrap_or_default();
+            unit.chain = self.machine.chain();
+            counters.epochs += u64::from(confirmed);
         });
     }
 
-    /// Пишет начало и конец окна (ADR-0014): открытие — до удаления первой точки, закрытие — когда новая базовая
-    /// подтверждена. `before` — окно до события.
-    fn windows(&mut self, before: Option<Compaction>, new_point: bool) {
-        let window = self.machine.compaction();
-        let e_last = self.machine.e_last().map(|(epoch, point)| (epoch, point.0.clone()));
-        let (base_epoch, point) = e_last.unwrap_or_default();
-        match (window, self.opened) {
-            (Some(window), None) => {
-                let kind = wire(window.kind);
-                self.opened = Some(kind);
+    /// Пишет начало и конец окна (ADR-0014): открытие — до удаления первой точки, закрытие — когда гарантия вернулась:
+    /// подтверждена новая базовая или из E_last поднята новая машина. `before` — окно до события.
+    fn windows(&mut self, before: Option<Compaction>) {
+        let e_last = self.machine.e_last().map(|(epoch, _)| epoch);
+        match (self.machine.compaction(), self.common.journal.opened(&self.unit), e_last) {
+            (Some(window), None, _) => {
                 let reason = match window.reason {
                     Reason::Epochs => proto::WindowReason::Epochs,
                     Reason::Idle => proto::WindowReason::Idle,
                 };
-                let told = proto::WindowOpened { kind: kind.into(), reason: reason.into(), base_epoch };
-                self.tell(What::WindowOpened(told));
-                self.common.journal.update(&self.unit, |unit, _| {
-                    (unit.chain, unit.epoch, unit.point) = (0, base_epoch, point);
-                });
+                let base = self.machine.base().filter(|_| window.kind == Kind::Generation);
+                self.tell(What::WindowOpened(proto::WindowOpened {
+                    kind: wire(window.kind).into(),
+                    reason: reason.into(),
+                    base_epoch: base.unwrap_or_default(),
+                }));
+            }
+            // Поднимать не из чего, и новой машины не будет. Окно закроет базовая точка следующей защиты.
+            (Some(_), Some(_), None) if self.machine.state() == State::Failed => {
+                let text = "окно нечем закрыть: машина потеряна в окне без точек, нужен новый Protect";
+                self.alarms.set(Cause::Full, Some(text.to_owned()));
             }
             // Вид в журнале уже не сменить: `WindowClosed` обязан назвать тот же. Правду говорят `Status` и тревога.
-            (Some(now), Some(_)) if before.is_some_and(|before| before.kind != now.kind) => {
+            (Some(now), Some(_), _) if before.is_some_and(|before| before.kind != now.kind) => {
                 let text = "окно поколения стало полной компактификацией: отказ теряет память".to_owned();
                 self.alarms.set(Cause::Full, Some(text));
                 self.common.journal.update(&self.unit, |unit, _| {
-                    (unit.epoch, unit.point) = (base_epoch, point);
                     if let Some(open) = &mut unit.window {
                         open.kind = wire(now.kind).into();
                     }
                 });
             }
-            (None, Some(kind)) if new_point => {
-                self.opened = None;
+            (None, Some(kind), Some(base_epoch)) => {
                 self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
                 let generations = self.machine.generations();
                 self.common.journal.update(&self.unit, |unit, _| unit.generation = generations);
             }
             _ => {}
         }
+    }
+
+    /// Точка не готова за срок (A-36): раз на точку — в журнал, почему — в тревогу. Окно автомат откроет, только если
+    /// причина — слои (ADR-0005).
+    fn late(
+        &mut self,
+        point: PointId,
+        read: Result<Option<Box<virtax::Machine>>, Failure>,
+        agent: Option<StatusAnswer>,
+    ) {
+        if let Some(agent) = agent {
+            self.count_drops(agent.dropped);
+            // Точки перезагрузившейся машины может не быть никогда, а `Dirty` она пришлёт только с новым выводом.
+            if self.boot_id.as_ref() != Some(&agent.boot_id) {
+                return self.apply(Event::Dirty { boot_id: agent.boot_id }, "");
+            }
+        }
+        let (why, event) = match read {
+            Err(Failure::Retry(why) | Failure::Refused(why)) => {
+                (Some(why), Event::Failed(Action::Explain { point: point.clone() }))
+            }
+            Ok(now) => {
+                let waiting = now.as_ref().and_then(|now| now.waiting.clone()).filter(|why| why.contains(&point.0));
+                self.done(self.machine.term(), Done::Machine(self.id.clone(), now));
+                let layers = waiting.as_ref().is_some_and(|why| why.contains(cloud::LAYERS));
+                let why = waiting.is_none().then(|| "кластер не говорит почему".to_owned());
+                (why, Event::Explained { point: point.clone(), layers })
+            }
+        };
+        // Машину могли потерять или снять с защиты.
+        if self.ended.is_some() || self.machine.awaited() != Some(&point) {
+            return;
+        }
+        self.point_failed(self.trace.epoch, &point, "не готова за срок".to_owned());
+        // Названное кластером уже в тревоге.
+        if let Some(why) = why {
+            let ready = self.common.settings.machine.ready;
+            self.alarms.set(Cause::Capture, Some(format!("точка {} не готова за {ready:?}: {why}", point.0)));
+        }
+        self.apply(event, "");
     }
 
     /// Кластер говорит, почему ждёт: текст о нашей точке — в тревогу. Решает всё равно срок (A-36).
@@ -746,8 +781,8 @@ impl Runner {
         self.tell(What::State(proto::StateChanged { from: from.into(), to: to.into(), why: why.to_owned() }));
     }
 
-    fn epoch_done(&self, chain: u32) {
-        let trace = &self.trace;
+    fn epoch_done(&self) {
+        let (trace, chain) = (&self.trace, self.machine.chain());
         self.tell(What::Epoch(proto::EpochDone {
             term: self.term,
             epoch: trace.epoch,
@@ -862,6 +897,8 @@ impl Runner {
             Action::Release { .. } => trace.release.begin(),
             Action::Prepare
             | Action::RemovePoint(_)
+            | Action::Explain { .. }
+            | Action::Probe { .. }
             | Action::Compact { .. }
             | Action::Fence { .. }
             | Action::Restore { .. } => {}
@@ -901,6 +938,7 @@ async fn recover(common: &Common, failover: &Recovery, action: Action) -> Done {
 async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, action: Action) -> Done {
     let (link, cloud) = (&common.link, &common.cloud);
     let (agent, limit) = (common.settings.agent_timeout, common.settings.cloud_timeout);
+    let ask = || link.call(worker, id, &StatusRequest {}, agent);
     let done = match &action {
         Action::Seal { term, epoch } => {
             let asked = SealRequest { term: *term, epoch: *epoch };
@@ -914,9 +952,15 @@ async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, actio
             let taken = within(limit, cloud.capture(id, &mark)).await;
             taken.map(|point| Done::Captured(*epoch, Box::new(point)))
         }
-        Action::Status { epoch } => {
-            let answered = link.call(worker, id, &StatusRequest {}, agent).await.map_err(said);
-            answered.map(|status| Done::Checked(*epoch, status))
+        Action::Status { epoch } => ask().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
+            Done::Checked(Event::Status { epoch: *epoch, boot_id }, dropped)
+        }),
+        Action::Probe { upto } => ask().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
+            Done::Checked(Event::Probed { upto: *upto, boot_id }, dropped)
+        }),
+        Action::Explain { point } => {
+            let (read, agent) = tokio::join!(within(limit, cloud.machine(id)), ask());
+            Ok(Done::Late(point.clone(), read.map(|now| now.map(Box::new)), agent.ok()))
         }
         Action::Release { term, epoch, run } => {
             let asked = ReleaseRequest { term: *term, epoch: *epoch, run: run.clone() };

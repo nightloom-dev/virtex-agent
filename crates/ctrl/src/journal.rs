@@ -22,6 +22,8 @@ struct Inner {
     /// Место последнего события; 0 — событий ещё не было.
     last: u64,
     units: BTreeMap<String, Unit>,
+    /// Незакрытые окна машин и вид, под которым они открыты: в `Unit` он меняется, когда окно становится полным.
+    opened: BTreeMap<String, WindowKind>,
 }
 
 pub struct Journal {
@@ -93,6 +95,11 @@ impl Journal {
         lock(&self.inner).units.get(id).cloned()
     }
 
+    /// Вид, под которым открыто окно этой защиты; закрывают тем же, даже если это уже новая защита после `FAILED`.
+    pub(crate) fn opened(&self, id: &str) -> Option<WindowKind> {
+        lock(&self.inner).opened.get(id).copied()
+    }
+
     /// Помеченная машина видна ещё до подготовки. `false` — журнал её уже знает и остаётся как был.
     pub(crate) fn expect(&self, id: &str, name: &str, term: u64, standby: &str) -> bool {
         let mut inner = lock(&self.inner);
@@ -132,6 +139,11 @@ impl Journal {
         let mut inner = lock(&self.inner);
         inner.last += 1;
         let event = self.event(inner.last, id, what);
+        match &event.what {
+            Some(What::WindowOpened(window)) => drop(inner.opened.insert(id.to_owned(), window.kind())),
+            Some(What::WindowClosed(_)) => drop(inner.opened.remove(id)),
+            _ => {}
+        }
         if let Some(unit) = inner.units.get_mut(id) {
             account(unit, &event);
         }

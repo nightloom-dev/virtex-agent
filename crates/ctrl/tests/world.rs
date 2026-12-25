@@ -2,7 +2,8 @@
 //! тайм-аута, повторы и перестановки событий, падения агента, перезагрузка машины, смерть узла. После потери машины мир
 //! становится снимком `E_last`, а старые вызовы ещё в пути. Проверяется обещание целиком: всё, что вышло наружу, есть в
 //! `E_last` той же загрузки, `Release` прошлого поколения не выдаётся, а когда сбои кончились, автомат ничего не держит.
-//! Поколения короткие, чтобы окна компактификации случались часто: внутри окна гарантии нет и `Release` не выдаётся.
+//! Поколения короткие, чтобы окна компактификации случались часто. В окне нет `Release`, а гарантии нет только с удаления
+//! точек: оно начинается, когда машина ответила уже в этом окне.
 
 use std::time::Duration;
 
@@ -65,7 +66,15 @@ struct Seen {
     lost_raised: u32,
     generation_windows: u32,
     full_windows: u32,
+    /// Отказ в окне: точки уже удалены; ещё целы; удалены все, и поднимать не из чего.
     lost_in_window: u32,
+    saved_in_window: u32,
+    failed_in_window: u32,
+    /// Точка не готова за срок: сколько раз о ней спросили и сколько из них виноваты слои.
+    late: u32,
+    layers: u32,
+    /// Точек, которые не станут ни готовыми, ни проваленными: машина перезагрузилась до снимка.
+    never: u32,
 }
 
 struct World {
@@ -88,6 +97,10 @@ struct World {
     raised: Option<(u64, PointId)>,
     /// Последнее, что вышло наружу: загрузка и сколько её пакетов.
     out: Option<(u32, u64)>,
+    /// Загрузка машины, ответившей в открытом окне.
+    answered: Option<u32>,
+    /// Точки окна удаляются: обещания нет до его конца или до подъёма из базовой.
+    emptied: bool,
     points: Vec<Point>,
 }
 
@@ -121,6 +134,8 @@ impl World {
             runs: 1,
             raised: None,
             out: None,
+            answered: None,
+            emptied: false,
             points: Vec::new(),
         }
     }
@@ -136,6 +151,11 @@ impl World {
     }
     fn failing(&self) -> bool {
         matches!(self.machine.state(), State::Fencing | State::Restoring)
+    }
+    /// Точка `E_last`.
+    fn last(&self) -> Option<&Point> {
+        let (_, last) = self.machine.e_last()?;
+        self.points.iter().find(|point| point.id == *last)
     }
     /// Событие в путь с поколением этого момента.
     fn send(&mut self, event: Event) {
@@ -154,19 +174,36 @@ impl World {
 
     /// Событие — автомату, его действия — в путь: часть вызовов не уложится в тайм-аут, но исполнится потом.
     fn feed(&mut self, event: Event, seen: &mut Seen) {
-        let before = self.machine.compaction().map(|window| window.kind);
+        let window = |machine: &Machine| machine.compaction().map(|window| window.kind);
+        let (before, state) = (window(&self.machine), self.machine.state());
+        let boot = self.last().map(|point| point.memory.boot);
+        let closes = matches!(event, Event::Status { .. } | Event::Restored { .. });
         let actions = self.machine.handle(Duration::from_millis(self.now), event);
-        match (before, self.machine.compaction().map(|window| window.kind)) {
-            (None, Some(Kind::Generation)) => seen.generation_windows += 1,
-            (None | Some(Kind::Generation), Some(Kind::Full)) => seen.full_windows += 1,
-            // Отказ внутри окна поколения: выпущенное после базовой точки теряется вместе с машиной (SPEC §4.4).
-            (Some(_), None) if self.failing() => {
-                seen.lost_in_window += 1;
-                let last = self.machine.e_last().map(|(_, point)| point.clone());
-                let base = self.points.iter().find(|p| Some(&p.id) == last.as_ref()).expect("базовая точка есть");
-                self.out = self.out.map(|(_, upto)| (base.memory.boot, upto.min(base.packets)));
+        let after = window(&self.machine);
+        if after != before {
+            match after {
+                Some(Kind::Generation) => seen.generation_windows += 1,
+                Some(Kind::Full) => seen.full_windows += 1,
+                None => assert!(closes, "окно закрыли не новая базовая точка и не подъём машины"),
             }
-            _ => {}
+            (self.answered, self.emptied) = (None, self.emptied && after.is_some());
+        } else if before.is_some() && self.machine.state() != state {
+            match self.machine.state() {
+                State::Failed => seen.failed_in_window += 1,
+                State::Fencing if self.emptied => {
+                    // Выпущенное после базовой точки теряется вместе с машиной (SPEC §4.4).
+                    seen.lost_in_window += 1;
+                    let base = self.last().expect("базовая точка есть");
+                    self.out = self.out.map(|(_, upto)| (base.memory.boot, upto.min(base.packets)));
+                    self.emptied = false;
+                }
+                State::Fencing if state != State::Restoring => seen.saved_in_window += 1,
+                _ => {}
+            }
+        }
+        if actions.iter().any(|action| matches!(action, Action::Compact { .. })) {
+            assert!(boot.is_none() || self.answered == boot, "удаляют точки машины, которая в окне не отвечала");
+            self.emptied = true;
         }
         self.check();
         let term = self.machine.term();
@@ -193,12 +230,10 @@ impl World {
     /// Воркер может умереть в любой момент, поэтому всё, что уже вышло, всегда есть в `E_last`.
     fn check(&self) {
         let Some((boot, upto)) = self.out else { return };
-        // Внутри окна обещания нет.
-        if self.machine.compaction().is_some() {
+        if self.emptied {
             return;
         }
-        let last = self.machine.e_last().map(|(_, point)| point);
-        let point = self.points.iter().find(|p| Some(&p.id) == last).expect("наружу вышло, а E_last нет");
+        let point = self.last().expect("наружу вышло, а E_last нет");
         assert!(
             point.state == Kept::Ready && point.memory.boot == boot && point.packets >= upto,
             "вышло {upto} пакетов загрузки {boot}, а в E_last {:?} загрузки {} их {}",
@@ -222,6 +257,8 @@ impl World {
                     self.way.push(Item::Event(term, event));
                 }
             }
+            // Снимок не успел до перезагрузки: о такой точке не скажут ничего и никогда.
+            Item::Kept(at) if self.points[at].memory.boot != self.memory.boot && self.rng.bool() => seen.never += 1,
             Item::Kept(at) if self.points[at].state == Kept::Keeping => {
                 let failed = self.dead || self.chance(20);
                 self.points[at].state = if failed { Kept::Failed } else { Kept::Ready };
@@ -300,8 +337,21 @@ impl World {
                 }
                 Event::Captured { epoch, point: self.points[at].id.clone() }
             }
-            Action::Status { epoch } if !self.dead && !self.removed => Event::Status { epoch, boot_id },
-            Action::Status { .. } => return None,
+            Action::Status { .. } | Action::Probe { .. } if self.dead || self.removed => return None,
+            Action::Status { epoch } => Event::Status { epoch, boot_id },
+            Action::Probe { upto } => {
+                self.answered = Some(self.memory.boot);
+                Event::Probed { upto, boot_id }
+            }
+            Action::Explain { point } => {
+                // Исполнитель спрашивает и агента: другой `boot_id` — всё равно что `Dirty`.
+                if !self.dead && !self.removed {
+                    self.send(Event::Dirty { boot_id });
+                }
+                let layers = self.chance(50);
+                (seen.late, seen.layers) = (seen.late + 1, seen.layers + u32::from(layers));
+                Event::Explained { point, layers }
+            }
             Action::Release { term, epoch, run } => {
                 if term < self.memory.term {
                     seen.aborted += 1;
@@ -397,6 +447,15 @@ impl World {
             }
             1600..1700 if !self.dead && !self.removed => self.restart_agent(),
             1700 if !self.dead && !self.removed => self.reboot(),
+            // Перезагрузка во время снимка.
+            1710..1720 if self.machine.awaited().is_some() && self.last().is_some() && !self.dead && !self.removed => {
+                self.reboot()
+            }
+            // Об этой смерти контроллер узнает позже.
+            1704..1710 if !self.dead && !self.removed && !self.failing() => {
+                self.dead = true;
+                self.send(Event::NodeDead);
+            }
             1701..1704 => {
                 // Второй воркер во время failover мир не роняет: автомату это ничего не говорит.
                 self.dead |= !self.failing();
@@ -448,7 +507,10 @@ impl World {
         match self.machine.state() {
             State::Failed => assert!(self.machine.e_last().is_none()),
             state => assert!(
-                state == State::Protected && !self.dead && self.memory.gone == self.packets,
+                state == State::Protected
+                    && !self.dead
+                    && self.memory.gone == self.packets
+                    && self.machine.awaited().is_none(),
                 "застрял в {state:?}: {:?}",
                 self.machine
             ),
@@ -468,6 +530,9 @@ fn released_output_is_always_in_the_last_point() {
     } = seen;
     let Seen { generation_windows, full_windows, lost_in_window, .. } = seen;
     assert!(generation_windows > 500 && full_windows > 100 && lost_in_window > 20, "окна не испытаны: {seen:?}");
+    let Seen { saved_in_window, failed_in_window, late, layers, never, .. } = seen;
+    assert!(saved_in_window > 20 && failed_in_window > 20, "отказы в окнах не испытаны: {seen:?}");
+    assert!(late - layers > 100 && layers > 100 && never > 20, "неготовые точки не испытаны: {seen:?}");
     assert!(releases > 20_000 && refused > 500 && late_seals > 100, "тест пустой: {seen:?}");
     assert!(restored > 500 && again > 10 && promoted > 100 && aborted > 20, "failover не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
