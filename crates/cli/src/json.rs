@@ -181,6 +181,7 @@ fn variant(what: &What) -> (&'static str, String) {
                     ("term", done.term.to_string()),
                     ("epoch", done.epoch.to_string()),
                     ("machine", text(&done.machine)),
+                    ("planned", done.planned.to_string()),
                 ]),
             )
         }
@@ -232,8 +233,8 @@ mod tests {
                 r#""window_closed":{"kind":"FULL","base_epoch":18446744073709551615}"#,
             ),
             (
-                What::Failover(FailoverStep { step: 2, term: 2, epoch: 40, machine: String::new() }),
-                r#""failover":{"step":"FENCED","term":2,"epoch":40,"machine":""}"#,
+                What::Failover(FailoverStep { step: 2, term: 2, epoch: 40, machine: String::new(), planned: true }),
+                r#""failover":{"step":"FENCED","term":2,"epoch":40,"machine":"","planned":true}"#,
             ),
             (
                 What::PointFailed(PointFailed { epoch: 5, point: "pnt_1".into(), why: "диск".into() }),

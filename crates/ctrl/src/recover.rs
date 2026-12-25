@@ -74,7 +74,7 @@ impl Recovery {
         }
         memo.told = step as i32;
         let machine = if step >= Step::Created { memo.made.clone() } else { String::new() };
-        let told = FailoverStep { step: step.into(), term: self.term, epoch: self.epoch, machine };
+        let told = FailoverStep { step: step.into(), term: self.term, epoch: self.epoch, machine, planned: false };
         common.journal.record(&self.unit, What::Failover(told));
     }
 
