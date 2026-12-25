@@ -1,6 +1,6 @@
 //! Заведомо сломанные истории пойманы и названы, правильные проходят, отказы в окнах — отдельно.
 
-use lazarus_bench::check::{Class, Failures, Fault, Kind, Offset, Report, Window, check};
+use lazarus_bench::check::{Class, Failures, Fault, Keeps, Kind, Offset, Report, Window, check};
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 
 fn rec(op: Op, call: i64, ret: i64, outcome: Outcome) -> Record {
@@ -173,7 +173,7 @@ fn read_that_overlaps_the_next_write_does_not_vouch_for_it() {
 fn window_of_the_second_fault_does_not_excuse_the_first() {
     // Отказ вне окна стёр 2 и 3; старый primary ответил тройкой; отказ в окне стёр остальное.
     let ops = vec![w("1"), w("2"), w("3"), r("3"), r("1"), w("4"), r("4"), r("3"), r("4"), r("")];
-    let report = run(&seq(ops), &[at(38), at(88)], &[Window { from_us: 85, to_us: Some(91) }]);
+    let report = run(&seq(ops), &[at(38), at(88)], &[Window { from_us: 85, to_us: Some(91), keeps: Keeps::Nothing }]);
     let lost =
         |window| -> Vec<&str> { report.violations_in(window).filter(|v| v.lost).map(|v| v.value.as_str()).collect() };
     // Мимо четвёрки старый primary уже ответил: её пропажу от двух primary не отличить.
@@ -272,18 +272,25 @@ fn fault_surely_inside_a_window_goes_to_a_separate_line() {
     // w1 [1,5], w2 [11,15], чтение старого [21,25]; отказ между ними.
     let h = seq(vec![w("1"), w("2"), r("1")]);
     let fault = Fault { from_us: 17, to_us: 18 };
-    let inside = run(&h, &[fault], &[Window { from_us: 15, to_us: Some(20) }]);
+    let inside = run(&h, &[fault], &[Window { from_us: 15, to_us: Some(20), keeps: Keeps::Nothing }]);
     assert_eq!((inside.lost_acked(true), inside.lost_acked(false)), (1, 0));
     // Погрешность часов ±2: окно, не накрывающее отказ с запасом, не извиняет.
-    for window in [Window { from_us: 16, to_us: None }, Window { from_us: 10, to_us: Some(19) }] {
+    for window in [
+        Window { from_us: 16, to_us: None, keeps: Keeps::Nothing },
+        Window { from_us: 10, to_us: Some(19), keeps: Keeps::Nothing },
+    ] {
         let report = run(&h, &[fault], &[window]);
         assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1), "{window:?}");
     }
     // Окно открыто, а отказа не было: потеря сама по себе, извинять нечем.
-    let report = run(&h, &[], &[Window { from_us: 0, to_us: None }]);
+    let report = run(&h, &[], &[Window { from_us: 0, to_us: None, keeps: Keeps::Nothing }]);
     assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1));
     // Второй возможный виновник вне окна — потеря не извиняется.
-    let report = run(&h, &[fault, Fault { from_us: 20, to_us: 20 }], &[Window { from_us: 10, to_us: Some(20) }]);
+    let report = run(
+        &h,
+        &[fault, Fault { from_us: 20, to_us: 20 }],
+        &[Window { from_us: 10, to_us: Some(20), keeps: Keeps::Nothing }],
+    );
     assert_eq!(report.lost_acked(false), 1);
 }
 
@@ -296,7 +303,7 @@ fn window_excuses_only_losses() {
     ];
     for ops in cases {
         let faults: Vec<Fault> = (0..ops.len() as i64).map(|i| at(i * 10 + 8)).collect();
-        let report = run(&seq(ops), &faults, &[Window { from_us: 0, to_us: None }]);
+        let report = run(&seq(ops), &faults, &[Window { from_us: 0, to_us: None, keeps: Keeps::Nothing }]);
         assert_eq!((report.violations_in(false).count(), report.violations_in(true).count()), (1, 0));
     }
 }
@@ -340,7 +347,7 @@ fn only_faults_between_the_last_sighting_and_the_loss_are_suspects() {
         r.return_us = r.return_us.map(|t| t + 100);
     }
     let faults = [at(50), at(128), at(138), at(160)];
-    let report = run(&h, &faults, &[Window { from_us: 136, to_us: Some(140) }]);
+    let report = run(&h, &faults, &[Window { from_us: 136, to_us: Some(140), keeps: Keeps::Nothing }]);
     assert_eq!((report.lost_acked(true), report.lost_acked(false)), (2, 0));
     assert_eq!(report.faults, [Class::Outside, Class::Outside, Class::Inside, Class::Outside]);
 }
@@ -350,7 +357,7 @@ fn read_hanging_across_two_faults_does_not_hide_that_the_first_was_survived() {
     let ok = |op, call, ret| rec(op, call, ret, Outcome::Ok);
     // Первый отказ (вне окна) запись пережила: её прочитали. Долгое чтение началось ещё до этого, а вернуло пустоту.
     let h = [ok(w("1"), 1, 5), ok(r(""), 9, 40), ok(r("1"), 11, 15), ok(r(""), 35, 38)];
-    let report = run(&h, &[at(7), at(30)], &[Window { from_us: 27, to_us: Some(33) }]);
+    let report = run(&h, &[at(7), at(30)], &[Window { from_us: 27, to_us: Some(33), keeps: Keeps::Nothing }]);
     assert_eq!((report.lost_acked(true), report.lost_acked(false)), (1, 0));
 }
 
@@ -368,7 +375,7 @@ fn survived_faults_do_not_drag_old_writes_out_of_the_window() {
         ops.push(if list { l("") } else { r("") });
         // Операция n занимает [10n+1, 10n+5]; отказ — после чтения каждой записи.
         let faults: Vec<Fault> = (0..50).map(|i| at(i * 20 + 18)).collect();
-        let report = run(&seq(ops), &faults, &[Window { from_us: 990, to_us: Some(1000) }]);
+        let report = run(&seq(ops), &faults, &[Window { from_us: 990, to_us: Some(1000), keeps: Keeps::Nothing }]);
         assert_eq!((report.lost_acked(true), report.lost_acked(false)), (50, 0), "list={list}");
     }
 }
@@ -376,7 +383,11 @@ fn survived_faults_do_not_drag_old_writes_out_of_the_window() {
 #[test]
 fn fault_classes_need_certainty_about_the_clocks() {
     use Class::{Inside, Outside, Unclear};
-    let report = run(&[], &[at(15), at(7), at(8), at(22), at(23), at(19)], &[Window { from_us: 10, to_us: Some(20) }]);
+    let report = run(
+        &[],
+        &[at(15), at(7), at(8), at(22), at(23), at(19)],
+        &[Window { from_us: 10, to_us: Some(20), keeps: Keeps::Nothing }],
+    );
     assert_eq!(report.faults, [Inside, Outside, Unclear, Unclear, Outside, Unclear]);
 }
 
@@ -419,4 +430,65 @@ fn sum_needs_exactly_one_confirmed_fund() {
     let mut retried = seq(vec![Op::Fund(6), Op::Fund(5), Op::Total(5)]);
     retried[0].outcome = Outcome::Fail;
     assert_eq!(check(&retried, none).unwrap().violations, []);
+}
+
+#[test]
+fn generation_window_excuses_only_what_came_after_the_base_point() {
+    // w1 [101,105], w2 [201,205], чтения обоих пусты; отказ в окне на 250. Часы ±2.
+    let mut h = vec![rec(w("1"), 101, 105, Outcome::Ok), rec(w("2"), 201, 205, Outcome::Ok)];
+    for (key, value) in [("k", "1"), ("j", "2")] {
+        h.iter_mut().filter(|r| r.op == w(value)).for_each(|r| r.key = key.into());
+        h.push(Record { key: key.into(), ..rec(r(""), 301, 305, Outcome::Ok) });
+    }
+    let judge = |keeps| {
+        let report = run(&h, &[at(250)], &[Window { from_us: 240, to_us: Some(260), keeps }]);
+        let of = |window| -> Vec<(String, bool)> {
+            report.violations_in(window).map(|v| (v.value.clone(), v.unclear)).collect()
+        };
+        (of(false), of(true))
+    };
+    let one = |value: &str, unclear| (value.to_string(), unclear);
+    let both = || vec![one("2", false), one("1", false)];
+    assert_eq!(judge(Keeps::Nothing), (vec![], both()));
+    assert_eq!(judge(Keeps::Until(150)), (vec![one("1", false)], vec![one("2", false)]));
+    assert_eq!(judge(Keeps::Until(50)), (vec![], both()));
+    assert_eq!(judge(Keeps::Until(400)), (both(), vec![]));
+    // Подтверждение в пределах ошибки часов от границы: по обе её стороны и на краях.
+    for base in [103, 105, 107] {
+        assert_eq!(judge(Keeps::Until(base)), (vec![one("1", true)], vec![one("2", false)]), "{base}");
+    }
+    assert_eq!(judge(Keeps::Until(102)), (vec![], both()));
+    assert_eq!(judge(Keeps::Until(108)), (vec![one("1", false)], vec![one("2", false)]));
+    assert_eq!(judge(Keeps::Unknown), (vec![one("2", true), one("1", true)], vec![]));
+}
+
+#[test]
+fn a_read_before_the_base_point_pins_the_value_too() {
+    // Ответа на запись ещё нет, а значение уже прочитано до выпуска базовой точки: оно в ней.
+    let h = [rec(w("1"), 101, 400, Outcome::Ok), rec(r("1"), 111, 115, Outcome::Ok), rec(r(""), 501, 505, Outcome::Ok)];
+    let report = run(&h, &[at(450)], &[Window { from_us: 440, to_us: None, keeps: Keeps::Until(200) }]);
+    assert_eq!((report.lost_acked(true), report.lost_acked(false)), (0, 1));
+}
+
+/// Окна вокруг отказа могут накладываться (конец прежнего пропал из журнала): судит самое строгое, в каком бы порядке они
+/// ни шли.
+#[test]
+fn the_strictest_of_the_windows_around_a_fault_judges() {
+    let h = [rec(w("1"), 101, 105, Outcome::Ok), rec(r(""), 301, 305, Outcome::Ok)];
+    let (full, generation) = (
+        Window { from_us: 0, to_us: None, keeps: Keeps::Nothing },
+        Window { from_us: 0, to_us: None, keeps: Keeps::Until(400) },
+    );
+    for windows in [[full, generation], [generation, full]] {
+        let report = run(&h, &[at(250)], &windows);
+        assert_eq!((report.lost_acked(false), report.lost_acked(true)), (1, 0), "{windows:?}");
+    }
+}
+
+/// Забытое `keeps` молча извинило бы всё.
+#[test]
+fn a_window_in_a_failures_file_has_to_say_what_it_keeps() {
+    let window = |text| serde_json::from_str::<Window>(text).map(|w| w.keeps).ok();
+    assert_eq!(window(r#"{"from_us":1,"to_us":2}"#), None);
+    assert_eq!(window(r#"{"from_us":1,"to_us":2,"keeps":"nothing"}"#), Some(Keeps::Nothing));
 }

@@ -34,7 +34,7 @@ enum Command {
         #[arg(long)]
         failures: Option<PathBuf>,
     },
-    /// Отчёт серии отказов по папкам прогонов: БАЗА.json и БАЗА.md, код 1 при нарушениях вне окон.
+    /// Отчёт серии отказов по папкам прогонов: БАЗА.json и БАЗА.md, код 1 при нарушениях в главной строке.
     Report {
         #[arg(required = true)]
         folders: Vec<PathBuf>,

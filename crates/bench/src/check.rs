@@ -41,7 +41,8 @@ pub struct Violation {
     pub lost: bool,
     /// Объясняется отказом внутри окна компактификации.
     pub in_window: bool,
-    /// Потеря в главной строке только из-за ошибки часов: среди возможных виновников есть неясный и нет точно внеоконного.
+    /// Потеря в главной строке только из-за неясности (часы, неизвестная базовая точка): среди возможных виновников есть
+    /// неясный и нет точно не извиняющего.
     pub unclear: bool,
 }
 
@@ -87,6 +88,19 @@ pub struct Fault {
 pub struct Window {
     pub from_us: i64,
     pub to_us: Option<i64>,
+    pub keeps: Keeps,
+}
+
+/// Что обязано пережить отказ внутри окна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keeps {
+    /// Полная компактификация: отказ вправе стереть всё.
+    Nothing,
+    /// Откат к базовой точке: в ней всё, что клиент видел до этого мига по часам контроллера.
+    Until(i64),
+    /// Откат к базовой точке, а миг её выпуска неизвестен.
+    Unknown,
 }
 
 /// Расхождение часов: «контроллер минус bench» лежит в `min_us..=max_us`.
@@ -130,9 +144,20 @@ impl Failures<'_> {
         last_read <= self.faults.iter().map(|f| f.to_us).fold(ack, i64::max)
     }
 
+    /// Отказ по часам контроллера: от и до при любой их ошибке.
+    fn span(&self, f: Fault) -> (i64, i64) {
+        (f.from_us.saturating_add(self.offset.min_us), f.to_us.saturating_add(self.offset.max_us))
+    }
+
+    /// Окна, в которых отказ лежит целиком.
+    fn around(&self, f: Fault) -> impl Iterator<Item = &Window> {
+        let (first, last) = self.span(f);
+        self.windows.iter().filter(move |w| w.from_us <= first && w.to_us.is_none_or(|to| last <= to))
+    }
+
     fn class(&self, f: Fault) -> Class {
-        let (first, last) = (f.from_us.saturating_add(self.offset.min_us), f.to_us.saturating_add(self.offset.max_us));
-        if self.windows.iter().any(|w| w.from_us <= first && w.to_us.is_none_or(|to| last <= to)) {
+        let (first, last) = self.span(f);
+        if self.around(f).next().is_some() {
             Class::Inside
         } else if self.windows.iter().all(|w| last < w.from_us || w.to_us.is_some_and(|to| to < first)) {
             Class::Outside
@@ -141,9 +166,25 @@ impl Failures<'_> {
         }
     }
 
-    /// Классы отказов, которые могли вызвать потерю между `alive` и `gone`.
-    fn suspects(&self, alive: i64, gone: i64) -> Vec<Class> {
-        self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone).map(|f| self.class(*f)).collect()
+    /// Извиняет ли отказ потерю того, что клиент видел с мига `since`: `Inside` — да, `Outside` — нет. Из нескольких окон
+    /// вокруг отказа берётся самое строгое.
+    fn excuse(&self, f: Fault, since: i64) -> Class {
+        let mut verdict = self.class(f);
+        for w in self.around(f) {
+            match w.keeps {
+                Keeps::Nothing => {}
+                Keeps::Until(base) if since.saturating_add(self.offset.min_us) > base => {}
+                Keeps::Until(base) if since.saturating_add(self.offset.max_us) < base => return Class::Outside,
+                Keeps::Until(_) | Keeps::Unknown => verdict = Class::Unclear,
+            }
+        }
+        verdict
+    }
+
+    /// Приговоры отказов, которые могли вызвать потерю между `alive` и `gone`.
+    fn suspects(&self, alive: i64, gone: i64, since: i64) -> Vec<Class> {
+        let between = self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone);
+        between.map(|f| self.excuse(*f, since)).collect()
     }
 }
 
@@ -366,8 +407,8 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         // Раз больше не возвращалось, по каждому из этих чтений запись была ещё цела.
         let from = own.iter().chain(&alive).map(|r| r.call).fold(w.call, i64::max);
         let from = if list { from } else { newer_before(first_lack, from, &writes, &kept, w) };
-        let suspects = failures.suspects(from, gone);
-        // Потерю извиняют, только если все возможные виновники — в окнах.
+        let suspects = failures.suspects(from, gone, w.since);
+        // Потерю извиняют, только если её извиняет каждый возможный виновник.
         let inside = !suspects.is_empty() && suspects.iter().all(|c| *c == Class::Inside);
         let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && inside;
         let found = named(kind, v);
