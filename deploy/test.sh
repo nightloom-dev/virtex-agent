@@ -315,7 +315,8 @@ case $* in
     "-Htin state established dport = :"*)
         for c in "40001 7402 lastsnd:25000 lastrcv:31000 lastack:31000" "40002 7402 lastsnd:12 lastrcv:31000" \
             "40003 7402 lastsnd:31000 lastrcv:8" "40004 7402 lastsnd:31000" "40005 7402 lastrcv:31000" \
-            "40006 7403 lastsnd:90000 lastrcv:90000"; do
+            "40006 7403 lastsnd:90000 lastrcv:90000" "40007 7402 lastsnd:31034 lastrcv:31000" \
+            "40008 7402 lastsnd:31000 lastrcv:31000"; do
             read -r own port info <<<"$c"
             [[ $* != *":$port" ]] || conn "$own" "$port" "$info"
         done ;;
@@ -333,7 +334,9 @@ raft_watch() {
     clean W="$copy" PATH="$copy/watch:$PATH" "$@" "$copy/deploy/raft-watch.sh" >"$copy/log" 2>"$copy/err" ||
         die "raft-watch: $(<"$copy/err")"
     [[ -s $copy/killed ]] || die "raft-watch ничего не закрыл: $(<"$copy/log") $(<"$copy/err")"
-    [[ $(<"$copy/killed") == "192.0.2.10:40001 192.0.2.20:7402" ]] || die "raft-watch закрыл не то: $(<"$copy/killed")"
+    # 40007 простаивает, но ответ получен после запроса; у 40008 то и другое в одну миллисекунду.
+    [[ $(<"$copy/killed") == $'192.0.2.10:40001 192.0.2.20:7402\n192.0.2.10:40008 192.0.2.20:7402' ]] ||
+        die "raft-watch закрыл не то: $(<"$copy/killed")"
     [[ $(<"$copy/log") == *"192.0.2.20:7402 молчит 31000 мс"* ]] || die "raft-watch не назвал соединение: $(<"$copy/log")"
 }
 raft_watch
