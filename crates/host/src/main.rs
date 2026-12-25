@@ -22,7 +22,8 @@ const TOKEN: &str = "LAZARUS_TOKEN";
 struct Config {
     /// `https://…` — порт `Link` контроллера.
     ctrl: String,
-    /// PEM, которому верим; чужие корни не подходят.
+    /// Сертификат, которому верим, без строк BEGIN и END; чужие корни не подходят. С целым PEM в настройках сервиса
+    /// `virtax-install` откажет в следующем `up`: по первому PEM на узле он узнаёт свой кластер.
     ca: String,
 }
 
@@ -45,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
     let config: Config = serde_json::from_slice(&text).with_context(|| format!("конфиг {}", config.display()))?;
     let token = std::env::var(TOKEN).ok().filter(|token| !token.is_empty());
     let token = token.with_context(|| format!("нет переменной {TOKEN}"))?;
-    let host = link::Host::new(&config.ctrl, &config.ca, &token, &worker)?;
+    let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", config.ca);
+    let host = link::Host::new(&config.ctrl, &ca, &token, &worker)?;
     let at = SocketAddr::new(listen, DOOR_PORT);
     let incoming = TcpIncoming::bind(at).with_context(|| format!("порт Door {at}"))?;
     let door = Server::builder().add_service(DoorServer::new(host.door())).serve_with_incoming(incoming);

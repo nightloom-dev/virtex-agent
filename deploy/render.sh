@@ -19,8 +19,11 @@ if [[ $mode == base ]]; then
 else
     LAZARUS_CA=${LAZARUS_CA:-$SECRETS/ca.pem}
     [[ -r $LAZARUS_CA ]] || die "LAZARUS_CA: нет файла $LAZARUS_CA (сначала just secrets)"
+    [[ $(grep -c '^-----BEGIN CERTIFICATE-----' "$LAZARUS_CA") == 1 ]] ||
+        die "LAZARUS_CA: в $LAZARUS_CA нужен ровно один сертификат"
+    # Без строк BEGIN и END: по первому PEM в настройках узла virtax-install узнаёт свой кластер.
     # shellcheck disable=SC2034  # читается как ${!name} ниже
-    LAZARUS_CA_PEM=$(<"$LAZARUS_CA")$'\n'
+    LAZARUS_CA_BODY=$(grep -v '^-----' "$LAZARUS_CA" | tr -d '\r\n')
     if [[ -z ${LAZARUS_STORE_ID:-} && -r $SECRETS/store-id ]]; then
         LAZARUS_STORE_ID=$(<"$SECRETS/store-id")
     fi

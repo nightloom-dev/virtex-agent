@@ -69,8 +69,9 @@ name = "lazarus-host"
 at = "10.64.255.201" # адрес из блока машин; меняешь [cluster] addresses — меняй и его
 image = "${LAZARUS_HOST_IMAGE}"
 command = ["/lazarus-host"]
-# Имена в config читает lazarus-host: адрес контроллера (на control-узле, виден с узлов) и CA, которому он верит.
-config = { ctrl = "https://${LAZARUS_CONTROL_AT}:7600", ca = "${LAZARUS_CA_PEM}" }
+# Имена в config читает lazarus-host: адрес контроллера (на control-узле, виден с узлов) и CA, которому он верит, — без
+# строк BEGIN и END: с целым PEM следующий up отказан, «the state is not the one this cluster was made with».
+config = { ctrl = "https://${LAZARUS_CONTROL_AT}:7600", ca = "${LAZARUS_CA_BODY}" }
 variables = { LAZARUS_TOKEN = { store = "${LAZARUS_STORE_ID}", name = "host-token" } }
 
 [[cluster.guest_services]]
