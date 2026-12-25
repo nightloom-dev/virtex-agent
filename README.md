@@ -18,7 +18,7 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace; an emulated virtax cluster | latency |
 | Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready, also when the agent is killed or its queue overflows. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
 | The controller moves a machine to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed. In one rehearsal `vim` over SSH went on through five such failures in a row | the same emulated cluster, with our agent. The stopped machine for the ports was prepared by hand, and after the fifth failure a person removed a point: compaction windows were not written yet | recovery time |
-| Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. One full compaction was among them | the same emulated cluster | how long a window lasts and what share of time is protected. The kernel of the emulated worker crashed during one window; the machine came back from the base point of that window, as designed |
+| Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. One full compaction was among them | the same emulated cluster | how long a window lasts and what share of time is protected. During one window the emulator crashed the worker's kernel (a data race in QEMU itself); the machine came back from the base point of that window, as designed |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -60,7 +60,7 @@ sequenceDiagram
 | `lazarus-guest` | inside the protected machine, as a guest service | holds outgoing packets by epoch |
 | `lazarus-host` | on every worker, as a host service | heartbeats, passes calls to the agent |
 | `lazarus-ctrl` | on the control node | epochs, generations, fencing, failover |
-| `lazarus` | the operator's machine | `protect`, `status`, `events` |
+| `lazarus` | the operator's machine | `protect`, `status`, `events`, and `dashboard`, a live screen of the cluster |
 | `lazarus-bench` | the load machine | load, faults, and a verifier that judges the run by what clients saw |
 
 It uses these parts of virtax: points and captures, disk copies, public ports, cluster events, host services (`WhoIs`,
@@ -76,6 +76,10 @@ You need Linux x86_64 with Rust, `just`, `vx` 0.1.18, `ssh` and Docker on your s
 
 Workers need kernel 6.17 or newer, systemd, `/dev/kvm` and password-less `sudo`. On Google Cloud, set
 `net.ipv4.conf.all.rp_filter = 2` on them.
+
+No servers at hand? `e2e/lab` builds either layout from QEMU virtual machines on one Linux machine: `lab.sh up single`,
+then `lab.sh env` prints the variables that would go to `.env`. With nested KVM that is a small but real stand. So far we
+have only run it in emulation, without KVM, where virtax behaves the same but every timing is meaningless.
 
 1. Copy `.env.example` to `.env` and fill it in. The file is ignored by git. The main values:
 
