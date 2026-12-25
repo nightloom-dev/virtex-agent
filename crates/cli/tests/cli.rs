@@ -29,6 +29,8 @@ const TOKEN: &str = "operator-secret-0123";
 struct Script {
     /// `Protect` зовёт это и не отвечает: соединение рвут, пока вызов висит.
     cut: Option<Arc<Notify>>,
+    /// `Status` не отвечает вовсе.
+    mute: bool,
     /// Отказ на `Protect`; без него — успех.
     refuse: Option<&'static str>,
     /// Ответы `Status` по порядку; последний повторяется.
@@ -68,6 +70,9 @@ impl Operator for Fake {
     async fn status(&self, request: Request<UnitsRequest>) -> Result<Response<UnitsAnswer>, Status> {
         check(&request)?;
         self.0.asked.lock().unwrap().push(format!("status {}", request.get_ref().unit));
+        if self.0.mute {
+            std::future::pending::<()>().await;
+        }
         let mut statuses = self.0.statuses.lock().unwrap();
         let next = if statuses.len() > 1 { statuses.pop_front() } else { statuses.front().cloned() };
         next.expect("Status в сценарии").map(Response::new)
@@ -398,6 +403,14 @@ async fn a_broken_connection_is_not_called_a_refusal() {
     let (ok, _, err) = stand.run(&PROTECT).await;
     assert!(!ok);
     assert!(err.starts_with("lazarus: the controller is unreachable ("), "{err}");
+}
+
+#[tokio::test]
+async fn a_controller_that_does_not_answer_is_unreachable() {
+    let stand = stand(Script { mute: true, ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&["status"]).await;
+    assert!(!ok);
+    assert_eq!(err, "lazarus: the controller is unreachable (DeadlineExceeded): no answer to Status\n");
 }
 
 #[tokio::test]
