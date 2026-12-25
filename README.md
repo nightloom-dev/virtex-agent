@@ -160,10 +160,10 @@ Results will go to `results/`, one file per run, with the hardware and the exact
   second. Seen in an emulated cluster. The monotonic clock is not touched: measure intervals with it.
 - **One controller and one ingress node.** Losing either is not survived in this version.
 - **Every epoch makes the disk's chain one layer longer**, and virtax 0.1.18 has no way to shorten it. virtax counts at
-  least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. An empty layer takes almost no real
-  disk, so declare the pool larger than the disk. A longer chain also makes each epoch slower: in an emulated cluster a
-  point took twice as long to become ready at 1,200 layers. A planned move to a short disk is designed (ADR-0023) and not
-  written yet.
+  least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. The real disk takes far less: about
+  1 MiB an epoch plus, at most, the memory changed in it, so declare the pool larger than the disk. A longer chain also
+  makes each epoch slower: in an emulated cluster a point took twice as long to become ready at 1,200 layers. A planned
+  move to a short disk is designed (ADR-0023) and not written yet.
 - **Root inside the machine is trusted.** It can remove the rule that holds the packets.
 
 ## In this repository
