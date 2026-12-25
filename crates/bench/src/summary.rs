@@ -38,6 +38,13 @@ pub struct Refused {
     pub first: Option<String>,
 }
 
+impl Refused {
+    pub fn add(&mut self, why: String) {
+        self.count += 1;
+        self.first.get_or_insert(why);
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Summary {
     pub clients: Vec<Client>,

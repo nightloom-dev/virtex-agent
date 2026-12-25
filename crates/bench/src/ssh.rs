@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::run::{self, CONNECT, DRAIN, History, Signals, Waited};
+use crate::run::{self, At, CONNECT, DRAIN, History, Signals, Waited};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -280,7 +280,8 @@ impl Load {
                 link.exchange(&command(n, Some(n)), |s| answer(s, n)).await?.map(Some)
             }
         };
-        let Waited { reply, call_us: call, took_us: waited } = run::wait_reply(&self.history, me, stop, step).await;
+        let Waited { reply, at: At { call_us: call, took_us: waited } } =
+            run::wait_reply(&self.history, me, stop, step).await;
         let outcome = if matches!(reply, Some(Ok(_))) { Outcome::Ok } else { Outcome::Unknown };
         if session.vim {
             self.history.write(me.client, 1, Op::Append(format!("w{n}.")), key, call, outcome)?;

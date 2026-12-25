@@ -44,7 +44,7 @@ impl Drop for Bench {
 
 impl Bench {
     /// `load` — нагрузка и куда она ходит; `--history` добавляется здесь.
-    pub fn start(name: &str, load: &[&str], flags: &[&str]) -> Self {
+    pub fn start(name: &str, load: &[&str], flags: &[&str], env: &[(&str, &str)]) -> Self {
         let history = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&history);
         let child = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
@@ -52,6 +52,7 @@ impl Bench {
             .arg("--history")
             .arg(&history)
             .args(flags)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -81,6 +82,13 @@ pub fn check_with(history: &Path, flags: &[&str]) -> (Output, Value) {
     let out = command.arg("check").arg(history).args(flags).output().unwrap();
     let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
     (out, report)
+}
+
+/// Отчёт `check` по истории с нарушениями.
+pub fn red(history: &Path) -> Value {
+    let (out, report) = check(history);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    report
 }
 
 pub fn closed(summary: &Value) -> usize {
