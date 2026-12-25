@@ -53,7 +53,8 @@ case $1 in
         if [[ ${STUB_BOOT:-} == covered ]]; then sleep 0.5; else sleep 0.7; fi
         [[ ${STUB_BOOT:-} == open ]] || drop
         touch "$STUB/agent" ;;
-    release) pass; sleep 0.3; [[ ${STUB_BOOT:-} == open ]] || drop ;; # агент выпускает накопленное, а новое снова держит
+    # Агент выпускает накопленное, а новое снова держит.
+    release) pass; sleep "${STUB_RELEASE_S:-0.3}"; [[ ${STUB_BOOT:-} == open ]] || drop ;;
     seal) [[ ${STUB_BOOT:-} == open ]] || drop ;;
 esac
 STUB_GUEST
@@ -197,8 +198,13 @@ EOF
 try без-окна 0 STUB_BOOT=covered <<'EOF' &
 Окно после холодного старта 1: окна не видно: ни одного ответа, попыток
 EOF
-try под-эпохами 0 STUB_SLOW_CAPTURE=1 <<'EOF' &
+# Release длится дольше, чем отказ идёт до узла: без ожидания следующего Capture перезагрузка пришлась бы на него.
+try под-эпохами 0 EXP4_RUNS=0 STUB_SLOW_CAPTURE=1 STUB_RELEASE_S=3 <<'EOF' &
 Перезагрузка эпохи 1 (шёл Capture)
+EOF
+try один-сервер 0 LAZARUS_LAYOUT=single STUB_NODES=single LAZARUS_FAULT_NODES=control EXP4_RUNS=0 <<'EOF' &
+Перезагрузка простой 1 (все точки готовы): control вернулся за
+Окно без правила: [0-9]* мс; пустая база: [0-9]* (RST приходил и без машины: в окно не входит).
 EOF
 try без-снимка 0 STUB_CAPTURES=2 <<'EOF' &
 Перезагрузка эпохи 1 (Capture не шёл: это не замер под эпохами)
