@@ -84,6 +84,13 @@ pub fn check_with(history: &Path, flags: &[&str]) -> (Output, Value) {
     (out, report)
 }
 
+/// Отчёт `check` по истории с нарушениями.
+pub fn red(history: &Path) -> Value {
+    let (out, report) = check(history);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    report
+}
+
 pub fn closed(summary: &Value) -> usize {
     summary["clients"].as_array().unwrap().iter().filter(|c| !c["closed"].is_null()).count()
 }
