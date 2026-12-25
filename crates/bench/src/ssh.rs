@@ -45,8 +45,8 @@ pub struct Args {
     /// Без него — до SIGTERM или SIGINT.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Сколько пробуем прочитать файл vim после прогона.
-    #[arg(long, default_value_t = 10)]
+    /// Сколько пробуем прочитать файл vim после прогона: для этого открывается новая сессия.
+    #[arg(long, default_value_t = CONNECT.as_secs())]
     verify_s: u64,
 }
 
