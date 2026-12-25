@@ -51,7 +51,8 @@ pub(crate) struct Memo {
 
 #[derive(Clone)]
 struct Record {
-    disks: Vec<DiskId>,
+    /// По именам блоков.
+    disks: BTreeMap<String, DiskId>,
     ports: Vec<PublicPort>,
 }
 
@@ -130,7 +131,8 @@ impl Recovery {
                 {
                     return Ok(Some(why));
                 }
-                let disks = machine.iter().flat_map(|now| now.shape.blocks().map(|block| block.disk.clone())).collect();
+                let blocks = machine.iter().flat_map(|now| now.shape.blocks());
+                let disks = blocks.map(|block| (block.name.clone(), block.disk.clone())).collect();
                 let ports = within(limit, cloud.ports(&self.old)).await?;
                 Record { disks, ports }
             }
@@ -151,7 +153,7 @@ impl Recovery {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let record = lock(&self.memo).record.clone();
         let record = record.ok_or_else(|| Failure::Refused("подъём без решения о failover".to_owned()))?;
-        let copies: BTreeMap<_, _> = within(limit, cloud.copy_disks(&self.point, self.term)).await?;
+        let copies = within(limit, cloud.copy_disks(&self.point, self.term, &record.disks)).await?;
         self.tell(common, Step::Disks);
         let marks = [(STANDBY, self.standby.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
@@ -165,7 +167,8 @@ impl Recovery {
             within(limit, cloud.move_port(port, &machine)).await?;
         }
         self.tell(common, Step::Ports);
-        let raised = |status| Raised { machine: machine.clone(), disks: record.disks.clone(), status };
+        let raised =
+            |status| Raised { machine: machine.clone(), disks: record.disks.values().cloned().collect(), status };
         if !self.start(common, &machine, &record.ports).await? {
             return Ok(raised(None));
         }

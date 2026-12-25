@@ -55,8 +55,14 @@ pub trait Failover: Send + Sync {
     async fn remove(&self, machine: &str) -> Result<(), Failure>;
     /// Диск старой машины. Звать, когда из её точек поднимать больше нечего.
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
-    /// Готовые копии всех дисков точки по именам блоков.
-    async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure>;
+    /// Готовые копии всех дисков точки по именам блоков. `old` — диски старой машины по тем же именам: имя и метки
+    /// пользователя копия берёт у них, замороженный диск точки их не несёт.
+    async fn copy_disks(
+        &self,
+        point: &str,
+        term: u64,
+        old: &BTreeMap<String, DiskId>,
+    ) -> Result<BTreeMap<String, DiskId>, Failure>;
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
     /// выходом. Ответ не значит, что она работает.
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure>;
@@ -123,7 +129,12 @@ impl Failover for Virtax {
         Ok(())
     }
 
-    async fn copy_disks(&self, point: &str, term: u64) -> Result<BTreeMap<String, DiskId>, Failure> {
+    async fn copy_disks(
+        &self,
+        point: &str,
+        term: u64,
+        old: &BTreeMap<String, DiskId>,
+    ) -> Result<BTreeMap<String, DiskId>, Failure> {
         let kept = self.client.point(point).get().await?;
         let mut copies = BTreeMap::new();
         for (number, held) in kept.disks.iter().enumerate() {
@@ -135,9 +146,23 @@ impl Failover for Virtax {
             let copy = match made {
                 Some(copy) => copy.id,
                 None => {
-                    let mut all = self.client.disk(&held.disk).get().await?.labels;
+                    let before = match old.get(&held.name) {
+                        Some(disk) => found(self.client.disk(disk).get().await)?,
+                        None => None,
+                    };
+                    // Старого диска уже нет — берём что есть у замороженного.
+                    let before = match before {
+                        Some(disk) => disk,
+                        None => self.client.disk(&held.disk).get().await?,
+                    };
+                    let mut all = before.labels;
+                    // Наши метки прошлого failover заменяются, а не копятся.
+                    all.retain(|key, _| !key.starts_with("lazarus."));
                     all.extend(labels.map(|(key, value)| (key.to_owned(), value)));
-                    let copy = self.client.disk(&held.disk).copy();
+                    let mut copy = self.client.disk(&held.disk).copy();
+                    if !before.name.is_empty() {
+                        copy = copy.name(before.name);
+                    }
                     all.into_iter().fold(copy, |copy, (key, value)| copy.label(key, value)).await?.id
                 }
             };
