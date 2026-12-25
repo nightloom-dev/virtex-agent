@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-use common::{Bench, check, check_with, closed, free_port, signal, within};
+use common::{Bench, check, check_with, closed, free_port, red, signal, within};
 
 use lazarus_bench::check::{Failures, Fault, Keeps, Offset, Window};
 use lazarus_bench::history::{Op, Outcome, Record, parse};
@@ -114,8 +114,7 @@ fn restart_without_save_under_load_loses_named_keys() {
 
     let records = parse(&std::fs::read_to_string(&history).unwrap()).unwrap();
     assert_eq!(records.iter().filter(|r| matches!(r.op, Op::Closed(_))).count(), 4);
-    let (out, report) = check(&history);
-    assert_eq!(out.status.code(), Some(1), "{report}");
+    let report = red(&history);
     let lost: Vec<&str> = report["violations"]
         .as_array()
         .unwrap()
