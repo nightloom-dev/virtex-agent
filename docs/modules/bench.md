@@ -15,7 +15,8 @@
 - `lazarus-bench redis --to ХОСТ:ПОРТ --history ФАЙЛ [--clients N] [--no-keepalive K] [--value-bytes B] [--pause-ms M]
   [--seconds S] [--verify-s V]`. Конец — через S секунд, по SIGTERM/SIGINT или когда оборвались все соединения; на ответ
   ждём ещё до 5 с (клиентов `no-keepalive` не ждём). В stdout — сводка JSON (`summary::Summary`, она же у всех нагрузок):
-  `clients[]` (`client`, `group`, `acked` — записи, `closed` — `null` или `{at_us, why}`, `longest_us`), `acked`,
+  `clients[]` (`client`, `group`, `acked` — записи, `closed` и `changed` — `null` или `{at_us, why}`, `opened_us` — ответ
+  оболочки `ssh` при открытии или `null`, `longest_us`), `acked`,
   `seconds`, `rps`, `p50_us`/`p95_us`/`p99_us`, `capped_refused`, `refused` (`{count, first}` — ответы с ошибкой),
   `unread`. Код 0, в том числе с обрывами; 2 — не подключились вовсе или не пишется история.
 - `lazarus-bench postgres --to ХОСТ:ПОРТ --user ИМЯ --database БАЗА --history ФАЙЛ [--clients N] [--no-keepalive K]
@@ -26,7 +27,8 @@
 - `lazarus-bench ssh --to ХОСТ:ПОРТ --user ИМЯ --key ФАЙЛ --history ФАЙЛ [--no-keepalive N] [--pause-ms M]
   [--seconds S] [--verify-s V]` — конец и коды как у `redis`. Ещё `same`: PID и boot_id оболочек прежние, uptime не шёл
   назад; `unread` — необорванные сессии с keepalive, чью память проверить не вышло. `clients[]`: 1 — оболочка,
-  2 — `vim`, с 3 — без keepalive.
+  2 — `vim`, с 3 — без keepalive. `changed` — первый ответ оболочки с переменой: «другой PID», «другой boot_id», «uptime
+  назад». Открытие сессии — до 60 с; столько же по умолчанию `--verify-s`: файл `vim` в конце читает новая сессия.
 - `lazarus-bench check ИСТОРИЯ [--failures ФАЙЛ]` — `check::Report` строкой JSON; код 1 при нарушениях, 2 — не разобрано.
   Файл отказов — `check::Failures`.
 - `lazarus-bench report ПАПКА… --out БАЗА` — отчёт серии: БАЗА.json и БАЗА.md. Отказов bench не вызывает. Код 0 — в

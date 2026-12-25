@@ -12,8 +12,9 @@ pub enum Group {
     NoKeepalive,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Closed {
+/// Что и когда случилось с клиентом, по часам bench.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Moment {
     pub at_us: i64,
     pub why: String,
 }
@@ -24,12 +25,19 @@ pub struct Client {
     pub group: Group,
     /// Подтверждённые записи.
     pub acked: u64,
-    pub closed: Option<Closed>,
+    pub closed: Option<Moment>,
+    /// Нагрузка `ssh`: когда оболочка ответила при открытии. В истории этого ответа нет, а перемену сравнивают и с ним.
+    pub opened_us: Option<i64>,
+    /// Нагрузка `ssh`: первый ответ оболочки, где сменилось то, что меняться не должно.
+    pub changed: Option<Moment>,
     /// Самое долгое ожидание ответа, в том числе не дождавшееся.
     pub longest_us: i64,
     #[serde(skip)]
     pub latencies: Vec<i64>,
 }
+
+/// Причина `changed`, которую откат к базовой точке объясняет; остальные — «другой PID» и «другой boot_id».
+pub const UPTIME_BACK: &str = "uptime назад";
 
 /// Команды, на которые сервер ответил ошибкой.
 #[derive(Default, Serialize, Deserialize)]
