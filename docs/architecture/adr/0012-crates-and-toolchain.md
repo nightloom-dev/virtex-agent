@@ -32,7 +32,7 @@ musl, лицензии из `deny.toml`, лишнего не тащить. SDK `
 - **virtax:** `virtax` с фичей `tool`: публичного вызова `Cluster/Events` в SDK нет, до него дотягиваемся через
   `Client::services()`. Ещё `virtax-control-api` и `virtax-cluster-proto` — типы proto, сокет воркера `Hosted`, серверные
   трейты для подделки. Все три — ровно `=0.1.18` (ADR-0008).
-- **Данные и конфиги:** `serde`, `serde_json`, `toml`. **Команды:** `clap` — только `ctrl`, `cli`, `bench`; агент и хост
+- **Данные и конфиги:** `serde`, `serde_json`. **Команды:** `clap` — только `ctrl`, `cli`, `bench`; агент и хост
   разбирают свои три аргумента сами. **Журнал:** `tracing`, `tracing-subscriber`. **Ошибки в бинарях:** `anyhow`.
 - **bench:** Redis — свой маленький клиент RESP, чтобы видеть каждую оборванную команду; Postgres — `tokio-postgres`;
   SSH — программа `ssh`. Keepalive — `socket2`. Случайность с зерном — `fastrand`.
