@@ -1932,8 +1932,8 @@ impl Rig {
 async fn protect_makes_one_parking_for_two_ports_of_one_card() {
     let mut rig = rig(settings()).await;
     let unit = rig.machine().await;
-    let _hosts = [rig.host(0).await, rig.host(1).await];
     let ports = [published(&rig, &unit).await, published(&rig, &unit).await];
+    let _hosts = [rig.host(0).await, rig.host(1).await];
     rig.protected(&unit).await;
     rig.parked().await;
 

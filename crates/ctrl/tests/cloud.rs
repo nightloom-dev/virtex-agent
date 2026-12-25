@@ -485,13 +485,19 @@ async fn abandoned_parking_is_finished_with_the_same_disk_and_network() {
     assert_eq!(networks().await.expect("сети").len(), 1);
 }
 
+/// Готовая точка новой машины.
+async fn kept(client: &Client, cloud: &Virtax) -> String {
+    let of = machine(client).await;
+    let point = cloud.capture(&of, &mark(1)).await.expect("снимок").id.to_string();
+    ready(client, &point).await;
+    point
+}
+
 /// Подделка отдаёт имя и метки и замороженным дискам точки, virtax — нет: здесь старый диск от них отличается.
 #[tokio::test]
 async fn copy_takes_name_and_labels_from_the_old_disk() {
     let (_fake, client, cloud) = start().await;
-    let machine = machine(&client).await;
-    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
-    ready(&client, &point).await;
+    let point = kept(&client, &cloud).await;
     let create = client.disks().create(Bytes::gib(1)).name("pgdata").label("owner", "me");
     let old = create.label("lazarus.term", "2").label("lazarus.gone", "x").wait().await.expect("старый диск");
     let old = BTreeMap::from([("boot".to_owned(), old.id)]);
