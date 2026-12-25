@@ -432,6 +432,8 @@ class Stand:
             answer = json.loads(status(dropped=self.dropped))
             answer["now_us"] = self.run.now
             mine = answer["units"][1]
+            mine["unit"] = self.run.unit
+            answer["units"][0]["unit"] = "mch_other"  # id наших машин растут и дошли бы до чужой
             answer["run"] = self.run.life
             steps = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
             state = "RESTORING" if self.verdict_at or steps[-1:] not in ([], ["PROMOTED"]) else "PROTECTED"

@@ -43,6 +43,10 @@ ctrl:
 check-deploy:
     deploy/test.sh
 
+# серия из 50 отказов и контрольный прогон без Lazarus: just bench [--failures N] [--per-machine K]
+bench *flags:
+    exec deploy/run/bench.sh {{flags}}
+
 # сценарий приёмки на стенде: just e2e 1 (e2e/README.md)
 e2e n:
     exec e2e/ac-{{n}}.sh
