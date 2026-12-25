@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -501,7 +501,7 @@ async fn broken_disk_counter_is_unknown_and_epochs_go_on() {
     let over = r#"mount --bind "$2" /sys/block && exec "$0" "$1""#;
     let mut command = Command::new("unshare");
     command.args(["-m", "sh", "-c", over, env!("CARGO_BIN_EXE_lazarus-guest")]).arg(&socket).arg(&sys);
-    command.stderr(Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
     let mut agent = launch(command, &socket).await;
 
     for epoch in 1..=2 {
