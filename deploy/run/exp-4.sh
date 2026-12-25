@@ -227,8 +227,12 @@ epochs_stop() {
     EPOCHS=''
 }
 
+capturing() { [[ $(tail -n 1 "$OWNED/epochs") == *начал* ]]; }
+
 reboot_round() { # ВИД НОМЕР
-    local node fault at up_at back note
+    local node fault at up_at back note norst=0
+    # На одном сервере публичный адрес у него самого: пока не встал ingress, RST шлёт ядро сервера, а не машина.
+    [[ $LAZARUS_LAYOUT == cluster ]] || norst=1
     [[ -n $MACHINE ]] || up
     status || die "агент не отвечает перед отказом: $(<"$VX_ERROR")"
     BOOT=${ANSWER[6]} GUARD_EPOCH=${ANSWER[2]:-0} node=$(worker_node "$PLACE")
@@ -243,6 +247,7 @@ reboot_round() { # ВИД НОМЕР
         epochs </dev/null >/dev/null 2>&1 &
         EPOCHS=$!
         within "$EXP4_READY_TIMEOUT" "первая точка под эпохами" grep -q готова "$OWNED/epochs"
+        try_for "$EXP4_READY_TIMEOUT" capturing || true # не начался — так и скажет строка результата
     fi
     probes_start "$OWNED/reboot-$1-$2"
     SUSPECT=1
@@ -256,7 +261,7 @@ reboot_round() { # ВИД НОМЕР
     fi
     back=$(node_back "$node" "$FAULT_BACK_S")
     say "- Перезагрузка $1 $2 ($note): $back."
-    if came_up "$up_at" 0 "Перезагрузка $1 $2" "$EXP4_BACK_S"; then
+    if came_up "$up_at" "$norst" "Перезагрузка $1 $2" "$EXP4_BACK_S"; then
         BACK[$1]+="да "
     else
         BACK[$1]+="нет "
