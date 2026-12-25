@@ -128,6 +128,15 @@ load_alive() {
         kill -0 "$pid" 2>/dev/null || die "нагрузка ${LOAD[$pid]} кончилась раньше времени: закрылись все её соединения"
     done
 }
+# loads_written — у каждой нагрузки есть подтверждённая запись: та, что ещё подключается, отказа не застанет. Нагрузок
+# нет — ждать нечего.
+loads_written() {
+    local pid
+    for pid in "${!LOAD[@]}"; do
+        within "$E2E_WAIT_S" "первая запись нагрузки ${LOAD[$pid]}" \
+            grep -qsE '"op":"(write|append)".*"outcome":"ok"' "$RUN/history-${LOAD[$pid]}.jsonl"
+    done
+}
 # load_whole — за весь прогон не оборвалось ни одно.
 load_whole() {
     jq -es 'all(.[]; (.clients | length) > 0 and all(.clients[]; .closed == null))' "$RUN"/load-*.json >/dev/null
@@ -144,6 +153,7 @@ failover() {
     within "$E2E_WAIT_S" "ответ машины" identity
     more_epochs 2 # последняя точка — новее строки identity: иначе uptime законно отступил бы
     load_alive # без нагрузки отказ ничего не покажет
+    loads_written
     term=$(unit .term)
     "$@" >>"$RUN/faults.jsonl"
     within "$E2E_WAIT_S" "снова под защитой, term больше $term" unit_is ".state == \"PROTECTED\" and .term > $term"

@@ -103,17 +103,23 @@ revived() {
     [[ $1 != vmm ]] || vx machine start "$MACHINE" --json >/dev/null 2>&1 || true
     redis_answers
 }
+# Свежему порту ingress первое время отвечает RST, а Postgres пробует подключиться один раз (agent.sh, client).
+answers() { timeout 5 bash -c ': <>"/dev/tcp/$0/$1"' "${1%:*}" "${1##*:}" 2>/dev/null; }
 # control_round — та же машина без агента и защиты, по отказу каждого вида, на каждый — своя нагрузка.
 control_round() {
-    local kind node
+    local kind node at
     AGENT_SERVICE=()
     pool_has "$BENCH_SPARE" "$PLACE" 60
     run_meta "$RUN" false
     machine_start
     node=$(worker_node "$PLACE")
+    for at in "$TARGET" "$PG_AT" "$SHELL_AT"; do
+        within "$E2E_WAIT_S" "порт машины снаружи" answers "$at"
+    done
     for kind in "${KINDS[@]}"; do
         # Сверка начинается, когда оборвались все соединения, — возможно, задолго до возвращения узла.
         loads_up --verify-s $((CUT_S + E2E_WAIT_S))
+        loads_written
         sleep "$BENCH_WARM_S"
         case $kind in
             reboot) fault_reboot "$node" >>"$RUN/faults.jsonl" ;;
@@ -129,12 +135,16 @@ control_round() {
 
 # Всё, что завёл раунд, убирается вместе с ним: место в пуле возвращает только удаление дисков (A-37).
 round_end() {
-    local code=$? rc
+    local code=$? rc pid
     trap '' INT TERM HUP
     set +e
     ((code == 0)) || say "раунд ${RUN##*/} прерван, код $code${WHY:+ — $WHY}"
     # SIGKILL: по SIGTERM нагрузка ещё долго сверялась бы с машиной, которой уже нет.
-    ((${#LOAD[@]} == 0)) || { kill -KILL "${!LOAD[@]}" && wait "${!LOAD[@]}"; } 2>/dev/null
+    # Сначала дети: ssh этой нагрузки без неё остался бы жить.
+    for pid in "${!LOAD[@]}"; do
+        pkill -KILL -P "$pid"
+        { kill -KILL "$pid" && wait "$pid"; } 2>/dev/null
+    done
     [[ -z ${CLOCK:-} ]] || clock_stop
     [[ -z ${HEALTH:-} ]] || kill "$HEALTH" 2>/dev/null
     unit_cleanup >>"$RESULT" 2>&1
@@ -150,7 +160,8 @@ round_end() {
 }
 
 # in_round ПАПКА КОМАНДА… — раунд в подоболочке: его провал не кончает серию. Код — в ROUND_CODE, законченный раунд
-# помечен файлом done. Звать не в условии: там set -e внутри не действует. В фоне — чтобы сигнал дошёл сразу.
+# помечен файлом done. Звать не в условии: там set -e внутри не действует. В фоне — чтобы скрипт принял сигнал, не
+# дожидаясь конца раунда; сам раунд получит TERM, когда кончится его текущая команда (так и vx machine create --wait).
 in_round() {
     RUN=$ALL/$1
     mkdir "$RUN"
@@ -219,7 +230,7 @@ result_cleanup bench_stop # раньше уборки узлов и машин �
 # shellcheck source=deploy/run/faults.sh
 . "$ROOT/deploy/run/faults.sh"
 need LAZARUS_CTRL LAZARUS_TOKEN LAZARUS_PUBLIC_ADDRESS LAZARUS_DEMO_IMAGE
-need_cmd lazarus lazarus-bench jq ssh-keygen openssl
+need_cmd lazarus lazarus-bench jq ssh-keygen openssl pkill
 [[ $LAZARUS_LAYOUT == cluster ]] || die "нужен кластер: на одном сервере машину поднимать негде"
 list=$(workers)
 for node in $list; do fault_allowed "$node"; done # машина переезжает с воркера на воркер

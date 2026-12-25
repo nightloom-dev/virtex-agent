@@ -8,8 +8,10 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import unittest
+from itertools import pairwise
 
 from test_scripts import ROOT, STUB, Play, Stand
 from test_verdict import MS, SECOND, Run
@@ -33,6 +35,11 @@ clock_follow() {
 """
 
 
+def line(record):
+    """Строка истории, как её пишет lazarus-bench: без пробелов."""
+    return json.dumps(record, separators=(",", ":")) + "\n"
+
+
 class Bench(Stand):
     GOOD = {
         **Stand.GOOD,
@@ -41,12 +48,18 @@ class Bench(Stand):
         "torn": False,  # после обрыва сети у нагрузок есть оборванное соединение
     }
 
+    ports = {}  # порт машины → порт на 127.0.0.1, который за ним слушает
+
     def __init__(self, **odd):
         super().__init__(**odd)
+        self.calls = []  # команды стенду по порядку
+        self.left_over = []  # что было живо, когда раунд заводил свою сеть
         self.guarded, self.lost_at, self.histories = False, 0, set()
 
     def answer(self, call, name, args):
         call.args = args
+        with self.lock:
+            self.calls.append(" ".join([name, *args]))
         return super().answer(call, name, args)
 
     def vx(self, call, args, line):
@@ -56,6 +69,14 @@ class Bench(Stand):
             return call.out(json.dumps({"members": members}))
         if args[:2] == ["machine", "start"]:
             return None
+        if args[:2] == ["network", "create"]:
+            self.left_over.append(sorted(self.live.values()))
+        if args[:2] == ["port", "allocate"]:
+            self.count["port"] += 1
+            made = f"prt_{self.count['port']}"
+            self.live[made] = "port"
+            inside = int(args[args.index("--to") + 1].rsplit(":", 1)[1])
+            return call.out(json.dumps({"id": made, "port": self.ports[inside]}))
         answer = super().vx(call, args, line)
         if args[:2] == ["machine", "create"]:  # новый раунд: другая машина, и у неё свой журнал
             self.machine, now = f"mch_{self.count['machine']}", self.run.now
@@ -78,7 +99,7 @@ class Bench(Stand):
             for path in self.histories:
                 with path.open("a", encoding="utf-8") as f:
                     record = {"client": 1, "conn": 1, "op": "closed", "value": "сброс", "key": ""}
-                    f.write(json.dumps({**record, "call_us": self.run.now, "outcome": "ok"}) + "\n")
+                    f.write(line({**record, "call_us": self.run.now, "outcome": "ok"}))
         if self.guarded or what == "back":
             return super().fault(call, what, target, *more)
         node = "worker1" if what == "vmm" else target
@@ -99,9 +120,10 @@ class Bench(Stand):
             start, lost, self.run.now = self.run.now, self.lost_at, self.run.now + MS
             self.clients.append(call)
             self.histories.add(path)
-        head = {"client": 1, "conn": 1, "key": path.stem, "outcome": "ok"}
-        write = {**head, "op": "write", "value": path.stem, "call_us": start, "return_us": start + MS}
-        path.write_text(json.dumps(write) + "\n", encoding="utf-8")
+        head = {"client": 1, "conn": 1}
+        write = {**head, "op": "write", "value": path.stem, "key": path.stem, "call_us": start}
+        write |= {"return_us": start + MS, "outcome": "ok"}
+        path.write_text(line(write), encoding="utf-8")
         call.rfile.readline()  # SIGTERM или SIGKILL
         with self.lock:
             self.clients.remove(call)
@@ -109,9 +131,10 @@ class Bench(Stand):
             self.load(bool(self.clients))
             end = self.run.now = self.run.now + MS
         value = None if self.lost_at > max(start, lost) else path.stem
-        read = {**head, "conn": 2, "client": 2, "op": "read", "value": value, "call_us": end - MS, "return_us": end}
+        read = {"client": 2, "conn": 2, "op": "read", "value": value, "key": path.stem, "call_us": end - MS}
+        read |= {"return_us": end, "outcome": "ok"}
         with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(read) + "\n")
+            f.write(line(read))
         client = {"client": 1, "group": "plain", "acked": 1, "closed": None, "longest_us": MS}
         summary = {"clients": [client], "acked": 1, "seconds": (end - start) / SECOND, "rps": 1.0, "unread": 0}
         call.out(json.dumps({**summary, "refused": {"count": 0, "first": None}}))
@@ -130,14 +153,31 @@ class BenchRun(Play):
         subprocess.run(["git", "-C", cls.home, "add", "."], check=True)
         author = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
         subprocess.run(["git", "-C", cls.home, *author, "commit", "-q", "-m", "bench"], check=True)
+        cls.listeners = {inside: socket.create_server(("127.0.0.1", 0), backlog=128) for inside in (6379, 5432, 22)}
+        for listener in cls.listeners.values():
+            cls.addClassCleanup(listener.close)
+            listener.setblocking(False)
+        Bench.ports = {inside: listener.getsockname()[1] for inside, listener in cls.listeners.items()}
 
     def setUp(self):
         for part in ("results", ".lazarus-state/runs"):
             shutil.rmtree(self.home / part, ignore_errors=True)
 
-    def bench(self, stand, failures=6, **env):
-        row = ["--failures", str(failures), "--per-machine", "3"]
-        demo = {"LAZARUS_DEMO_IMAGE": "registry.invalid/lazarus-demo:t"}
+    def connected(self):
+        """Порты машины, к которым кто-то подключался с прошлого вызова."""
+        found = set()
+        for inside, listener in self.listeners.items():
+            while True:
+                try:
+                    listener.accept()[0].close()
+                except BlockingIOError:
+                    break
+                found.add(inside)
+        return found
+
+    def bench(self, stand, failures=6, per_machine=3, **env):
+        row = ["--failures", str(failures), "--per-machine", str(per_machine)]
+        demo = {"LAZARUS_DEMO_IMAGE": "registry.invalid/lazarus-demo:t", "LAZARUS_PUBLIC_AT": "127.0.0.1"}
         return self.play("../deploy/run/bench.sh", stand, *row, **demo, **env)
 
     def reports(self):
@@ -156,12 +196,30 @@ class BenchRun(Play):
         return out
 
     def test_series_and_control(self):
-        code, out = self.bench(stand := Bench())
+        self.connected()
+        code, out = self.bench(stand := Bench(), per_machine=4)
         self.assertEqual((code, "итог: успех" in out), (0, True), out)
-        # После vmm нагрузки заведены заново; в контроле — на каждый отказ свои.
+        # Виды идут по кругу через раунды. После vmm нагрузки заведены заново; в контроле — на каждый отказ свои.
         three = ["reboot", "vmm", "cut"]
-        rounds = {"control": (three, 9, True), "series-001": (three, 6, True), "series-002": (three, 6, True)}
+        rounds = {
+            "control": (three, 9, True),
+            "series-001": ([*three, "reboot"], 6, True),
+            "series-002": (["vmm", "cut"], 6, True),
+        }
         self.assertEqual(self.folders(), rounds)
+        self.assertEqual(stand.left_over, [[], [], []], "машина и диски раунда убраны вместе с ним")
+        calls = stand.calls
+        nets = [i for i, call in enumerate(calls) if call.startswith("vx network create")]
+        for before, after in pairwise(nets):
+            gone = max(i for i in range(before, after) if calls[i].startswith("vx network remove"))
+            self.assertIn("vx cluster pool --json", calls[gone:after], "место в пуле — перед каждым раундом")
+        agent = ["lazarus-guest" in call for call in calls if call.startswith("vx machine create")]
+        self.assertEqual(agent, [True, True, False], "в контроле машина без агента")
+        loads = [(i > nets[-1], "--verify-s" in c) for i, c in enumerate(calls) if "--history" in c]
+        self.assertEqual(set(loads), {(False, False), (True, True)}, "--verify-s — у нагрузок контроля и только у них")
+        started = [call for call in calls[nets[-1] :] if call.startswith("vx machine start ")]
+        self.assertEqual(len(started), 1, "после vmm машину без агента поднимаем сами")
+        self.assertEqual(self.connected(), {6379, 5432, 22}, "до нагрузки контроль дождался портов снаружи")
         reports = self.reports()
         self.assertEqual(sorted(reports), ["bench", "bench-control"])
         self.assertEqual(reports["bench"]["header"]["protected"], True)
@@ -179,11 +237,13 @@ class BenchRun(Play):
     def test_fast_reboot_and_torn_connections(self):
         code, out = self.bench(Bench(fast=True, torn=True), failures=3)
         self.assertEqual(code, 0, out)
-        # Заново: после быстрой перезагрузки, после vmm и, перед отчётом раунда, ничего после обрыва.
+        # Заново: после быстрой перезагрузки и после vmm; после обрыва в конце раунда — ничего.
         self.assertEqual(self.folders()["series-001"], (["reboot-fast", "vmm", "cut"], 9, True), out)
-        code, out = self.bench(Bench(torn=True), failures=4)
+        shutil.rmtree(self.home / ".lazarus-state/runs")
+        code, out = self.bench(Bench(torn=True), failures=4, per_machine=4)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.folders()["series-002"][1], 3, out)
+        # Порванная обрывом заведена заново перед следующим отказом.
+        self.assertEqual(self.folders()["series-001"], (["reboot", "vmm", "cut", "reboot"], 9, True), out)
 
     def test_control_that_loses_nothing(self):
         code, out = self.bench(Bench(harmless=True), failures=3)
