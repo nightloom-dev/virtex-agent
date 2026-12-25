@@ -1,6 +1,7 @@
 //! Действия контроллера на подделке через настоящий SDK. Задержки, которые тест не должен пережидать, он ставит в час и
 //! проматывает часы.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
@@ -293,8 +294,8 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
         cloud.remove(&old).await.expect("удаление");
         cloud.stop(&old).await.expect("останавливать нечего");
     }
-    let copies = cloud.copy_disks(&point, 4).await.expect("копии");
-    assert_eq!(cloud.copy_disks(&point, 4).await.expect("повтор"), copies);
+    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии");
+    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("повтор"), copies);
     assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
     let new = cloud.raise(&point, &copies, &onto(7)).await.expect("машина");
     assert_eq!(cloud.raise(&point, &copies, &onto(7)).await.expect("повтор"), new);
@@ -302,7 +303,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
         cloud.move_port(&ports[0], &new).await.expect("на новую машину");
         cloud.running(&new, WITHIN).await.expect("работает");
     }
-    assert_eq!(cloud.copy_disks(&point, 4).await.expect("копии заняты машиной"), copies);
+    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии заняты машиной"), copies);
     for disk in disks_of(&before) {
         cloud.remove_disk(disk.as_ref()).await.expect("старый диск");
         cloud.remove_disk(disk.as_ref()).await.expect("повтор");
@@ -412,7 +413,7 @@ async fn machines_with_the_same_term_are_not_mixed_up() {
         assert_eq!(ports.len(), 1);
         cloud.stop(id).await.expect("остановка");
         cloud.remove(id).await.expect("удаление");
-        let copies = cloud.copy_disks(point, 4).await.expect("копии");
+        let copies = cloud.copy_disks(point, 4, &BTreeMap::new()).await.expect("копии");
         let made = cloud.raise(point, &copies, &onto(1)).await.expect("машина");
         cloud.move_port(&ports[0], &made).await.expect("на новую машину");
         let machine = read(&client, &made).await;
@@ -447,10 +448,63 @@ async fn machine_that_does_not_start_is_reported_with_its_worker() {
     cloud.stop(&old).await.expect("остановка");
     until(&client, &old, Phase::Stopped).await;
     cloud.remove(&old).await.expect("удаление");
-    let copies = cloud.copy_disks(&point, 4).await.expect("копии");
+    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии");
     fake.set_delays(Delays { start: HOUR * 2, ..Delays::default() });
     let new = cloud.raise(&point, &copies, &onto(1)).await.expect("машина");
     tokio::time::pause();
     let late = cloud.running(&new, HOUR).await;
     assert!(matches!(&late, Err(Failure::Retry(why)) if why.contains(WORKERS[1])), "{late:?}");
+}
+
+#[tokio::test]
+async fn parking_with_only_one_of_the_cards_does_not_fit() {
+    let (_fake, _client, cloud) = start().await;
+    let parking = cloud.parking(&card()).await.expect("стоянка");
+    let both = ["net0".to_owned(), "lan0".to_owned()];
+    assert_eq!(cloud.parked(&both).await, Ok(None));
+    assert_eq!(cloud.parked(&card()).await, Ok(Some(parking)));
+}
+
+#[tokio::test]
+async fn abandoned_parking_is_finished_with_the_same_disk_and_network() {
+    let (fake, client, cloud) = start().await;
+    fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
+    let late = tokio::time::timeout(Duration::from_millis(500), cloud.parking(&card())).await;
+    assert!(late.is_err(), "{late:?}");
+    let disks = || client.disks().list().label("lazarus", "parking");
+    let networks = || client.networks().list().label("lazarus", "parking");
+    let disk = disks().await.expect("диски")[0].id.clone();
+    let network = networks().await.expect("сети")[0].id.clone();
+
+    an_hour_later().await;
+    let parking = cloud.parking(&card()).await.expect("стоянка");
+    let made = read(&client, &parking).await;
+    assert_eq!(disks_of(&made), [disk]);
+    assert_eq!(made.shape.nets().next().expect("карта").network, network);
+    assert_eq!(disks().await.expect("диски").len(), 1);
+    assert_eq!(networks().await.expect("сети").len(), 1);
+}
+
+/// Подделка отдаёт имя и метки и замороженным дискам точки, virtax — нет: здесь старый диск от них отличается.
+#[tokio::test]
+async fn copy_takes_name_and_labels_from_the_old_disk() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
+    ready(&client, &point).await;
+    let create = client.disks().create(Bytes::gib(1)).name("pgdata").label("owner", "me");
+    let old = create.label("lazarus.term", "2").label("lazarus.gone", "x").wait().await.expect("старый диск");
+    let old = BTreeMap::from([("boot".to_owned(), old.id)]);
+
+    let copies = cloud.copy_disks(&point, 4, &old).await.expect("копии");
+    assert_eq!(cloud.copy_disks(&point, 4, &old).await.expect("повтор"), copies);
+    let copy = client.disk(&copies["boot"]).get().await.expect("копия");
+    assert_eq!(copy.name, "pgdata");
+    let ours = [("lazarus.block", "0"), ("lazarus.point", &point), ("lazarus.term", "4"), ("owner", "me")];
+    let ours = ours.map(|(key, value)| (key.to_owned(), value.to_owned()));
+    assert_eq!(copy.labels, BTreeMap::from(ours));
+
+    // Старого диска уже нет — не ошибка.
+    cloud.remove_disk(old["boot"].as_ref()).await.expect("старый диск");
+    cloud.copy_disks(&point, 5, &old).await.expect("копии без старого диска");
 }

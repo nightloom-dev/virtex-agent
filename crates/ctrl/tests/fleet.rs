@@ -934,7 +934,7 @@ async fn protect_answers_before_the_base_point() {
     assert_eq!(unit.state(), State::Arming);
 }
 
-/// Публичный порт на машину и стоянка под него: её заводит защита (lazarus-85h), здесь — тест.
+/// Публичный порт на машину. Стоянку под него заводит защита; [`parking`] — чтобы не ждать её.
 async fn published(rig: &Rig, machine: &str) -> String {
     let public = rig.client.ports().allocate("public", PortProtocol::Tcp);
     let public = public.to(Target::new(machine, "net0", 6379)).await.expect("порт");
@@ -1154,13 +1154,15 @@ async fn without_a_parking_the_failover_goes_on_with_an_alarm() {
     let unit = rig.machine().await;
     let _hosts = [rig.host(0).await, rig.host(1).await];
     let port = published(&rig, &unit).await;
+    // Диск стоянки не готовится: защита её не заведёт.
+    rig.fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
     rig.protected(&unit).await;
     rig.fake.kill_vmm(&unit).expect("VMM убит");
     rig.failed_over(&unit).await;
     let now = rig.unit();
     assert_eq!(rig.fake.reach(&port), Some(Reach::Machine(now.machine)));
     let alarms = rig.alarms();
-    assert!(alarms.iter().any(|alarm| alarm.raised && alarm.text.contains("стоянки нет")), "{alarms:?}");
+    assert!(alarms.iter().any(|alarm| alarm.raised && alarm.text.contains("порты без стоянки")), "{alarms:?}");
     // Тревоги старой машины к новой не относятся.
     assert!(now.alarm.is_empty() && !alarms.last().expect("снята").raised, "{alarms:?}");
     assert!(rig.client.machines().list().label("lazarus", "parking").await.expect("машины").is_empty());
@@ -1906,4 +1908,122 @@ async fn protection_of_a_raised_machine_ends_with_nothing_left_of_the_old_one() 
     // `switch_off` заменил все метки: прежние, без `lazarus.protect`, возвращаем.
     rig.client.machine(new.as_str()).update().labels(labels).await.expect("метки");
     rig.protected(&new).await;
+}
+
+impl Rig {
+    /// Машины-стоянки, заведённые и остановленные.
+    async fn parkings(&self) -> usize {
+        let listed = self.client.machines().list().label("lazarus", "parking").await.expect("машины");
+        listed.iter().filter(|parked| parked.wanted == virtax::Phase::Stopped).count()
+    }
+
+    async fn parked(&self) {
+        tokio::time::timeout(WITHIN, async {
+            while self.parkings().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("стоянка заведена");
+    }
+}
+
+#[tokio::test]
+async fn protect_makes_one_parking_for_two_ports_of_one_card() {
+    let mut rig = rig(settings()).await;
+    let unit = rig.machine().await;
+    let _hosts = [rig.host(0).await, rig.host(1).await];
+    let ports = [published(&rig, &unit).await, published(&rig, &unit).await];
+    rig.protected(&unit).await;
+    rig.parked().await;
+
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.failed_over(&unit).await;
+    let new = rig.unit().machine;
+    for port in &ports {
+        assert_eq!(rig.fake.reach(port), Some(Reach::Machine(new.clone())));
+        assert!(!rig.fake.reached(port).contains(&Reach::Refused));
+    }
+    assert_eq!(rig.parkings().await, 1);
+    let alarms = rig.alarms();
+    assert!(alarms.iter().all(|alarm| !alarm.text.contains("стоянк")), "{alarms:?}");
+}
+
+#[tokio::test]
+async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_millis(500), ..settings() }).await;
+    let unit = rig.machine().await;
+    let _host = rig.host(0).await;
+    published(&rig, &unit).await;
+    rig.fake.set_delays(Delays { empty: Duration::from_secs(3), ..Delays::default() });
+    let mut answer = rig.fleet.protect(&unit, WORKERS[1]);
+    answer.recv().await.expect("ответ").expect("Protect успешен без стоянки");
+    let alarm = loop {
+        if let Some(What::Alarm(alarm)) = rig.next().await.what {
+            break alarm;
+        }
+    };
+    assert!(alarm.raised && alarm.text.contains("стоянки нет: при failover соединения оборвутся"), "{alarm:?}");
+
+    rig.fake.kill_worker(WORKERS[1]);
+    let disks = rig.client.disks().list().label("lazarus", "parking").await.expect("диски");
+    rig.client.disk(&disks[0].id).ready().await.expect("диск готов");
+    assert_eq!(rig.parkings().await, 0, "без событий узлов не повторяем");
+    rig.fake.return_worker(WORKERS[1]);
+    rig.parked().await;
+    tokio::time::timeout(WITHIN, async {
+        while !rig.unit().alarm.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("тревога снята");
+    assert_eq!(rig.client.disks().list().label("lazarus", "parking").await.expect("диски").len(), 1);
+}
+
+#[tokio::test]
+async fn port_opened_after_protect_gets_a_parking_with_the_next_base_point() {
+    let mut settings = settings();
+    settings.machine.generation = 2;
+    settings.machine.merge = Duration::from_millis(100);
+    let mut rig = rig(settings).await;
+    let unit = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.protected(&unit).await;
+    published(&rig, &unit).await;
+    rig.quiet().await;
+    assert_eq!(rig.parkings().await, 0);
+    for packet in ["one", "two"] {
+        rig.dirty(&host, &unit, packet).await;
+        rig.released(&unit).await;
+    }
+    rig.parked().await;
+}
+
+#[tokio::test]
+async fn name_and_labels_of_the_disk_survive_two_failovers() {
+    let mut rig = rig(settings()).await;
+    let image = rig.client.disks().from_image("library/redis:8").name("pgdata").label("owner", "me");
+    let boot = image.wait().await.expect("диск");
+    let net = virtax::Net::new("net0", lazarus_fake_virtax::NETWORK);
+    let create = rig.client.machines().create_oci(&boot.id, Size::default()).net(net);
+    let arrived = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+    let unit = arrived.machine().id.to_string();
+    let _hosts = [rig.host(0).await, rig.host(1).await];
+    rig.protected(&unit).await;
+
+    for _ in 0..2 {
+        let old = rig.record(&rig.unit().machine).await;
+        rig.fake.kill_vmm(&rig.unit().machine).expect("VMM убит");
+        rig.failed_over(&unit).await;
+        rig.gone(&old).await;
+    }
+    let now = rig.record(&rig.unit().machine).await;
+    let disk = &now.shape.blocks().next().expect("диск").disk;
+    let disk = rig.client.disk(disk).get().await.expect("диск");
+    assert_eq!(disk.name, "pgdata");
+    assert_eq!(disk.labels["owner"], "me");
+    assert_eq!(disk.labels["lazarus.term"], "3");
+    let all = rig.client.disks().list().label("owner", "me").await.expect("диски");
+    assert_eq!(all.iter().filter(|disk| !disk.frozen).count(), 1, "{all:?}");
 }

@@ -1,7 +1,7 @@
 //! Исполнитель одной машины: держит автомат, шлёт ему `Tick`, выполняет действия отдельными задачами и возвращает ответы
 //! событиями. Висящий вызов не задерживает приём событий.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +40,8 @@ pub(crate) enum Input {
     Points,
     /// Сама машина могла измениться.
     Look,
+    /// Узлы кластера могли измениться.
+    Nodes,
     NodeDead {
         worker: String,
     },
@@ -77,6 +79,8 @@ enum Done {
     /// Прочитанная машина и её id: пока читали, она могла смениться.
     Machine(String, Option<Box<virtax::Machine>>),
     Polled(Option<StatusAnswer>),
+    /// Есть ли стоянка под порты машины.
+    Parked(Result<(), Failure>),
     Restored(Box<Raised>),
     /// Точки и диски этих старых машин удалены.
     Cleaned(Vec<String>),
@@ -152,6 +156,8 @@ struct Runner {
     /// Вид окна, открытого в журнале: закрывают тем же.
     opened: Option<proto::WindowKind>,
     polling: bool,
+    /// Стоянку сейчас заводят; `true` — после этого проверить ещё раз.
+    parking: Option<bool>,
     /// Почему защиту пора кончить (ADR-0021).
     ended: Option<&'static str>,
 }
@@ -189,6 +195,7 @@ pub(crate) async fn run(
         trace: Trace::default(),
         opened: None,
         polling: false,
+        parking: None,
         ended: None,
     };
     runner.changed(proto::State::Unspecified, "protect");
@@ -264,6 +271,7 @@ impl Runner {
             Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } => {}
             Input::Points => self.read_points(),
             Input::Look => self.look(),
+            Input::Nodes => self.park(),
             Input::Protect { .. } => unreachable!("разобран выше"),
         }
     }
@@ -285,6 +293,19 @@ impl Runner {
             Done::Checked(..) | Done::Captured(..) | Done::Machine(..) | Done::Restored(_) if past => {}
             Done::Machine(id, _) if id != self.id => {}
             Done::Polled(_) if past => self.polling = false,
+            Done::Parked(parked) => {
+                let again = self.parking.take() == Some(true);
+                // О машине прошлого поколения тревогу не трогаем, а новую проверяем заново.
+                if !past {
+                    let text = parked.err().map(|(Failure::Retry(why) | Failure::Refused(why))| {
+                        format!("стоянки нет: при failover соединения оборвутся: {why}")
+                    });
+                    self.alarms.set(Cause::Parking, text);
+                }
+                if again || past {
+                    self.park();
+                }
+            }
             Done::Cleaned(gone) => self.old.retain(|(id, _)| !gone.contains(id)),
             Done::Unprotected(why) => self.ended = Some(why),
             Done::Restored(raised) => self.restored(*raised),
@@ -312,6 +333,7 @@ impl Runner {
                 // Машина могла остановиться после того, как подготовка её прочитала: событие об этом уже отброшено.
                 self.look();
                 self.stand_by();
+                self.park();
             }
             Done::Prepared(Err(refusal)) => self.refuse(&refusal),
             Done::Standby(id, fit) => {
@@ -589,6 +611,10 @@ impl Runner {
         let new_point = status && now_confirmed != confirmed;
         if new_point {
             self.confirmed();
+            // Порт могли открыть уже после `Protect`.
+            if self.machine.chain() == 0 {
+                self.park();
+            }
         }
         // Второй ответ на повторённый Release эпоху не закрывает: `since` уже снят.
         if released && self.trace.release.since.take().is_some() {
@@ -795,6 +821,20 @@ impl Runner {
         });
     }
 
+    /// Стоянку заводим заранее, а не посреди failover (ADR-0017): там её только ищут.
+    fn park(&mut self) {
+        if self.failing_over() {
+            return;
+        }
+        if let Some(again) = &mut self.parking {
+            *again = true;
+            return;
+        }
+        self.parking = Some(false);
+        let (common, id) = (self.common.clone(), self.id.clone());
+        self.spawn(async move { Done::Parked(parking(&common, &id).await) });
+    }
+
     /// Пока вместо потока хоста запасной путь, `OutputDirty` никто не скажет: спрашиваем агента сами (ADR-0013).
     fn poll(&mut self) {
         if self.polling || self.boot_id.is_none() || self.failing_over() || !self.common.link.around(&self.worker) {
@@ -903,6 +943,20 @@ async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, actio
         tracing::warn!(machine = id, ?action, ?why, "действие не вышло");
         Done::Event(Event::Failed(action))
     })
+}
+
+/// Заводит стоянку с картами под все порты машины; без портов она не нужна. Срок — на весь вызов: пустой диск делает один
+/// воркер, и пока он мёртв, диск готов не станет.
+async fn parking(common: &Common, id: &str) -> Result<(), Failure> {
+    let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
+    let ports = within(limit, cloud.ports(id)).await?;
+    // Два порта бывают на одной карте, а двух карт с одним именем у машины не бывает.
+    let nets: BTreeSet<_> = ports.into_iter().filter_map(|port| port.to).map(|to| to.net).collect();
+    if nets.is_empty() {
+        return Ok(());
+    }
+    let nets: Vec<_> = nets.into_iter().collect();
+    within(limit, cloud.parking(&nets)).await.map(drop)
 }
 
 /// Все точки машины, кроме `keep` и снятых после эпохи `upto`.

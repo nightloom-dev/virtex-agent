@@ -296,5 +296,8 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
             tell_worker(&units, &node.name, &Input::NodeDead { worker: node.name.clone() });
         }
         *lock(&common.nodes) = nodes;
+        for unit in lock(&units).values() {
+            let _ = unit.inbox.send(Input::Nodes);
+        }
     }
 }
