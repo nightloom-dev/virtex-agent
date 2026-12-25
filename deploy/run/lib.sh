@@ -238,6 +238,7 @@ ssh_names() {
 stand_names() {
     local var
     printf '%s\n' "${OWN_NAMES[@]}"
+    id -un # /home/<логин оператора> из ошибок ssh и скриптов
     for var in "${!LAZARUS_@}" VIRTAX_API; do
         case $var in
             VIRTAX_API | LAZARUS_*_SSH | LAZARUS_*_AT | LAZARUS_PUBLIC_ADDRESS | LAZARUS_CTRL | LAZARUS_NVME_PATH) ;;
@@ -248,7 +249,8 @@ stand_names() {
     done
 }
 
-# scrub ФАЙЛ — заменяет на <адрес> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6.
+# scrub ФАЙЛ — заменяет на <адрес> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6. Имена узлов
+# из cluster*.toml.example не тайна, и без них из вывода vx не понять, какой воркер умер.
 scrub() {
     local file=$1 value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
     local -a hide=()
@@ -267,6 +269,7 @@ scrub() {
         case $value in
             # Короткое, имя роли и общие слова ничего не выдают, а текст портят.
             ?? | ? | '' | control | worker1 | worker2 | root | ubuntu | debian | admin | localhost | lazarus | virtax) ;;
+            ctl-0 | ingress-0 | worker-[0-2]) ;;
             *) text=${text//"$value"/<адрес>} ;;
         esac
     done

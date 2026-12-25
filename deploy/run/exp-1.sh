@@ -12,7 +12,7 @@ export LC_ALL=C # дробные числа у awk и sort — с точкой �
 : "${EXP1_EPOCHS:=40}"          # эпох в поколении вместе с базовой
 : "${EXP1_FULL_EVERY:=12}"
 : "${EXP1_EPOCH_MS:=250}"       # период эпох в поколениях
-: "${EXP1_MERGE_WAIT:=1 0.5 0.25 0}" # выдержки в окне, с: конец слияния снаружи не виден; каждой — своя машина
+: "${EXP1_MERGE_WAIT:=2 1 0.5 0.25 0}" # выдержки в окне, с: конец слияния снаружи не виден; каждой — своя машина
 : "${EXP1_READY_TIMEOUT:=60}"   # с ожидания готовности: на 64-м слое точка не готова никогда
 : "${EXP1_CONCURRENT:=4}"
 : "${EXP1_OBSERVE:=30}"         # с наблюдения за кластером после удаления всех точек
@@ -183,7 +183,7 @@ chain() {
     if ((n > EXP1_CHAIN_LIMIT)); then
         say "Отказа нет: $EXP1_CHAIN_LIMIT снимков подряд готовы."
     elif [[ $CAPTURE_STATE == lost ]]; then
-        say "Серия оборвана на $n-м Capture, и это не отказ: нет связи с кластером, $CAPTURE_ERROR"
+        say "Серия оборвана на $n-м Capture, и это не отказ: $CAPTURE_ERROR"
     else
         say "**Отказ на $n-м Capture** ($CAPTURE_STATE): $CAPTURE_ERROR"
         [[ -z $CAPTURE_ID ]] || block "$(vx point get "$CAPTURE_ID" --json)"
@@ -238,7 +238,7 @@ pin() {
     other=$(other_worker "$ON")
     [[ -n $other ]] || { say "Не измерено: нужен второй воркер."; return; }
     capture "$MACHINE" "$EXP1_READY_TIMEOUT"
-    [[ $CAPTURE_STATE == ready ]] || { say "Не измерено: точка не готова. $CAPTURE_ERROR"; settle; return; }
+    [[ $CAPTURE_STATE == ready ]] || { say "Не измерено: Capture кончился как $CAPTURE_STATE. $CAPTURE_ERROR"; settle; return; }
     snap
     say "Слоёв у диска $LAYERS, в пуле занято $USED."
     start=$(now_ms)
@@ -325,7 +325,7 @@ generations() {
 
     windows_table
     say ""
-    [[ $CAPTURE_STATE != lost ]] || lost='нет связи с кластером'
+    [[ $CAPTURE_STATE != lost ]] || lost='Не доказано'
     [[ -z $failure ]] || say "**${lost:-Отказ}**: $failure"
     say "Поколений завершено: $done_gens из $EXP1_GENERATIONS, полных компактификаций: $full."
     # Эпохи считаем не по своим часам: с далёкой машины vx медленнее, и долгие эпохи завысили бы долю.
@@ -348,7 +348,7 @@ generations() {
     local reasons=''
     ((${#why[@]} == 0)) || reasons=$(printf '; %s' "${why[@]}")
     if [[ -n $lost ]]; then
-        VERDICT+=("- $MEMORY, выдержка $wait с: не доказано — $lost: $failure$reasons")
+        VERDICT+=("- $MEMORY, выдержка $wait с: не доказано — $failure$reasons")
     elif [[ -n $failure ]]; then
         VERDICT+=("- $MEMORY, выдержка $wait с: нет — $failure$reasons") FAILED+=("$wait")
     elif [[ -n $reasons ]]; then
@@ -371,7 +371,7 @@ verdict() { # [ПРИПИСКА]
     say ""
     say "## Вывод: 15 поколений с полной компактификацией без отказа и доля защищённого времени ≥ 90%${1:-}"
     say "«Нет» — отказ Capture, а по всей памяти — отказ на каждой выдержке. «Не доказано» — не «нет» и не «да»: условия \
-выполнены не все или пропала связь с кластером."
+выполнены не все, пропала связь с кластером или точка не готова, а причиной virtax не назвал её слои."
     say ""
     printf '%s\n' "${VERDICT[@]}" >>"$RESULT"
     VERDICT=()

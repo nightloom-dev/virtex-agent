@@ -125,14 +125,43 @@ run deploy/run/exp-1.sh "${small[@]}" "EXP1_MERGE_WAIT=1 0 2 3" "STUB_LOST_AT=5 
 ((code == 0)) || fail "обрыв связи прервал прогон"
 lost="error: no control node is leading right now"
 has "Серия оборвана на 5-м Capture, и это не отказ: нет связи с кластером, $lost"
-has "- 256M, выдержка 1 с: не доказано — нет связи с кластером: поколение 1, ВНУТРИ окна (с-базовой): $lost; параметры"
-base="не доказано — нет связи с кластером: первая базовая точка:"
+has "- 256M, выдержка 1 с: не доказано — поколение 1, ВНУТРИ окна (с-базовой): нет связи с кластером, $lost; параметры"
+base="не доказано — первая базовая точка:"
 has "- 256M, выдержка 0 с: $base за 1 с ответа о точке нет; параметры"
 has "- 256M, выдержка 2 с: $base связь пропадала, пока ждали готовности; параметры"
 has "- 256M, выдержка 3 с: $base точка готова, но за 1 с ответ об этом не дошёл; параметры"
 has "- 256M: не доказано"
 [[ $report != *"**Отказ"* ]] || fail "обрыв связи назван отказом"
 all_removed
+
+# Точка не готова, а waiting молчит, говорит не о слоях или о чужой точке — это не отказ: ни «нет», ни «**Отказ».
+unnamed="не готова за 1 с, а слоёв этой точки причиной virtax не назвал"
+other="its capture as point pnt_other $why"
+for waiting in STUB_WHY= "STUB_WHY=waits for the pool" "STUB_WAITING=$other"; do
+    run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= " "$waiting"
+    ((code == 0)) || fail "неготовая точка без причины прервала прогон"
+    has "Серия оборвана на 5-м Capture, и это не отказ: $unnamed"
+    [[ $report != *"**Отказ"* ]] || fail "не готова без причины названа отказом ($waiting)"
+done
+has "$unnamed; waiting: $other"
+# Причина названа — отказ, даже если связь пропадала.
+run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 STUB_CUT_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
+has "**Отказ на 5-м Capture** (not-ready): $(late 1)"
+# Имя API не нашлось: point wait выходит с кодом 7 сразу. point get отказывает: его слова в файле. После срока не
+# отвечает machine get: причину не узнать, а прогон идёт дальше.
+run deploy/run/exp-1.sh "${small[@]}" STUB_GONE_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
+has "Серия оборвана на 5-м Capture, и это не отказ: нет связи с кластером, error: failed to lookup the API name"
+run deploy/run/exp-1.sh "${small[@]}" STUB_DENIED_AT=5 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
+has "это не отказ: за 1 с ответа о точке нет: error: point get is broken here"
+run deploy/run/exp-1.sh "${small[@]}" STUB_STUCK_AT=5 "STUB_BLIND=no answer" EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
+((code == 0)) || fail "сбой vx machine get после срока прервал прогон"
+has "это не отказ: не готова за 1 с, а причину не узнать: error: no answer"
+# Ответ о точке для Pin потерян: файл не называет её неготовой.
+run deploy/run/exp-1.sh "${small[@]}" STUB_MISSED_AT=12 EXP1_READY_TIMEOUT=1 "EXP1_MERGE_WAIT= "
+has "Не измерено: Capture кончился как lost. точка готова, но за 1 с ответ об этом не дошёл"
+# План по умолчанию начинает с выдержки, что стоит в контроллере (ADR-0005).
+run deploy/run/exp-1.sh STUB_DIE=1
+has "выдержки в окне 2 1 0.5 0.25 0 с"
 
 # «Да» возможно и при готовности 200 мс — выдержка подбирается. Весь план — это 2400 эпох и минуты, поэтому здесь копия
 # скрипта с планом в 2 поколения по 15 эпох: 28 эпох по 250 мс — это 7000 мс. Окна: 2700 мс с выдержкой в секунду и

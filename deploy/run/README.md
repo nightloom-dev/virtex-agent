@@ -17,7 +17,7 @@
 | `redis_up ПАМЯТЬ СЕТЬ [ВОРКЕР] [IP]` | машина с Redis под записью в RAM; JSON `vx machine create` |
 | `redis_from_point ТОЧКА [ВОРКЕР] [IP] [ФЛАГИ…]` | машина из точки с копиями всех её дисков; JSON `vx machine create` |
 | `guest МАШИНА КОМАНДА` | `sh -c` внутри; вывод команды. Не дольше `GUEST_LIMIT` (60 с): без срока `vx` ждёт пропавший воркер вечно |
-| `capture МАШИНА СРОК_С` | не в `$(…)`: `CAPTURE_STATE` (`ready`, `refused`, `failed`, `not-ready`, `lost` — нет связи с кластером), `CAPTURE_ID`, `CALL_MS`, `READY_MS`, `CAPTURE_ERROR` |
+| `capture МАШИНА СРОК_С` | не в `$(…)`: `CAPTURE_STATE` (`ready`, `refused`, `failed`, `not-ready` — `waiting` машины называет слои этой точки, `lost` — отказ не доказан: нет связи с кластером или причины нет), `CAPTURE_ID`, `CALL_MS`, `READY_MS`, `CAPTURE_ERROR` |
 | `capture_start МАШИНА`, `capture_wait ТОЧКА СРОК_С НАЧАЛО_МС` | то же по частям, для нескольких точек сразу |
 | `point_drop ТОЧКА`, `machine_drop МАШИНА` | удалить точку; пометить `lazarus.protect=off` (ADR-0021), остановить и удалить машину |
 | `labelled ВИД` | id объектов `port`, `machine`, `point`, `disk`, `network` с меткой прогона |
