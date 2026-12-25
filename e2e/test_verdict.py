@@ -263,6 +263,14 @@ class Tunnel(unittest.TestCase):
         seen = v.tunnelled("\n".join(printed).splitlines(), tcpdump(5), "192.0.2.7")
         self.assertEqual(seen, [START, START + 1, START + 2])
 
+    def test_record_from_real_virtax(self):
+        """Кусок записи с virtax 0.1.18 (testdata/README.md): туннель устроен так же, как пакеты, собранные здесь руками."""
+        record = pathlib.Path(__file__).parent / "testdata"
+        lines, log = (record / "tunnel.txt").read_text().splitlines(), (record / "tunnel.log").read_text()
+        ours = [1798155965_175293, 1798155972_222372, 1798155983_322526]
+        for machine, seen in [("192.0.2.7", ours), ("192.0.2.8", [])]:
+            self.assertEqual(v.tunnelled(lines, log, machine), seen)
+
     def test_what_was_not_seen_whole_is_no_verdict(self):
         lines = tunnel(START).splitlines()
         for name, given, log in [
