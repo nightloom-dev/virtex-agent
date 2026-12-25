@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,7 +21,7 @@ use virtax::{Error, Missing};
 use virtax_cluster_proto::hosted_client::HostedClient;
 use virtax_cluster_proto::{HostedCallRequest, HostedCallStart, HostedChunk, hosted_call_request as hosted};
 
-use crate::door;
+use crate::door::{self, Uplink};
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
@@ -39,8 +40,10 @@ pub struct Host {
     hosted: HostedClient<Channel>,
     /// Только для журнала контроллера.
     name: String,
-    /// Очередь открытого сейчас потока — для `Door`.
-    open: watch::Sender<Option<mpsc::Sender<HostSaid>>>,
+    /// Есть ли поток и его очередь — для `Door`.
+    uplink: watch::Sender<Uplink>,
+    /// Что `Door` написал о запертом выводе, пока потока не было.
+    locked: door::Locked,
 }
 
 impl Host {
@@ -65,12 +68,13 @@ impl Host {
         authorization.set_sensitive(true);
         let worker = Endpoint::from_shared(format!("unix://{}", worker.display())).context("путь сокета воркера")?;
         let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        let open = watch::Sender::new(None);
-        Ok(Self { ctrl, authorization, hosted: HostedClient::new(worker.connect_lazy()), name, open })
+        let uplink = watch::Sender::new(Uplink::Gone { since: Instant::now(), lost: false });
+        let hosted = HostedClient::new(worker.connect_lazy());
+        Ok(Self { ctrl, authorization, hosted, name, uplink, locked: door::Locked::default() })
     }
 
     pub fn door(&self) -> door::Guest {
-        door::Guest { hosted: self.hosted.clone(), stream: self.open.subscribe() }
+        door::Guest { hosted: self.hosted.clone(), stream: self.uplink.subscribe(), locked: self.locked.clone() }
     }
 
     /// Держит поток открытым: обрыв или отказ — пауза, растущая вдвое, и заново.
@@ -80,7 +84,10 @@ impl Host {
         loop {
             let mut opened = None;
             let ended = self.session(&mut sequence, &mut opened).await;
-            self.open.send_replace(None);
+            // Неудачная попытка отсчёт «без контроллера» не сдвигает.
+            if opened.is_some() {
+                self.uplink.send_replace(Uplink::Gone { since: Instant::now(), lost: true });
+            }
             match ended {
                 Ok(()) => tracing::warn!("контроллер закрыл поток"),
                 Err(error) => tracing::warn!("нет потока к контроллеру: {error:#}"),
@@ -111,8 +118,13 @@ impl Host {
         let attached = timeout(CONNECT, LinkClient::new(channel).attach(request)).await;
         let mut commands = attached.context("Attach без ответа")??.into_inner();
         *opened = Some(Instant::now());
-        self.open.send_replace(Some(say.clone()));
+        let before = self.uplink.send_replace(Uplink::Open(say.clone()));
         tracing::info!("поток к контроллеру открыт");
+        // И после первого потока процесса, если до него успели написать о запертом выводе.
+        let reported = std::mem::take(&mut *self.locked.lock().unwrap_or_else(PoisonError::into_inner));
+        if matches!(before, Uplink::Gone { lost: true, .. }) || !reported.is_empty() {
+            tracing::info!("controller is back");
+        }
 
         let mut beat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
