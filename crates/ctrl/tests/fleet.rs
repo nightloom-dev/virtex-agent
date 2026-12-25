@@ -2273,11 +2273,12 @@ async fn protect_makes_one_parking_for_two_ports_of_one_card() {
 
 #[tokio::test]
 async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
-    let mut rig = rig(Settings { cloud_timeout: Duration::from_millis(500), ..settings() }).await;
+    // Диск готов позже срока обеих попыток: первой и той, что вызовет смерть узла.
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(3), ..settings() }).await;
     let unit = rig.machine().await;
     let _host = rig.host(0).await;
     published(&rig, &unit).await;
-    rig.fake.set_delays(Delays { empty: Duration::from_secs(3), ..Delays::default() });
+    rig.fake.set_delays(Delays { empty: Duration::from_secs(10), ..Delays::default() });
     let mut answer = rig.fleet.protect(&unit, WORKERS[1]);
     answer.recv().await.expect("ответ").expect("Protect успешен без стоянки");
     let alarm = loop {
