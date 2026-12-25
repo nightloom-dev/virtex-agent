@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use lazarus_bench::history::{Op, Outcome, Record};
-use lazarus_bench::summary::{Client, Closed, Group, Refused, Summary, percentile};
+use lazarus_bench::summary::{Client, Group, Moment, Refused, Summary, percentile};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -106,13 +106,13 @@ impl History {
     pub fn close(&self, me: &mut Client, why: String) -> io::Result<()> {
         let at_us = self.now();
         self.write(me.client, 1, Op::Closed(why.clone()), "", at_us, Outcome::Ok)?;
-        me.closed = Some(Closed { at_us, why });
+        me.closed = Some(Moment { at_us, why });
         Ok(())
     }
 }
 
 pub fn client(client: u32, group: Group) -> Client {
-    Client { client, group, acked: 0, closed: None, longest_us: 0, latencies: vec![] }
+    Client { client, group, acked: 0, closed: None, changed: None, longest_us: 0, latencies: vec![] }
 }
 
 /// Ждёт конца прогона и ещё `grace`.

@@ -571,3 +571,53 @@ fn a_plain_epoch_with_the_number_of_the_base_one_is_not_the_boundary() {
         (1, &json!(1), &json!(1), &json!(0))
     );
 }
+
+/// Сессия, которая стала другой: оболочка отвечала в 10 с и в 25 с, перемена замечена в ответе на 35-й. Базовая точка
+/// выпущена в 20 с, окно открыто в 30 с, отказ на 32-й.
+#[test]
+fn a_session_that_became_another_is_a_violation_outside_windows() {
+    let dir = Dir::new("changed");
+    let history = [
+        write(1, "a", 9_900_000, 10_000_000),
+        write(1, "b", 24_900_000, 25_000_000),
+        write(1, "c", 29_000_000, 35_000_000),
+    ];
+    let window = |kind: &str, base_epoch: u64| {
+        vec![
+            event("r1", 20_000_000, "epoch", json!({"epoch": 7, "base": true})),
+            event("r1", 30_000_000, "window_opened", json!({"kind": kind, "base_epoch": base_epoch})),
+        ]
+    };
+    let generation = window("GENERATION", 7);
+    let base_at_27 = vec![event("r1", 27_000_000, "epoch", json!({"epoch": 7, "base": true})), generation[1].clone()];
+    let outside = vec![event("r1", 20_000_000, "epoch", json!({"epoch": 7, "base": true}))];
+    let cases = [
+        // Причина, журнал, был ли отказ; код, внутри окна.
+        ("uptime назад", &outside, true, 1, false),
+        ("uptime назад", &generation, true, 0, true),
+        ("uptime назад", &generation, false, 1, false),
+        // Прежний ответ старше базовой точки: откат к ней его uptime хранит.
+        ("uptime назад", &base_at_27, true, 1, false),
+        // Оболочка старше базовой точки, и откат к ней PID и boot_id не меняет.
+        ("другой PID", &generation, true, 1, false),
+        ("другой boot_id", &generation, true, 1, false),
+        ("другой PID", &window("FULL", 0), true, 0, true),
+    ];
+    for (i, (why, events, cut, code, in_window)) in cases.into_iter().enumerate() {
+        let faults: Vec<Value> = cut.then(|| fault("reboot", 32_000_000)).into_iter().collect();
+        let mut summary: Value = serde_json::from_str(&load(&[(1, "plain", None)], 0)).unwrap();
+        summary["clients"][0]["changed"] = json!({"at_us": 35_000_100, "why": why});
+        let files = machine(events, &faults, &history, summary.to_string());
+        let (got, written) = dir.report(&[dir.folder(&i.to_string(), &files)]);
+        let (report, text) = written.unwrap();
+        assert_eq!(got, code, "случай {i}: {text}");
+        let expected = json!([{"folder": 1, "load": "redis", "kind": "Changed", "key": "клиент 1", "value": why,
+            "acked": false, "lost": false, "in_window": in_window, "unclear": false}]);
+        assert_eq!(report["violations"], expected, "случай {i}");
+        // Это не потерянная запись: счёт потерь не растёт.
+        assert_eq!((&report["losses"]["outside"], &report["losses"]["unclear"]), (&json!(0), &json!(0)), "случай {i}");
+        let (out, ins) = if in_window { (0, 1) } else { (1, 0) };
+        let line = format!("- Changed: вне окон, старше базовой точки и неясные {out}, в окнах {ins}");
+        assert!(text.contains(&line), "случай {i}: {text}");
+    }
+}

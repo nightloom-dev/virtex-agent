@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{Op, Outcome, Record};
+use crate::summary::{Moment, UPTIME_BACK};
 
 const NEVER: i64 = i64::MAX;
 const ALWAYS: i64 = i64::MIN;
@@ -27,6 +28,8 @@ pub enum Kind {
     SumMismatch,
     /// Порядок в списке не объясняется никакой последовательностью операций.
     NotLinearizable,
+    /// Живая сессия стала другой: PID, boot_id или uptime. Не из истории, а из сводки нагрузки.
+    Changed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -181,10 +184,29 @@ impl Failures<'_> {
         verdict
     }
 
-    /// Приговоры отказов, которые могли вызвать потерю между `alive` и `gone`.
-    fn suspects(&self, alive: i64, gone: i64, since: i64) -> Vec<Class> {
+    /// Суд над пропажей между `alive` и `gone` того, что клиент видел с мига `since`, по отказам, которые могли её вызвать.
+    /// Первое — извиняет каждый из них; второе — среди них есть неясный и нет точно не извиняющего.
+    fn judge(&self, alive: i64, gone: i64, since: i64) -> (bool, bool) {
         let between = self.faults.iter().filter(|f| f.to_us >= alive && f.from_us <= gone);
-        between.map(|f| self.excuse(*f, since)).collect()
+        let suspects: Vec<Class> = between.map(|f| self.excuse(*f, since)).collect();
+        let inside = !suspects.is_empty() && suspects.iter().all(|c| *c == Class::Inside);
+        (inside, suspects.contains(&Class::Unclear) && !suspects.contains(&Class::Outside))
+    }
+
+    /// Нарушение «сессия клиента стала другой» в ответе, полученном в `changed.at_us`. Откат к базовой точке возвращает ту же
+    /// оболочку той же загрузки и объясняет только uptime назад — с мига прежнего ответа. Другие PID и boot_id сравниваются с
+    /// тем, что клиент видел с начала сессии.
+    pub fn changed(&self, history: &[Record], client: u32, changed: &Moment) -> Violation {
+        let mine = || history.iter().filter(|r| r.client == client && !matches!(r.op, Op::Closed(_)));
+        // Вызов операции, на которую пришёл этот ответ; прежний ответ — последний из операций до неё.
+        let asked = mine().map(|r| r.call_us).filter(|t| *t <= changed.at_us).max().unwrap_or(changed.at_us);
+        let before = mine().filter(|r| r.call_us < asked && r.outcome == Outcome::Ok);
+        let alive = before.filter_map(|r| r.return_us).max().unwrap_or(asked);
+        let first = mine().map(|r| r.call_us).min().unwrap_or(ALWAYS);
+        let since = if changed.why == UPTIME_BACK { alive } else { first };
+        let (in_window, unclear) = self.judge(alive, changed.at_us, since);
+        let found = violation(Kind::Changed, &format!("клиент {client}"), &changed.why);
+        Violation { in_window, unclear: unclear && !in_window, ..found }
     }
 }
 
@@ -407,13 +429,12 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
         // Раз больше не возвращалось, по каждому из этих чтений запись была ещё цела.
         let from = own.iter().chain(&alive).map(|r| r.call).fold(w.call, i64::max);
         let from = if list { from } else { newer_before(first_lack, from, &writes, &kept, w) };
-        let suspects = failures.suspects(from, gone, w.since);
         // Потерю извиняют, только если её извиняет каждый возможный виновник.
-        let inside = !suspects.is_empty() && suspects.iter().all(|c| *c == Class::Inside);
+        let (inside, doubtful) = failures.judge(from, gone, w.since);
         let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && inside;
         let found = named(kind, v);
         let lost = found.acked && !returned;
-        let unclear = lost && !in_window && suspects.contains(&Class::Unclear) && !suspects.contains(&Class::Outside);
+        let unclear = lost && !in_window && doubtful;
         report.violations.push(Violation { lost, in_window, unclear, ..found });
     }
 

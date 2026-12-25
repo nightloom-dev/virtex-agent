@@ -11,14 +11,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use lazarus_bench::history::{Op, Outcome};
-use lazarus_bench::summary::{Client, Group};
+use lazarus_bench::summary::{Client, Group, Moment, UPTIME_BACK};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::run::{self, At, CONNECT, DRAIN, History, Signals, Waited};
+use crate::run::{self, At, DRAIN, History, Signals, Waited};
+
+/// Срок на открытие сессии. Под защитой каждый ответ сервера ждёт своей точки, и вход с `vim` — это десятки эпох.
+const CONNECT: Duration = Duration::from_secs(60);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -67,12 +70,14 @@ impl Link {
         command.args(["-F", "/dev/null", if tty { "-tt" } else { "-T" }, "-p", port, "-l", &args.user, "-i"]);
         command.arg(&args.key);
         // При трёх неотвеченных запросах по умолчанию ssh сдаётся за секунды (ADR-0018).
+        // Считает не только `connect`, но и обмен ключами.
+        let connect = format!("ConnectTimeout={}", CONNECT.as_secs());
         for option in [
             "IdentitiesOnly=yes",
             "BatchMode=yes",
             "StrictHostKeyChecking=no",
             "UserKnownHostsFile=/dev/null",
-            "ConnectTimeout=10",
+            &connect,
             "ServerAliveCountMax=120",
             if keepalive { "ServerAliveInterval=1" } else { "ServerAliveInterval=0" },
         ] {
@@ -180,14 +185,23 @@ struct Life {
     same: bool,
 }
 
-fn follow(life: &mut Option<Life>, tick: Tick) {
-    match life {
-        None => *life = Some(Life { boot: tick.boot.clone(), last: tick, same: true }),
-        Some(l) => {
-            l.same &= tick.pid == l.last.pid && tick.boot == l.boot && tick.uptime >= l.last.uptime;
-            l.last = tick;
-        }
-    }
+/// Учитывает ответ. `Some` — что в нём сменилось из того, что меняться не должно.
+fn follow(life: &mut Option<Life>, tick: Tick) -> Option<&'static str> {
+    let Some(l) = life else {
+        *life = Some(Life { boot: tick.boot.clone(), last: tick, same: true });
+        return None;
+    };
+    // Откат uptime — последним: его одного объясняет откат к базовой точке.
+    let changed = if tick.pid != l.last.pid {
+        Some("другой PID")
+    } else if tick.boot != l.boot {
+        Some("другой boot_id")
+    } else {
+        (tick.uptime < l.last.uptime).then_some(UPTIME_BACK)
+    };
+    l.same &= changed.is_none();
+    l.last = tick;
+    changed
 }
 
 /// Все оболочки остались собой и видят одну загрузку.
@@ -230,6 +244,12 @@ struct Session {
     checked: bool,
 }
 
+/// Открытие сессии не дольше `CONNECT`.
+async fn in_time<T>(open: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let late = |_| Err(format!("сессия не открылась за {} с", CONNECT.as_secs()));
+    timeout(CONNECT, open).await.unwrap_or_else(late)
+}
+
 struct Load {
     args: Args,
     history: History,
@@ -263,9 +283,17 @@ impl Load {
                 return Err(if screen.is_empty() { why } else { format!("{why}; на экране: {screen}") });
             }
         } else {
+            // Первому ответу меняться ещё не от чего.
             follow(&mut life, link.exchange(&command(0, None), |s| answer(s, 0)).await??);
         }
         Ok((link, life))
+    }
+
+    /// Ответ оболочки: первую перемену запоминает сводка.
+    fn heard(&self, me: &mut Client, life: &mut Option<Life>, tick: Tick) {
+        if let Some(why) = follow(life, tick) {
+            me.changed.get_or_insert_with(|| Moment { at_us: self.history.now(), why: why.into() });
+        }
     }
 
     /// Один шаг сессии и его запись в историю. `Err` внутри — почему сессия оборвана.
@@ -296,7 +324,7 @@ impl Load {
                 me.acked += 1;
                 me.latencies.push(waited);
                 if let Some(tick) = tick {
-                    follow(&mut session.life, tick);
+                    self.heard(me, &mut session.life, tick);
                 }
                 Step::Done
             }
@@ -339,7 +367,7 @@ impl Load {
                 Ok(Ok(Ok(tick))) => {
                     let read = Op::Read(tick.old.clone());
                     self.history.write(session.me.client, 1, read, &session.key, call, Outcome::Ok)?;
-                    follow(&mut session.life, tick);
+                    self.heard(&mut session.me, &mut session.life, tick);
                     session.checked = true;
                 }
                 Ok(Ok(Err(why)) | Err(why)) => self.history.close(&mut session.me, why)?,
@@ -389,8 +417,7 @@ pub async fn run(args: Args) -> Result<()> {
         let (group, vim) = (if client > 2 { Group::NoKeepalive } else { Group::Plain }, client == 2);
         let key = format!("b{:x}:{client}:{}", load.history.start_us, if vim { "vim" } else { "v" });
         let mut me = run::client(client, group);
-        let opened = timeout(CONNECT, load.open(group != Group::NoKeepalive, vim)).await;
-        match opened.unwrap_or_else(|_| Err("сессия не открылась за 10 с".into())) {
+        match in_time(load.open(group != Group::NoKeepalive, vim)).await {
             Ok((link, life)) => connected.push(Session { me, link, key, vim, life, checked: false }),
             Err(why) => {
                 load.history.close(&mut me, why)?;
@@ -436,7 +463,9 @@ mod tests {
 
     fn life(ticks: &[Tick]) -> Life {
         let mut life = None;
-        ticks.iter().for_each(|t| follow(&mut life, t.clone()));
+        for t in ticks {
+            follow(&mut life, t.clone());
+        }
         life.unwrap()
     }
 
@@ -452,6 +481,28 @@ mod tests {
         assert_eq!(same(&[life(&[start.clone(), tick(7, "a", 9.0), tick(7, "a", 12.0)])]), Some(false));
         assert_eq!(same(&[life(std::slice::from_ref(&start)), life(&[tick(9, "b", 10.0)])]), Some(false));
         assert_eq!(same(&[]), None);
+    }
+
+    #[test]
+    fn a_change_is_named_by_what_changed() {
+        let mut life = None;
+        let mut said = |next| follow(&mut life, next);
+        assert_eq!(said(tick(7, "a", 10.0)), None);
+        assert_eq!(said(tick(7, "a", 11.0)), None);
+        assert_eq!(said(tick(7, "a", 9.0)), Some("uptime назад"));
+        assert_eq!(said(tick(7, "b", 12.0)), Some("другой boot_id"));
+        // Откат к базовой точке не объясняет другую оболочку, даже если и uptime пошёл назад.
+        assert_eq!(said(tick(8, "a", 1.0)), Some("другой PID"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_may_open_for_a_minute_and_no_longer() {
+        let after = |s| async move {
+            sleep(Duration::from_secs(s)).await;
+            Ok(())
+        };
+        assert_eq!(in_time(after(59)).await, Ok(()));
+        assert_eq!(in_time(after(61)).await, Err("сессия не открылась за 60 с".into()));
     }
 
     #[test]

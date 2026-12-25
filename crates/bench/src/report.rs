@@ -463,7 +463,9 @@ fn one(
         report.losses.unverified += found.unverified;
         report.losses.unread += summary.unread;
         let of_name = |violation| Found { folder: number, load: (*name).to_owned(), violation };
-        report.violations.extend(found.violations.into_iter().map(of_name));
+        let changed =
+            summary.clients.iter().filter_map(|c| Some(failures.changed(history, c.client, c.changed.as_ref()?)));
+        report.violations.extend(found.violations.into_iter().chain(changed).map(of_name));
         let hit: Vec<bool> =
             cuts.iter().map(|c| life.is_some_and(|(from, to)| from <= c.to_us && to >= c.from_us)).collect();
         for client in &summary.clients {

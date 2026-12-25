@@ -128,6 +128,7 @@ fn clean_run_is_green() {
     assert_eq!(groups(&summary), ["plain", "plain", "no-keepalive"]);
     assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(0)), "{summary}");
     assert_eq!(summary["same"], true, "{summary}");
+    assert!(summary["clients"].as_array().unwrap().iter().all(|c| c["changed"].is_null()), "{summary}");
     let mut records = records(&history);
     let words: Vec<&String> = records
         .iter()
@@ -180,12 +181,18 @@ fn server_frozen_for_fifteen_seconds_keeps_the_keepalive_sessions() {
     let sshd = Sshd::start("frozen", None);
     let bench = sshd.load("ssh-frozen", &["--pause-ms", "200"]);
     started(&bench, 20);
-    let mut intervals: Vec<String> = family(bench.child.id())
+    let commands: Vec<String> = family(bench.child.id())
         .iter()
         .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok())
-        .filter_map(|c| c.split('\0').find(|a| a.starts_with("ServerAliveInterval=")).map(str::to_owned))
         .collect();
-    intervals.sort();
+    let options = |name| {
+        let mut values: Vec<&str> =
+            commands.iter().filter_map(|c| c.split('\0').find(|a| a.starts_with(name))).collect();
+        values.sort_unstable();
+        values
+    };
+    let intervals = options("ServerAliveInterval=");
+    assert_eq!(options("ConnectTimeout="), ["ConnectTimeout=60"; 3]);
     assert_eq!(intervals, ["ServerAliveInterval=0", "ServerAliveInterval=1", "ServerAliveInterval=1"]);
     sshd.signal("-STOP");
     sleep(Duration::from_secs(15));
@@ -301,15 +308,39 @@ esac
 
 #[test]
 fn another_shell_in_a_live_session_is_not_the_same() {
+    // Обе оболочки, и только они: PID подменён в одном ответе, следующий — снова прежний, то есть тоже другой.
+    let changed = |summary: &Value, history: &Path| {
+        let records = records(history);
+        for client in summary["clients"].as_array().unwrap() {
+            if client["client"] == 2 {
+                assert!(client["changed"].is_null(), "{summary}");
+                continue;
+            }
+            assert_eq!(client["changed"]["why"], "другой PID", "{summary}");
+            let at = client["changed"]["at_us"].as_i64().unwrap();
+            let mine = records.iter().filter(|r| r.client == client["client"]);
+            let times: Vec<i64> = mine.filter_map(|r| r.return_us).collect();
+            assert!((times[0]..=times[times.len() - 1] + 1_000_000).contains(&at), "{summary}");
+        }
+    };
     // Четвёртая команда — посреди прогона.
     let midway = Sshd::start("other-pid", Some(&other_pid("[ $n = 4 ]")));
-    let (summary, _) = midway.load("ssh-other-pid", &["--seconds", "2", "--pause-ms", "100"]).summary();
+    let (summary, history) = midway.load("ssh-other-pid", &["--seconds", "2", "--pause-ms", "100"]).summary();
     assert_eq!((closed(&summary), &summary["same"]), (0, &Value::from(false)), "{summary}");
+    changed(&summary, &history);
+    // Первый ответ с чужим PID — на третьем шаге, а не позже, когда вернулся прежний.
+    let third = records(&history).iter().filter(|r| r.client == 1).filter_map(|r| r.return_us).nth(5).unwrap();
+    let at = summary["clients"][0]["changed"]["at_us"].as_i64().unwrap();
+    assert!((third..third + 90_000).contains(&at), "{third} {summary}");
     // Вторая без записи — последнее чтение.
     let last = r#"case $line in 'o=$v; read'*) [ $n -gt 1 ] ;; *) false ;; esac"#;
     let at_the_end = Sshd::start("other-pid-last", Some(&other_pid(last)));
-    let (summary, _) = at_the_end.load("ssh-other-pid-last", &["--seconds", "1", "--pause-ms", "100"]).summary();
+    let (summary, history) = at_the_end.load("ssh-other-pid-last", &["--seconds", "1", "--pause-ms", "100"]).summary();
     assert_eq!((closed(&summary), &summary["same"]), (0, &Value::from(false)), "{summary}");
+    // Сессию без keepalive конец прогона может застать посреди шага, последнего чтения тогда нет.
+    let mut promised = summary.clone();
+    promised["clients"].as_array_mut().unwrap().truncate(2);
+    changed(&promised, &history);
 }
 
 #[test]
