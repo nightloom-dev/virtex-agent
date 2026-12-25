@@ -5,7 +5,7 @@ use contracts::lazarus::{UnitsAnswer, Window, WindowKind};
 use crate::json::{kind_name, reason_name, state_name};
 
 /// Строка с сервера не должна управлять терминалом.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
