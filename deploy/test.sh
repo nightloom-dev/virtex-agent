@@ -63,10 +63,12 @@ for last; do target=$prev prev=$last; done
 }
 case $last in
     *'uname -n'*)
+        [ -z "${STUB_NO_NAME:-}" ] || exit 1
+        # Узлы зовут себя и так же, как зовутся в virtax.
         case $target in
-            u@w1) echo own-first ;;
-            u@w2) echo own-second ;;
-            *) printf 'own-name\nown-name.internal.example\n' ;;
+            u@w1) printf 'own-first\nworker-1\n' ;;
+            u@w2) printf 'own-second\nworker-2\n' ;;
+            *) printf 'own-name\nown-name.internal.example\nctl-0\ningress-0\nworker-0\n' ;;
         esac ;;
     *installed-server-version-control*) echo "${STUB_RELEASE:-0.1.18}" ;;
     *'tar -x'*) cat >"$HOME/stage.tar" ;;
@@ -79,7 +81,13 @@ case $last in
         echo "3: eth1    inet 192.0.2.12/32 scope global eth1" ;;
 esac
 EOF
-chmod +x "$copy/stub/vx" "$copy/stub/ssh"
+# Оператор на этой машине — не root: его логин виден в путях.
+cat >"$copy/stub/id" <<'EOF'
+#!/bin/sh
+[ "$*" != -un ] || { echo stand-operator; exit; }
+exec /usr/bin/id "$@"
+EOF
+chmod +x "$copy/stub/vx" "$copy/stub/ssh" "$copy/stub/id"
 git -C "$copy" init -q
 printf '/stub/\n/late/\n/err\n/.lazarus-state/\n' >"$copy/.gitignore"
 git -C "$copy" add .gitignore deploy
@@ -96,6 +104,9 @@ cat >"$copy/deploy/run/probe.sh" <<'EOF'
 mode=$1
 result_start probe
 tidy() {
+    # Записанные ответы настоящего vx: имена узлов в них должны дожить до файла, адреса — нет.
+    cat "$ROOT/deploy/run/testdata/vx/node-list-cluster.out" "$ROOT/deploy/run/testdata/vx/events-failover.out"
+    echo "no such identity: /home/stand-operator/.ssh/id_ed25519" >&2
     # Так ssh называет узел и промежуточных, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
     echo "ssh: connect to host real-name.example.net port 22: через outer-gate.example.org, jump.example.org, bastion" >&2
     echo "ops-login@real-name.example.net: Permission denied (key-alias), /home/ops-login" >&2
@@ -144,6 +155,12 @@ Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <а�
         "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
+    if [[ -z ${4:-} ]]; then
+        for want in "no such identity: /home/<адрес>/.ssh/id_ed25519" '"at": "<адрес>"' '"name": "ctl-0"' \
+            '"name": "worker-0"' '"name": "worker-1"' '"name": "ingress-0"' '"node":"worker-1"'; do
+            [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
+        done
+    fi
     [[ $1 != die || $report == *"ошибка: слова причины"* ]] || die "причины нет в файле результата: $report"
     for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
         "192.0.2" "fd00" "db8"; do
@@ -176,6 +193,7 @@ refuses "не сборка virtax" STUB_BUILD=4c1d07e9a2b35f86
 refuses "не сборка virtax" STUB_DIFFERING='"ctl-0"'
 refuses "а не 0.1.18" STUB_RELEASE=0.1.17
 refuses "control: нет /dev/kvm" STUB_NO_KVM=1
+refuses "control: узел не назвал своё имя" STUB_NO_NAME=1
 
 clean "${stubbed[@]}" "$copy/deploy/run/first-day.sh" >/dev/null || die "first-day не прошёл на годных узлах"
 clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth1 "$copy/deploy/run/first-day.sh" >/dev/null ||

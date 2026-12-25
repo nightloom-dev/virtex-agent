@@ -84,7 +84,9 @@ answer() {
         "machine get") # у неготовой точки причина только здесь, текст — из docs/architecture/virtax-0.1.18.md
             [[ -e $STUB/live/$3 ]] || refuse 3 "no such machine"
             late=$(grep -xF -f <(live pnt) "$STUB/stuck" 2>/dev/null) || true
-            jq --arg late "${late##*$'\n'}" --arg why "$STUB_WHY" 'if $late == "" or $why == "" then . else
+            [[ -z ${STUB_BLIND:-} || -z $late ]] || refuse 4 "$STUB_BLIND"
+            jq --arg late "${late##*$'\n'}" --arg why "$STUB_WHY" --arg other "${STUB_WAITING:-}" 'if $late == "" then .
+                elif $other != "" then .waiting = $other elif $why == "" then . else
                 .waiting = "its capture as point \($late) \($why)" end' "$data/machine-get-running.out" ;;
         "machine update") printf '%s\n' "${labels[@]}" >"$STUB/live/$3" ;; # --label заменяет все метки сразу
         "machine stop") # настоящий vx остановит и так, но защищённую машину контроллер счёл бы погибшей (ADR-0021)
@@ -103,8 +105,9 @@ answer() {
             out=$(new pnt machine-capture)
             id=$(jq -r .id <<<"$out")
             echo "$id $3" >>"$STUB/point-of"
-            # Точка не готова; готова, а связи нет: молчит всё, пропадала на время ожидания, не дошёл только ответ.
-            for kind in stuck silent cut missed; do
+            # Точка не готова; готова, а связи нет: молчит всё, пропадала на время ожидания, не дошёл только ответ; имя API
+            # не нашлось (gone); точка не готова, а point get отказывает (denied).
+            for kind in stuck silent cut missed gone denied; do
                 at=STUB_${kind^^}_AT
                 ! listed "${!at:-}" "$n" || echo "$id" >>"$STUB/$kind"
             done
@@ -125,12 +128,14 @@ answer() {
             esac ;;
         "point wait") # без связи настоящий vx не выходит: пишет об этом раз в 10 с или просто молчит
             ! is cut "$3" || echo "│ Waiting for the API…" >&2
-            ! { is stuck "$3" || is silent "$3" || is cut "$3" || is missed "$3"; } || exec /bin/sleep 20
+            ! is gone "$3" || refuse 7 "failed to lookup the API name"
+            ! { is stuck "$3" || is silent "$3" || is cut "$3" || is missed "$3" || is denied "$3"; } || exec /bin/sleep 20
             [[ -z ${STUB_READY:-} ]] || event point-ready "$3" "$(<"$STUB/ready-$3")"
             tick "${STUB_WAIT:-200}"
             cat "$data/point-wait.out" ;;
         "point get")
             ! is silent "$3" || exec /bin/sleep 20
+            ! is denied "$3" || refuse 4 "point get is broken here"
             if is stuck "$3" || is cut "$3"; then
                 jq --arg of "$(sed -n "s/^$3 //p" "$STUB/point-of")" '.ready = false | .of = $of' "$data/point-pin.out"
                 return

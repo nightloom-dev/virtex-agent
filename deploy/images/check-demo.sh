@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Собранный образ lazarus-demo в обычном контейнере: сервисы отвечают, до и после перезапуска; секретов в слоях нет.
-# Это docker на ядре Linux, не virtax и без агента. Нужны docker, ssh, ssh-keygen и tar.
+# Это docker на ядре Linux, не virtax и без агента. Нужны docker, jq, ssh, ssh-keygen и tar.
 # shellcheck source=deploy/run/lib.sh
 . "$(dirname "$0")/../run/lib.sh"
 
