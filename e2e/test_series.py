@@ -64,6 +64,18 @@ class Ac7(Judged):
         self.series["faults"][1]["failover"] = None
         self.red(self.judge(), "отказов 5", "отказов без failover: 1", "kill -9 virtax-vmm: отказов 1")
 
+    def test_machine_lost_in_a_full_window_is_named_and_not_counted(self):
+        self.series["faults"].append(self.series["faults"][1] | {"failover": None, "lost": True})
+        self.series["lost_machines"] = 1
+        r = self.judge()
+        self.red(r)
+        for line in ("отказов с failover: 6", "машин потеряно в полном окне, отдельно: 1"):
+            self.assertIn(line, r.lines)
+        self.red(self.judge(failures=7), "отказов 6, а нужно не меньше 7")
+        del self.series["lost_machines"]
+        with self.assertRaises(KeyError):
+            self.judge()
+
     def test_losses(self):
         self.series["losses"]["in_window"] = 3
         self.series["spontaneous"] = [{"folder": 1, "term": 5}]

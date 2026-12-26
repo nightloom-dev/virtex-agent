@@ -28,6 +28,7 @@
     "unverified": 0,
     "unread": 0
   },
+  "lost_machines": 0,
   "violations": [],
   "faults": [
     {
@@ -36,7 +37,8 @@
       "from_us": 1800000100000000,
       "to_us": 1800000101000000,
       "class": "Outside",
-      "failover": 2
+      "failover": 2,
+      "lost": false
     },
     {
       "folder": 1,
@@ -44,7 +46,8 @@
       "from_us": 1800000200000000,
       "to_us": 1800000201000000,
       "class": "Outside",
-      "failover": 3
+      "failover": 3,
+      "lost": false
     },
     {
       "folder": 1,
@@ -52,7 +55,8 @@
       "from_us": 1800000300000000,
       "to_us": 1800000301000000,
       "class": "Outside",
-      "failover": 4
+      "failover": 4,
+      "lost": false
     },
     {
       "folder": 2,
@@ -60,7 +64,8 @@
       "from_us": 1800010100000000,
       "to_us": 1800010101000000,
       "class": "Outside",
-      "failover": 2
+      "failover": 2,
+      "lost": false
     },
     {
       "folder": 2,
@@ -68,7 +73,8 @@
       "from_us": 1800010200000000,
       "to_us": 1800010201000000,
       "class": "Outside",
-      "failover": 3
+      "failover": 3,
+      "lost": false
     },
     {
       "folder": 2,
@@ -76,7 +82,8 @@
       "from_us": 1800010300000000,
       "to_us": 1800010301000000,
       "class": "Outside",
-      "failover": 4
+      "failover": 4,
+      "lost": false
     }
   ],
   "spontaneous": [],
@@ -86,24 +93,28 @@
       "total": 2,
       "judged": 2,
       "never_connected": 0,
+      "lost": 0,
       "closed": {}
     },
     "redis/capped": {
       "total": 2,
       "judged": 2,
       "never_connected": 0,
+      "lost": 0,
       "closed": {}
     },
     "redis/no-keepalive": {
       "total": 2,
       "judged": 2,
       "never_connected": 0,
+      "lost": 0,
       "closed": {}
     },
     "redis/plain": {
       "total": 2,
       "judged": 2,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "vmm": 2
       }
@@ -112,6 +123,7 @@
       "total": 2,
       "judged": 2,
       "never_connected": 0,
+      "lost": 0,
       "closed": {}
     }
   },

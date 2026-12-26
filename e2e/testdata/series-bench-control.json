@@ -28,6 +28,7 @@
     "unverified": 0,
     "unread": 0
   },
+  "lost_machines": 0,
   "violations": [
     {
       "folder": 1,
@@ -147,7 +148,8 @@
       "from_us": 1800020100000000,
       "to_us": 1800020101000000,
       "class": "Outside",
-      "failover": null
+      "failover": null,
+      "lost": false
     },
     {
       "folder": 1,
@@ -155,7 +157,8 @@
       "from_us": 1800020200000000,
       "to_us": 1800020201000000,
       "class": "Outside",
-      "failover": null
+      "failover": null,
+      "lost": false
     },
     {
       "folder": 2,
@@ -163,7 +166,8 @@
       "from_us": 1800030100000000,
       "to_us": 1800030101000000,
       "class": "Outside",
-      "failover": null
+      "failover": null,
+      "lost": false
     }
   ],
   "spontaneous": [],
@@ -173,6 +177,7 @@
       "total": 2,
       "judged": 1,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "reboot": 1,
         "vmm": 1
@@ -182,6 +187,7 @@
       "total": 2,
       "judged": 1,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "reboot": 1,
         "vmm": 1
@@ -191,6 +197,7 @@
       "total": 2,
       "judged": 1,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "reboot": 1,
         "vmm": 1
@@ -200,6 +207,7 @@
       "total": 2,
       "judged": 1,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "reboot": 1,
         "vmm": 1
@@ -209,6 +217,7 @@
       "total": 2,
       "judged": 1,
       "never_connected": 0,
+      "lost": 0,
       "closed": {
         "reboot": 1,
         "vmm": 1
