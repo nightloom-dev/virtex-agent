@@ -65,13 +65,15 @@ class Ac7(Judged):
         self.red(self.judge(), "отказов 5", "отказов без failover: 1", "kill -9 virtax-vmm: отказов 1")
 
     def test_machine_lost_in_a_full_window_is_named_and_not_counted(self):
-        self.series["faults"].append(self.series["faults"][1] | {"failover": None, "lost": True})
-        self.series["lost_machines"] = 1
-        r = self.judge()
-        self.red(r)
-        for line in ("отказов с failover: 6", "машин потеряно в полном окне, отдельно: 1"):
-            self.assertIn(line, r.lines)
-        self.red(self.judge(failures=7), "отказов 6, а нужно не меньше 7")
+        before = self.series["faults"]
+        for began in ({"failover": None}, {}):  # failover мог и начаться, но машину не вернул
+            self.series["faults"] = before + [before[1] | began | {"lost": True}]
+            self.series["lost_machines"] = 1
+            r = self.judge()
+            self.red(r)
+            for line in ("отказов с failover: 6", "машин потеряно в полном окне, отдельно: 1"):
+                self.assertIn(line, r.lines)
+            self.red(self.judge(failures=7), "отказов 6, а нужно не меньше 7")
         del self.series["lost_machines"]
         with self.assertRaises(KeyError):
             self.judge()
