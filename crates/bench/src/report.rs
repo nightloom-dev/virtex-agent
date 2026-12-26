@@ -123,6 +123,17 @@ pub struct Header {
     pub protected: bool,
 }
 
+impl Header {
+    /// Строки шапки в .md; названия — на языке отчёта.
+    pub(crate) fn list(&self, out: &mut String, names: [&str; 6]) -> std::fmt::Result {
+        let sets = [&self.date, &self.commit, &self.virtax, &self.hardware, &self.dead_after_s, &self.layout];
+        for (name, set) in names.into_iter().zip(sets) {
+            writeln!(out, "- {name}: {}", set.iter().cloned().collect::<Vec<_>>().join("; "))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Losses {
     /// Главная строка: вне окон, старше базовой точки окна поколения и неясные.
@@ -647,19 +658,9 @@ impl Report {
     }
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
-        let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join("; ");
         let h = &self.header;
         writeln!(out, "# Серия отказов{}\n", if h.protected { "" } else { ": контрольный прогон без защиты" })?;
-        for (name, value) in [
-            ("дата", &h.date),
-            ("коммит", &h.commit),
-            ("virtax", &h.virtax),
-            ("железо", &h.hardware),
-            ("dead_after, с", &h.dead_after_s),
-            ("расстановка", &h.layout),
-        ] {
-            writeln!(out, "- {name}: {}", join(value))?;
-        }
+        h.list(out, ["дата", "коммит", "virtax", "железо", "dead_after, с", "расстановка"])?;
         let l = &self.losses;
         writeln!(out, "\n## Подтверждённые записи\n")?;
         writeln!(out, "- **потеряно вне окон, старше базовой точки и неясные: {}**", l.outside)?;

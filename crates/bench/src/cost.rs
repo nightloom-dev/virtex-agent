@@ -287,19 +287,8 @@ fn outside(violations: &[Found]) -> usize {
 }
 
 fn head(out: &mut String, title: &str, h: &Header) -> std::fmt::Result {
-    let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join("; ");
     writeln!(out, "# {title}\n")?;
-    for (name, value) in [
-        ("date", &h.date),
-        ("commit", &h.commit),
-        ("virtax", &h.virtax),
-        ("hardware", &h.hardware),
-        ("dead_after, s", &h.dead_after_s),
-        ("layout", &h.layout),
-    ] {
-        writeln!(out, "- {name}: {}", join(value))?;
-    }
-    Ok(())
+    h.list(out, ["date", "commit", "virtax", "hardware", "dead_after, s", "layout"])
 }
 
 fn tail(out: &mut String, violations: &[Found], unread: usize, notes: &[String]) -> std::fmt::Result {
