@@ -391,15 +391,15 @@ class Scripts(stands.Play):
     def test_ac13_full_pool(self):
         """В пуле осталось меньше 320 эпох: нагрузку кончаем сами, и час не засчитан."""
         stand, out = self.red("ac-13.sh", "НАРУШЕНИЕ: нагрузка шла 0.", size=350)
-        self.assertIn("ошибка: в пуле свободно", out)
+        self.assertIn("ошибка: the pool has", out)
         self.assertAlmostEqual(stand.took, 10, delta=1)  # на первой же выборке, где места мало
 
     def test_ac13_dead_load(self):
         """Соединения закрылись посреди часа — отчёт по тому, что успели; нагрузка не подключилась — отчёта нет."""
         cut = {"ss -tinH": lambda stand: stand.epochs() > 100 and stand.disconnect()}
         _, out = self.red("ac-13.sh", "НАРУШЕНИЕ: нагрузка шла 0.", on=cut)
-        self.assertIn("ошибка: нагрузка redis-1 кончилась раньше времени", out)
-        self.red("ac-13.sh", "нагрузка redis-1: lazarus-bench: не подключились", beside=(), shut=True)
+        self.assertIn("ошибка: load redis-1 ended too early", out)
+        self.red("ac-13.sh", "load redis-1: lazarus-bench: не подключились", beside=(), shut=True)
 
     def test_no_report(self):
         for script in ("ac-13.sh", "ac-14.sh"):
@@ -423,10 +423,10 @@ class Scripts(stands.Play):
         """Настройку оператора возвращаем при любом исходе, но только если успели её поменять."""
         for why, windows, odd in [
             ("контроллер не взял окно 50 мс", ["20", "50", ""], {"stuck": True}),
-            ("не дождались: контроллер и оба воркера", ["20", ""], {"unlinked": True, "E2E_WAIT_S": "1"}),
+            ("timed out waiting for: контроллер и оба воркера", ["20", ""], {"unlinked": True, "E2E_WAIT_S": "1"}),
             ("20: посреди точки был failover", ["20", ""], {"jumps": True}),
             ("bare: соединения обрывались", [], {"broken": True}),
-            ("не заданы переменные окружения: LAZARUS_NVME_PATH", [], {"LAZARUS_NVME_PATH": ""}),
+            ("environment variables not set: LAZARUS_NVME_PATH", [], {"LAZARUS_NVME_PATH": ""}),
         ]:
             with self.subTest(why):
                 stand, _ = self.red("ac-14.sh", why, beside=(), **odd)

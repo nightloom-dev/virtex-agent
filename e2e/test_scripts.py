@@ -66,7 +66,7 @@ fault_reboot() {
             late) fault boot "$1" ;;
             lost) die "$1: нет связи" ;;
         esac
-        die "ронять узел '$1' нельзя: его нет в списке"
+        die "node '$1' may not be brought down: it is not in the list"
     fi
     fault reboot "$1"
 }
@@ -135,7 +135,7 @@ class Stand:
         "open_pool": False,  # пул на деле не закрылся
         "dies": False,  # контроллер упадёт посреди failover, а не после него
         "key": None,  # где лежит ключ Control API: guest или файл воркера
-        "late": 0,  # sshd в машине открывает порт на столько секунд позже Redis
+        "late": 0,  # sshd in the machine открывает порт на столько секунд позже Redis
         "bare": False,  # на узлах нет tcpdump
         "unwritten": "",  # команда lazarus-bench, у которой так и не появится подтверждённой записи
     }
@@ -146,7 +146,7 @@ class Stand:
         self.run, self.lock = Run(), threading.RLock()
         self.live, self.count, self.labels = {}, collections.Counter(), []
         self.loaded = self.paused = False
-        self.shell_at = None  # когда sshd в машине откроет порт
+        self.shell_at = None  # когда sshd in the machine откроет порт
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь
@@ -668,7 +668,7 @@ class Scripts(Play):
     def test_load_that_did_not_connect_ends_the_run(self):
         stand = Stand(shut=True)
         code, out = self.play("ac-2.sh", stand)
-        self.assertEqual((code, "не подключились: timed out. Публичный порт" in out), (1, True), out)
+        self.assertEqual((code, "не подключились: timed out. The public port" in out), (1, True), out)
         self.assertEqual(stand.back, 0, "агента уже незачем трогать")
 
     def test_more_epochs_asked_inside_a_window(self):
@@ -700,7 +700,7 @@ class Scripts(Play):
         volume = {"size": 80 << 30, "handed": 64 << 30, "by": [{"node": "worker-1", "handed": 64 << 30, "used": 0}]}
         stand = Stand(pool=json.dumps({"reserve": 64 << 30, "volumes": [volume]}))
         code, out = self.play("ac-5.sh", stand)
-        self.assertEqual((code, "в пуле свободно 16384 МиБ" in out), (1, True), out)
+        self.assertEqual((code, "the pool has 16384 MiB free" in out), (1, True), out)
         self.assertEqual(stand.count, {}, "до проверки пула не создаём ничего")
 
     def test_ac4(self):
@@ -731,9 +731,9 @@ class Scripts(Play):
                 self.assertEqual((code, why in out), (want, True), out)
                 self.assertIn("reboot", stand.faults)
         code, out = self.play("ac-4.sh", stand := Stand(unwritten="ssh"), **demo)
-        self.assertEqual((code, "не дождались: первая запись нагрузки ssh-2" in out, stand.faults), (1, True, []), out)
+        self.assertEqual((code, "timed out waiting for: the first write of load ssh-2" in out, stand.faults), (1, True, []), out)
         code, out = self.play("ac-4.sh", stand := Stand(late=9), **demo, E2E_WAIT_S="5")
-        self.assertEqual((code, "не дождались: sshd в машине" in out, stand.faults), (1, True, []), out)
+        self.assertEqual((code, "timed out waiting for: sshd in the machine" in out, stand.faults), (1, True, []), out)
 
     def test_no_tcpdump(self):
         for script, *row in ["ac-1.sh"], ["ac-2.sh"], ["ac-9.sh"], ["ac-11.sh", "pool"]:
@@ -767,7 +767,7 @@ class Scripts(Play):
             with self.subTest(faults=faults):
                 code, out = self.play("ac-6.sh", stand)
                 self.assertEqual((code, "защита FAILED: окно нечем закрыть" in out), (1, True), out)
-                self.assertNotIn("не дождались", out)
+                self.assertNotIn("timed out waiting for", out)
                 self.assertEqual(stand.faults, faults)
                 self.assertLessEqual(stand.asked, 5, "один опрос, тревога и журнал — а не весь срок ожидания")
 
@@ -777,9 +777,9 @@ class Scripts(Play):
         for why, want, stand, env in [
             ("старая машина отвечала: пакетов 1", 1, Stand(leak=True), {}),
             ("и до обрыва пакетов машины на ingress не видно", 1, Stand(blind=True), {}),
-            ("не дождались: worker1 завершил старую машину", 1, Stand(immortal=True), {}),
+            ("timed out waiting for: worker1 завершил старую машину", 1, Stand(immortal=True), {}),
             ("failover кончился не за то время", 1, Stand(), {"AC9_CUT_S": "13"}),
-            ("не дождались: снова под защитой", 1, Stand(), {"AC9_CUT_S": "5"}),
+            ("timed out waiting for: protection with a term above", 1, Stand(), {"AC9_CUT_S": "5"}),
             ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect}), {}),
             ("boot_id сменился", 1, Stand(cold=True), {}),
             ("отчёт по папке прогона", 1, Stand(lossy=True), {}),
@@ -802,12 +802,12 @@ class Scripts(Play):
             ("host", "эпох подтверждено", 0, Stand(), {}),
             ("host", "защита прерывалась: FENCING", 1, Stand(on={"host worker1": suspected}), {}),
             ("host", "оборвались соединения клиентов", 1, Stand(broken=True), {}),
-            ("host", "не дождались: lazarus-host на worker1", 1, Stand(blind=True), {}),
+            ("host", "timed out waiting for: lazarus-host на worker1", 1, Stand(blind=True), {}),
             ("pool", "пул закрыт, с", 0, Stand(ahead=20 * MS), {}),
             ("pool", "без пула наружу вышло пакетов: 1", 1, Stand(leak=True), {}),
             ("pool", "без пула стали готовы точки", 1, Stand(open_pool=True), {}),
             ("standby", "тревога: нет резервного воркера", 0, Stand(), {}),
-            ("standby", "не дождались: тревога о резервном воркере", 1, Stand(blind=True), cut_s(3)),
+            ("standby", "timed out waiting for: тревога о резервном воркере", 1, Stand(blind=True), cut_s(3)),
             ("standby", "тревога снята, а эпохи без резервного воркера не проверены", 1, Stand(), cut_s(1)),
             ("ctrl", "failover: 1 из 1", 0, Stand(dies=True), {}),
             ("ctrl", "рестарт мимо", 1, Stand(), {}),

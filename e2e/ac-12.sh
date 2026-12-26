@@ -22,7 +22,7 @@ fault_refused() {
     boot=$(boot_of "$NODE") && [[ -n $boot ]] || return
     # shellcheck source=deploy/run/faults.sh
     ! why=$(LAZARUS_FAULT_NODES=$1 && . "$ROOT/deploy/run/faults.sh" && fault_reboot "$2" 2>&1) || return
-    [[ $why == *"ронять узел '$2' нельзя"* && $(boot_of "$NODE") == "$boot" ]]
+    [[ $why == *"node '$2' may not be brought down"* && $(boot_of "$NODE") == "$boot" ]]
 }
 stranger_refused() {
     local why

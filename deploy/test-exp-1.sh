@@ -245,7 +245,7 @@ all_removed
 # Мало места в пуле: до машины дело не доходит, названы оба числа.
 run deploy/run/exp-1.sh "${small[@]}" STUB_POOL=68719476736
 ((code != 0)) || fail "прогон без места в пуле прошёл"
-has "ошибка: в пуле свободно 0 МиБ для worker-1, а на 12 эпох нужно 768 МиБ"
+has "ошибка: the pool has 0 MiB free for worker-1, but 12 epochs need 768 MiB"
 has "итог: ПРОВАЛ"
 [[ $(<"$copy/state/log") != *"machine create"* ]] || fail "машина создана без места в пуле"
 all_removed
@@ -254,7 +254,7 @@ all_removed
 pool=(STUB_POOL=69256347648 STUB_RESERVE=0)
 run deploy/run/exp-1.sh "${small[@]}" EXP1_CHAIN_LIMIT=2 EXP1_GENERATIONS=10 "${pool[@]}" \
     'STUB_BY=[{"node":"worker-2","handed":68719476736,"used":0}]'
-has "ошибка: в пуле свободно 512 МиБ для worker-1, а на 31 эпох нужно 1984 МиБ"
+has "ошибка: the pool has 512 MiB free for worker-1, but 31 epochs need 1984 MiB"
 [[ $(<"$copy/state/log") != *"machine create"* ]] || fail "нехватка места найдена не сразу"
 # Выдержек нет, только цепочка: отказов не было, и по памяти это не «нет».
 run deploy/run/exp-1.sh "${small[@]}" "${pool[@]}" 'STUB_BY=[{"node":"worker-1","handed":68719476736,"used":0}]' \
@@ -290,7 +290,7 @@ run deploy/run/exp-1.sh "${small[@]}" STUB_MUTE=1 GUEST_LIMIT=1 STUB_NO_DATE=1
 ((code == 0)) || fail "молчащая машина прервала прогон"
 has "| 1 | с-базовой | 100 | 1000 | 200 | 1300 | ? |"
 has "Журнал воркера не читается: Connection timed out"
-has "Паузы машина не отдала: машина не ответила за 1 с"
+has "Паузы машина не отдала: the machine did not answer in 1 s"
 has "| пауза: машина стояла; всего остановок от 3 мс — ? | 0 | ? | ? | ? |"
 has "| из неё VMM снимал состояние | 0 | ? | ? | ? |"
 [[ $report != *"Журнал VMM не читается"* ]] || fail "журнал без снимков назван нечитаемым"
@@ -349,7 +349,7 @@ run deploy/run/probe.sh LAZARUS_CLIENTS=203.0.113.0/24
 for from in "" fd00::7; do
     run deploy/run/probe.sh "STUB_FROM=$from"
     ((code != 0)) || fail "порт открыт для '$from'"
-    has "ошибка: не понять, откуда клиенты"
+    has "ошибка: cannot tell where clients come from"
     [[ $(<"$copy/state/log") != *"port allocate"* ]] || fail "порт открыт для '$from'"
     all_removed
 done

@@ -22,7 +22,7 @@ machine_up() {
     NODE=$(worker_node "$PLACE")
     machine_log
     TARGET=$(public 6379)
-    within "$E2E_WAIT_S" "Redis в машине" redis_answers
+    within "$E2E_WAIT_S" "Redis in the machine" redis_answers
     kill -0 "$LOGS" 2>/dev/null || machine_log # сразу после старта init мог ещё не отвечать
 }
 # demo_up — то же из образа lazarus-demo: рядом с Redis там Postgres и sshd. SHELL_AT — куда подключаться ssh, KEY — ключ
@@ -36,7 +36,7 @@ demo_up() {
     LAZARUS_PG_PASSWORD=$(openssl rand -hex 16)
     REDIS_IMAGE=$LAZARUS_DEMO_IMAGE
     machine_up --env "LAZARUS_SSH_KEY=$(<"$KEY.pub")" --env "LAZARUS_DEMO_PASSWORD=$LAZARUS_PG_PASSWORD"
-    within "$E2E_WAIT_S" "sshd в машине" listens 22 # образ поднимает его последним, когда Postgres уже отвечает
+    within "$E2E_WAIT_S" "sshd in the machine" listens 22 # образ поднимает его последним, когда Postgres уже отвечает
     SHELL_AT=$(public 22)
 }
 # listens ПОРТ — порт внутри машины уже слушают. Снаружи до protect не проверить: ответы держит агент.
@@ -58,7 +58,7 @@ fill_redis() {
     for ((from = 1; from <= last; from += 1024)); do
         to=$((from + 1023 < last ? from + 1023 : last))
         [[ $(guest "$MACHINE" "redis-cli eval \"local v = string.rep('x', 65500) for i = $from, $to do \
-redis.call('set', 'fill:' .. i, v) end return 1\" 0") == 1 ]] || die "Redis не принял данные --fill"
+redis.call('set', 'fill:' .. i, v) end return 1\" 0") == 1 ]] || die "Redis did not take the --fill data"
     done
 }
 # Журнал машины — в сырые файлы: остановленная его уже не отдаст.
@@ -94,9 +94,9 @@ unit_or_no_load() {
     done
     return 1
 }
-epoch_reach() { loaded_until "$E2E_WAIT_S" "эпоха $1" ".epoch >= $1"; }
+epoch_reach() { loaded_until "$E2E_WAIT_S" "epoch $1" ".epoch >= $1"; }
 # Ещё столько подтверждённых. Не по номеру: пока окно открыто, контроллер показывает базовую эпоху, в полном — ноль.
-more_epochs() { loaded_until "$E2E_WAIT_S" "ещё эпох: $1" ".counters.epochs >= $(($(unit .counters.epochs) + $1))"; }
+more_epochs() { loaded_until "$E2E_WAIT_S" "$1 more epochs" ".counters.epochs >= $(($(unit .counters.epochs) + $1))"; }
 
 # quiet — соединений нет, всё удержанное выпущено: эпохи не прибавляются E2E_QUIET_S секунд.
 quiet() {
@@ -126,7 +126,7 @@ load_start() {
 }
 load_wait() {
     local name=${LOAD[$1]}
-    wait "$1" || die "нагрузка $name: $(<"$RUN/load-$name.err"). Публичный порт пускает только LAZARUS_CLIENTS"
+    wait "$1" || die "load $name: $(<"$RUN/load-$name.err"). The public port lets in LAZARUS_CLIENTS only"
 }
 # load_stop — остановить все. Отказы Redis (кончилась память) — провал: такая нагрузка не нагрузка.
 load_stop() {
@@ -134,9 +134,9 @@ load_stop() {
     kill -TERM "${!LOAD[@]}" 2>/dev/null || true
     for pid in "${!LOAD[@]}"; do
         load_wait "$pid"
-        refused=$(jq -r '.refused | select((.count // 0) != 0) | "\(.count), первый — \(.first)"' \
+        refused=$(jq -r '.refused | select((.count // 0) != 0) | "\(.count), first: \(.first)"' \
             "$RUN/load-${LOAD[$pid]}.json")
-        [[ -z $refused ]] || die "Redis отклонил команды нагрузки: $refused"
+        [[ -z $refused ]] || die "Redis refused commands of the load: $refused"
         unset "LOAD[$pid]"
     done
 }
@@ -144,7 +144,7 @@ load_stop() {
 load_alive() {
     local pid
     for pid in "${!LOAD[@]}"; do
-        kill -0 "$pid" 2>/dev/null || die "нагрузка ${LOAD[$pid]} кончилась раньше времени: закрылись все её соединения"
+        kill -0 "$pid" 2>/dev/null || die "load ${LOAD[$pid]} ended too early: all its connections closed"
     done
 }
 # loads_written — у каждой нагрузки есть подтверждённая запись: та, что ещё подключается, отказа не застанет. Нагрузок
@@ -152,7 +152,7 @@ load_alive() {
 loads_written() {
     local pid
     for pid in "${!LOAD[@]}"; do
-        within "$E2E_WAIT_S" "первая запись нагрузки ${LOAD[$pid]}" \
+        within "$E2E_WAIT_S" "the first write of load ${LOAD[$pid]}" \
             grep -qsE '"op":"(write|append)".*"outcome":"ok"' "$RUN/history-${LOAD[$pid]}.jsonl"
     done
 }
@@ -169,15 +169,15 @@ load_whole() {
 # полном окне, — не провал: ставит LOST.
 failover() {
     local term
-    within "$E2E_WAIT_S" "защита и живой резервный воркер" standby_ready
+    within "$E2E_WAIT_S" "protection and a live standby worker" standby_ready
     pool_has 100 "$(unit .standby)" # без места новая машина висела бы молча
-    within "$E2E_WAIT_S" "ответ машины" identity
+    within "$E2E_WAIT_S" "an answer from the machine" identity
     more_epochs 2 # последняя точка — новее строки identity: иначе uptime законно отступил бы
     load_alive # без нагрузки отказ ничего не покажет
     loads_written
     term=$(unit .term)
     "$@" >>"$RUN/faults.jsonl"
-    within "$E2E_WAIT_S" "снова под защитой, term больше $term" \
+    within "$E2E_WAIT_S" "protection with a term above $term" \
         unit_is ".state == \"FAILED\" or (.state == \"PROTECTED\" and .term > $term)"
     if [[ -n $FULL_LOSS_COUNTS ]] && unit_is '.state == "FAILED" and .window.kind == "FULL"'; then
         LOST=1

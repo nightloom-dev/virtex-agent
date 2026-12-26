@@ -7,6 +7,7 @@
 . "$(dirname "$0")/unit.sh"
 : "${DEMO_RUN_S:=5}"   # столько нагрузка работает на глазах до отказа
 : "${DEMO_SPARE:=640}" # эпох по 64 МиБ должно быть свободно в пуле (A-37), как у bench
+REDIS_CLIENTS=4    # номера 1…4 в истории; за ними — читатель итоговой сверки, он не клиент
 DIE_PREFIX=error
 exec 3>&1              # экран: stdout некоторых шагов уходит в файлы
 
@@ -71,11 +72,13 @@ watch_stop() {
     WATCH=''
 }
 
-# first_answer — мкс от отказа до первого подтверждённого ответа Redis после него; нет такого — код 1.
+# first_answer — мкс от отказа до первого подтверждённого ответа клиенту Redis после него; нет такого — код 1.
 first_answer() {
     local down
     down=$(jq -s '.[-1].to_us' "$RUN/faults.jsonl")
-    awk -v after="$down" '!/"op":"closed"/ && match($0, /"return_us":[0-9]+,"outcome":"ok"/) {
+    awk -v after="$down" -v clients="$REDIS_CLIENTS" '
+        !/"op":"closed"/ && match($0, /"client":[0-9]+/) && substr($0, RSTART + 9, RLENGTH - 9) + 0 <= clients &&
+            match($0, /"return_us":[0-9]+,"outcome":"ok"/) {
             t = substr($0, RSTART + 12) + 0
             if (t > after && (!first || t < first)) first = t
         }
@@ -95,7 +98,7 @@ tell_answer() {
 
 # strike — несколько секунд работы на глазах и отказ; stdout — строка faults.jsonl. Зовётся, когда всё готово к отказу.
 strike() {
-    tell "Load is running: 4 Redis clients and an SSH session with vim. Killing the worker in $DEMO_RUN_S s."
+    tell "Load is running: $REDIS_CLIENTS Redis clients and an SSH session with vim. Killing the worker in $DEMO_RUN_S s."
     sleep "$DEMO_RUN_S"
     if [[ -n $WAIT ]]; then
         tell "Press Enter to kill $NODE."
@@ -156,8 +159,9 @@ keep() {
 
 demo_cleanup() {
     watch_stop
-    [[ -n $DONE ]] || tell "The demo did not finish, cleaning up. Log: $RESULT"
-    unit_cleanup
+    unit_cleanup # до печати: экран мог уже закрыться (| head), и она не должна оставить нагрузки жить
+    trap '' PIPE
+    [[ -n $DONE ]] || tell "The demo did not finish, cleaning up. Log: $RESULT" || true
 }
 
 # --- прогон -----------------------------------------------------------------------------------------------------------
@@ -203,7 +207,7 @@ if [[ -n $PROTECT ]]; then
 else
     tell "No protection this time: $MACHINE is a plain virtax machine."
     for at in "$TARGET" "$SHELL_AT"; do
-        within "$E2E_WAIT_S" "порт машины снаружи" answers "$at"
+        within "$E2E_WAIT_S" "the machine port to answer from outside" answers "$at"
     done
 fi
 tell "Open vim next to this window:"
@@ -213,7 +217,7 @@ tell "  ssh -t -i $KEY -p ${SHELL_AT##*:} -o StrictHostKeyChecking=no -o UserKno
 # Без защиты нагрузка ждёт с обратным чтением, пока машина не вернётся.
 verify=()
 [[ -n $PROTECT ]] || verify=(--verify-s $((CUT_S + E2E_WAIT_S)))
-load_start redis --to "$TARGET" --clients 4 --pause-ms 100 "${verify[@]}"
+load_start redis --to "$TARGET" --clients "$REDIS_CLIENTS" --pause-ms 100 "${verify[@]}"
 REDIS_LOAD=$!
 load_start ssh --to "$SHELL_AT" --user root --key "$KEY" --no-keepalive 0 "${verify[@]}"
 
@@ -229,12 +233,12 @@ if [[ -n $PROTECT ]]; then
     identity
 else
     loads_written
-    within "$E2E_WAIT_S" "ответ машины" identity "$MACHINE"
+    within "$E2E_WAIT_S" "an answer from the machine" identity "$MACHINE"
     strike >>"$RUN/faults.jsonl"
     tell ""
     tell "Waiting for $NODE and the machine to come back..."
     node_back "$NODE" $((CUT_S + E2E_WAIT_S)) >/dev/null
-    within "$E2E_WAIT_S" "sshd в машине" listens 22
+    within "$E2E_WAIT_S" "sshd in the machine" listens 22
     watch_stop
     identity "$MACHINE"
     tell_answer

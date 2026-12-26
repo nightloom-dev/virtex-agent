@@ -14,7 +14,7 @@ on_node() {
 
 fault_allowed() {
     [[ " $LAZARUS_FAULT_NODES " == *" $1 "* ]] ||
-        die "ронять узел '$1' нельзя: в LAZARUS_FAULT_NODES только '$LAZARUS_FAULT_NODES'"
+        die "node '$1' may not be brought down: LAZARUS_FAULT_NODES has only '$LAZARUS_FAULT_NODES'"
 }
 
 # fault ВИД УЗЕЛ КОД КОМАНДА… — устроить отказ и напечатать строку faults.jsonl. КОД — чем кончается ssh, если отказ
@@ -25,7 +25,7 @@ fault() {
     last=$(on_node "$node" "${@:4}" 2>"$OWNED/fault.err" | while read -r _; do now_us; done | tail -n 1) || code=$?
     if ((code != want)) || [[ -z $last ]]; then
         ((code == 255)) || rm -f "$OWNED/fault-$node" # узел жив: ждать его возвращения незачем
-        die "$node: отказ '$kind' не удался, код $code: $(<"$OWNED/fault.err")"
+        die "$node: failure '$kind' did not happen, code $code: $(<"$OWNED/fault.err")"
     fi
     printf '{"kind":"%s","node":"%s","from_us":%d,"to_us":%d}\n' "$kind" "$node" $((last - 500000)) $((last + 500000))
 }
@@ -35,7 +35,7 @@ fault() {
 fault_expect() {
     local state
     fault_allowed "$1"
-    state=$(on_node "$1" state) || die "$1 не отвечает ещё до отказа"
+    state=$(on_node "$1" state) || die "$1 does not answer even before the failure"
     echo "${state%% *} $2" >"$OWNED/fault-$1"
 }
 
@@ -52,9 +52,9 @@ fault_cut() {
     local mark node name verb=cut want=255
     local -a at=()
     [[ ${3:-} != keep-ssh ]] || verb=cut-keep-ssh want=0 # ssh переживает такой обрыв
-    [[ $LAZARUS_LAYOUT == cluster ]] || die "отрезать от сети можно только воркер кластера"
+    [[ $LAZARUS_LAYOUT == cluster ]] || die "only a worker of a cluster can be cut off the network"
     if [[ ! $2 =~ ^[1-9][0-9]*$ ]] || (($2 <= FAULT_SILENCE_S)); then
-        die "на сколько секунд отрезать: '$2', а нужно больше $FAULT_SILENCE_S (FAULT_SILENCE_S)"
+        die "cut for '$2' seconds: it takes more than $FAULT_SILENCE_S (FAULT_SILENCE_S)"
     fi
     for node in control $(workers); do
         [[ $node != "$1" ]] || continue
@@ -150,9 +150,9 @@ pool_back() {
 # node_back УЗЕЛ СРОК_С — ждать, пока упавший узел вернётся в строй; печатает, сколько ждали.
 node_back() {
     local start=$SECONDS
-    [[ -s $OWNED/fault-$1 ]] || die "$1 не роняли"
+    [[ -s $OWNED/fault-$1 ]] || die "$1 was not brought down"
     until node_returned "$1"; do
-        ((SECONDS - start < $2)) || die "$1 не вернулся за $2 с"
+        ((SECONDS - start < $2)) || die "$1 did not come back in $2 s"
         sleep 1
     done
     rm "$OWNED/fault-$1"
@@ -187,7 +187,7 @@ fault_init() {
     need LAZARUS_FAULT_NODES
     list=$(workers)
     for node in $LAZARUS_FAULT_NODES; do
-        [[ " $list " == *" $node "* ]] || die "LAZARUS_FAULT_NODES: '$node' — не воркер стенда ($list)"
+        [[ " $list " == *" $node "* ]] || die "LAZARUS_FAULT_NODES: '$node' is not a worker of the stand ($list)"
     done
     result_cleanup faults_cleanup
 }

@@ -45,7 +45,7 @@ class DemoStand(e2e.Stand):
         super().move()
         if self.history and self.dead is None:
             with self.history.open("a", encoding="utf-8") as history:
-                history.write(f'{{"op":"write","return_us":{self.run.now},"outcome":"ok"}}\n')
+                history.write(f'{{"client":1,"op":"write","return_us":{self.run.now},"outcome":"ok"}}\n')
 
     def fault(self, call, what, target, *more):
         if what == "cut":
@@ -64,6 +64,10 @@ class DemoStand(e2e.Stand):
         return super().ssh(call, args, line)
 
     def guest(self, call, script):
+        # Без защиты машина вернулась пустой, клиенты мертвы: после отказа пишет только читатель итоговой сверки.
+        if not self.protects and self.faults and self.history:
+            with self.history.open("a", encoding="utf-8") as history:
+                history.write(f'{{"client":5,"op":"read","return_us":{self.run.now},"outcome":"ok"}}\n')
         if "redis-cli eval" in script:
             self.filled += 1
             return call.out("1")
@@ -98,7 +102,7 @@ class Show(e2e.Play):
         super().setUpClass()
         with (cls.home / "deploy/run/faults.sh").open("a", encoding="utf-8") as faults:
             faults.write('fault_cut() { fault cut "$1" "$2" ${3:+"$3"}; }\n')
-            faults.write('fault_allowed() { [[ " $LAZARUS_FAULT_NODES " == *" $1 "* ]] || die "ронять узел $1"; }\n')
+            faults.write('fault_allowed() { [[ " $LAZARUS_FAULT_NODES " == *" $1 "* ]] || die "node $1 may not be brought down"; }\n')
         cls.listener = socket.create_server(("127.0.0.1", 0), backlog=64)  # порт машины, видный «снаружи»
         cls.addClassCleanup(cls.listener.close)
 
@@ -152,7 +156,8 @@ class Demo(Show):
         stand = self.stand(losses={"outside": 40}, connections=CLOSED, lossy=True, cold=True)
         code, out = self.show("demo.sh", stand, "--unprotected")
         self.assertEqual((code, stand.faults, stand.protects), (0, ["reboot"], 0), out)
-        for want in ("lost: 40", "1 broken", "b1", "b2", "what an unprotected machine loses", "do not reconnect"):
+        for want in ("lost: 40", "1 broken", "b1", "b2", "what an unprotected machine loses",
+                     "No client got an answer"):  # fmt: skip
             self.assertIn(want, out)
 
     def test_failed_step_cleans_up(self):
@@ -173,6 +178,15 @@ class Demo(Show):
                 self.assertIn("The demo did not finish", out)
                 self.assertNotIn("Live connections", out)
 
+    def test_closed_screen_leaves_no_load(self):
+        """Как just demo | head: читатель ушёл посреди прогона. play проверяет, что за прогоном чисто."""
+        play = (self.home / "deploy/run/demo.sh").read_text(encoding="utf-8")
+        script = self.home / "deploy/run/demo-head.sh"
+        script.write_text('exec > >(head -n 8)\n' + play, encoding="utf-8")
+        code, out = self.show("demo-head.sh", self.stand())
+        self.assertEqual(code, 141, out)
+        self.assertNotIn("failed with code", out)
+
     def test_keep(self):
         stand = self.stand()
         with self.assertRaises(AssertionError):  # play требует чистоты, а здесь машина остаётся
@@ -187,7 +201,7 @@ class Demo(Show):
         for want, row, env in [
             ("usage", ["--fast"], {}),
             ("--fill MIB", ["--fill", "0"], {}),
-            ("ронять узел", [], {"LAZARUS_FAULT_NODES": "worker1"}),
+            ("may not be brought down", [], {"LAZARUS_FAULT_NODES": "worker1"}),
         ]:
             with self.subTest(want):
                 code, out = self.show("demo.sh", stand := self.stand(), *row, **env)
@@ -235,7 +249,7 @@ class Chaos(Show):
         for want, stand, row, env in [
             ("no protected machine", self.protected(units=[]), ["reboot"], {}),
             ("several protected machines", self.protected(), ["reboot"], {}),
-            ("ронять узел", self.protected(), ["reboot", "mch_1"], {"LAZARUS_FAULT_NODES": "worker2"}),
+            ("may not be brought down", self.protected(), ["reboot", "mch_1"], {"LAZARUS_FAULT_NODES": "worker2"}),
             ("usage", self.protected(), ["pool"], {}),
             ("cut only", self.protected(), ["reboot", "--keep-ssh"], {}),
         ]:

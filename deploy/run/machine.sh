@@ -87,7 +87,7 @@ try_for() {
         sleep 1
     done
 }
-within() { try_for "$1" "${@:3}" || die "не дождались: $2"; }
+within() { try_for "$1" "${@:3}" || die "timed out waiting for: $2"; }
 
 # pool_has ЭПОХ ВОРКЕР [СРОК_С] — воркеру в пуле доступно не меньше ЭПОХ × 64 МиБ (машина с одним диском, A-37), иначе
 # die с обоими числами. handed — выданное воркерам впрок, а не занятое: этому доступны остаток своего и ещё никому не
@@ -98,7 +98,7 @@ pool_has() {
         free=$(vx cluster pool --json | jq -er --arg on "$2" '.reserve as $r | [.volumes[] | .size - .handed +
             ([.by[] | select(.node == $on) | .handed - .used] | add // 0)] | [(add - $r) / 1048576 | floor, 0] | max')
         ((free < want)) || return 0
-        (($(now_ms) < end)) || die "в пуле свободно $free МиБ для $2, а на $1 эпох нужно $want МиБ"
+        (($(now_ms) < end)) || die "the pool has $free MiB free for $2, but $1 epochs need $want MiB"
         sleep 2
     done
 }
@@ -110,7 +110,7 @@ disk_template() {
     local id
     if [[ ! -s $OWNED/template ]]; then
         id=$(make disk from-image "$REDIS_IMAGE" "${MADE[@]}" | jq -r .id)
-        vx_wait 600 disk wait "$id" || die "диск из $REDIS_IMAGE не готов за 600 с: $(<"$VX_ERROR")"
+        vx_wait 600 disk wait "$id" || die "the disk from $REDIS_IMAGE is not ready after 600 s: $(<"$VX_ERROR")"
         echo "$id" >"$OWNED/template"
     fi
     cat "$OWNED/template"
@@ -119,7 +119,7 @@ disk_template() {
 disk_copy() {
     local id
     id=$(make disk copy "$1" "${MADE[@]}" | jq -r .id)
-    vx_wait 600 disk wait "$id" || die "копия диска $1 не готова за 600 с: $(<"$VX_ERROR")"
+    vx_wait 600 disk wait "$id" || die "the copy of disk $1 is not ready after 600 s: $(<"$VX_ERROR")"
     echo "$id"
 }
 
@@ -170,7 +170,7 @@ redis_from_point() {
 guest() {
     local rc=0
     timeout --foreground "$GUEST_LIMIT" vx machine exec "$1" --no-terminal -- sh -c "$2" 2>"$VX_ERROR" || rc=$?
-    ((rc != 124)) || echo "машина не ответила за $GUEST_LIMIT с" >"$VX_ERROR"
+    ((rc != 124)) || echo "the machine did not answer in $GUEST_LIMIT s" >"$VX_ERROR"
     cat "$VX_ERROR" >&2
     return "$rc"
 }
@@ -259,7 +259,7 @@ port_open() {
 clients_from() {
     local from=${LAZARUS_CLIENTS:-}
     [[ -n $from ]] || from=$(ssh_node control "echo \"\${SSH_CONNECTION%% *}\"")/32
-    [[ $from =~ ^([0-9]+\.){3}[0-9]+/[0-9]+$ ]] || die "не понять, откуда клиенты: задай LAZARUS_CLIENTS=адрес/32"
+    [[ $from =~ ^([0-9]+\.){3}[0-9]+/[0-9]+$ ]] || die "cannot tell where clients come from: set LAZARUS_CLIENTS=address/32"
     echo "$from"
 }
 

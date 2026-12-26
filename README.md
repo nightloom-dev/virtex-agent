@@ -126,7 +126,10 @@ just demo --keep           # leave the machine; how to remove it is printed
 `just chaos reboot|cut|vmm [MACHINE]` causes one failure under a machine that is already protected and waits until it
 is protected again. `just chaos cut --keep-ssh` leaves ssh to the cut-off worker working, to watch it hold the packets.
 
-Both need a cluster and `LAZARUS_FAULT_NODES`, the list of servers they may bring down. Neither has run on a cluster
+Both need a cluster with the controller and the services in it (step 5), `lazarus` and `lazarus-bench` built with
+`cargo build --release`, and three more values in `.env`: `LAZARUS_CTRL` (address and port 7600 of the controller),
+`LAZARUS_TOKEN` (from `.lazarus-state/operator-token`) and `LAZARUS_FAULT_NODES`, the list of servers they may bring
+down, for example `"worker1 worker2"`. Neither has run on a cluster
 yet: they were checked against a fake stand, and the network rules of the cut on a Linux kernel in network namespaces.
 
 ### Settings on the client

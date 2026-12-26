@@ -289,7 +289,7 @@ class BenchRun(Play):
                 code, out = self.bench(Bench(failed={2: window}), failures=3)
                 self.assertEqual((code, "раунд series-001 провален" in out), (1, True), out)
                 self.assertIn("защита FAILED: окно нечем закрыть", out)
-                self.assertNotIn("не дождались", out)
+                self.assertNotIn("timed out waiting for", out)
                 self.assertFalse(self.folders()["series-001"][2], out)
                 self.assertIn("машин потеряно в полном окне: 0\n", out)
 
@@ -319,8 +319,8 @@ class BenchRun(Play):
         volume = {"size": 80 << 30, "handed": 64 << 30, "by": [{"node": "worker-1", "handed": 64 << 30, "used": 0}]}
         low = json.dumps({"reserve": 64 << 30, "volumes": [volume]})
         for why, stand, env in [
-            ("ронять узел 'worker2' нельзя", Bench(), {"LAZARUS_FAULT_NODES": "worker1"}),
-            ("в пуле свободно 16384 МиБ", Bench(pool=low), {}),
+            ("node 'worker2' may not be brought down", Bench(), {"LAZARUS_FAULT_NODES": "worker1"}),
+            ("the pool has 16384 MiB free", Bench(pool=low), {}),
         ]:
             with self.subTest(why):
                 code, out = self.bench(stand, **env)
