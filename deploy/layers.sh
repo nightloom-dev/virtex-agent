@@ -8,8 +8,13 @@ mark=${LAZARUS_LAYERS_MARK:-/var/lib/virtax/lazarus-clean}
 
 case $1 in
     start)
-        # Службу поставили на живой воркер: копии под работающими машинами не трогаем.
-        if systemctl is-active --quiet virtax-storage; then exit 0; fi
+        # Службу поставили на живой воркер: копии под работающими машинами не трогаем. Старая метка неверна: копии
+        # писали и после неё.
+        if systemctl is-active --quiet virtax-storage; then
+            rm -f "$mark"
+            sync "${mark%/*}"
+            exit 0
+        fi
         if [ -e "$mark" ]; then
             rm "$mark"
             sync "${mark%/*}" # иначе следующая потеря питания сойдёт за чистую остановку

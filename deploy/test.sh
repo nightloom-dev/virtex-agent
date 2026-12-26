@@ -382,14 +382,16 @@ layers start || die "layers, второй нечистый старт: $(<"$copy
 [[ $(ls -A "$w/storage/layers.unclean") == layer2 && -z $(ls -A "$w/storage/layers") ]] ||
     die "layers, второй нечистый старт: $(ls -R "$w")"
 
-# virtax-storage уже работает: ни копии, ни метку не трогаем.
+# virtax-storage уже работает: копии не трогаем, старую метку снимаем.
 worker_disk
 layers start STUB_ACTIVE=0 || die "layers, storage работает: $(<"$copy/log")"
 [[ $(<"$w/storage/layers/layer") == first && ! -e $w/storage/layers.unclean ]] ||
     die "layers, storage работает: копии тронуты: $(ls -R "$w")"
 : >"$w/clean"
 layers start STUB_ACTIVE=0 || die "layers, storage работает: $(<"$copy/log")"
-[[ -e $w/clean ]] || die "layers, storage работает: метка снята"
+[[ ! -e $w/clean && $(<"$w/storage/layers/layer") == first && ! -e $w/storage/layers.unclean ]] ||
+    die "layers, storage работает, метка есть: $(ls -R "$w")"
+[[ $(<"$copy/syncs") == "sync $w метка=нет" ]] || die "layers, storage работает: снятие не записано: $(<"$copy/syncs")"
 
 # Каталога layers ещё нет: ничего не создаём и отложенное не теряем.
 worker_disk
