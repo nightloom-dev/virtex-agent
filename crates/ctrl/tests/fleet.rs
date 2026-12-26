@@ -1120,8 +1120,8 @@ async fn standby_is_changed_before_the_agent_of_a_continued_protection_answers()
         earlier.recv().await.expect("ответ").expect("Protect");
     }
     rig.state(&machine, State::Protected).await;
-    assert_eq!((rig.unit().standby.as_str(), rig.unit().alarm.as_str()), (WORKERS[1], ""));
-    assert_eq!(rig.record(&machine).await.labels["lazarus.standby"], WORKERS[1]);
+    let (now, label) = (rig.unit(), rig.record(&machine).await.labels["lazarus.standby"].clone());
+    assert_eq!((now.standby.as_str(), label.as_str(), now.alarm.as_str()), (WORKERS[1], WORKERS[1], ""));
 }
 
 /// `Protect` с другим резервным и метка открытого окна правят метки машины разом: целы обе.
