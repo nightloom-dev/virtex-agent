@@ -1158,7 +1158,8 @@ impl Rig {
 /// SPEC §4.6, строка «`worker-2` умер».
 #[tokio::test]
 async fn standby_that_dies_is_one_alarm_until_it_is_back_and_epochs_go_on() {
-    let (mut rig, machine, host) = guarded().await;
+    // Ответ о пуле тревоги пересматривает тоже: здесь он не поможет.
+    let (mut rig, machine, host) = guarded_with(Settings { pool_every: HOUR, ..settings() }).await;
     rig.killed(1, |worker| !worker.alive).await;
     rig.told(alarm).await;
     rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
