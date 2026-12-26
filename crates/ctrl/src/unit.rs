@@ -148,6 +148,8 @@ struct Runner {
     waiting: VecDeque<(String, Reply)>,
     /// `Protect`, который сейчас проверяется. Здесь, а не в задаче: оборванная задача не должна уронить ответ.
     checking: Option<(String, Reply)>,
+    /// Назвали нынешний резервный у продолженной защиты: ждут только ответа агента, сменят его потом — уже не важно.
+    agreed: Vec<Reply>,
     /// Счётчик потерь агента на прошлом ответе `Status`.
     dropped: u32,
     place: Arc<Mutex<Place>>,
@@ -210,6 +212,7 @@ pub(crate) async fn run(
         inbox,
         waiting: reply.map(|reply| (standby, reply)).into_iter().collect(),
         checking: None,
+        agreed: Vec::new(),
         dropped: 0,
         place,
         machine,
@@ -665,7 +668,8 @@ impl Runner {
                 self.waiting.push_back((standby, reply));
             }
         }
-        for (_, reply) in self.checking.take().into_iter().chain(self.waiting.drain(..)) {
+        let asked = self.checking.take().into_iter().chain(self.waiting.drain(..)).map(|(_, reply)| reply);
+        for reply in asked.chain(self.agreed.drain(..)) {
             let _ = reply.try_send(Err(refusal.clone()));
         }
     }
@@ -694,21 +698,27 @@ impl Runner {
     /// молчать. Пока защиту бросают, `Protect` ждут: следующий за концом начнёт заново.
     fn stand_by(&mut self) {
         while self.checking.is_none() && !self.machine.giving_up() {
-            let next = match &self.boot_id {
-                Some(_) => Some(0),
-                None if self.resumed => self.waiting.iter().position(|(standby, _)| *standby != self.standby),
-                None => None,
-            };
-            let Some((standby, reply)) = next.and_then(|next| self.waiting.remove(next)) else { return };
+            if self.boot_id.is_some() {
+                for reply in self.agreed.drain(..).rev() {
+                    self.waiting.push_front((self.standby.clone(), reply));
+                }
+            } else if !self.resumed {
+                return;
+            }
+            let Some((standby, reply)) = self.waiting.pop_front() else { return };
+            let same = standby == self.standby;
+            if same && self.boot_id.is_none() {
+                self.agreed.push(reply);
+                continue;
+            }
             // Прошлому поколению выпускать нечего, а поднимают уже на выбранном (ADR-0006). Сверяем с показанным в
             // `Status`: с шага CREATED это уже будущий резервный.
             if self.failing_over() {
-                let same = self.common.journal.unit(&self.unit).is_some_and(|unit| unit.standby == standby);
+                let shown = self.common.journal.unit(&self.unit).is_some_and(|unit| unit.standby == standby);
                 let refusal = Status::failed_precondition("идёт failover: резервный воркер уже не сменить");
-                let _ = reply.try_send(if same { Ok(()) } else { Err(refusal) });
+                let _ = reply.try_send(if shown { Ok(()) } else { Err(refusal) });
                 continue;
             }
-            let same = standby == self.standby;
             self.checking = Some((standby.clone(), reply));
             let (common, id) = (self.common.clone(), self.id.clone());
             self.spawn(async move {

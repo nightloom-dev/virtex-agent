@@ -1106,17 +1106,22 @@ async fn standby_is_changed_before_the_agent_of_a_continued_protection_answers()
     let mut same = rig.fleet.protect(&machine, "worker-9");
     let unknown = rig.fleet.protect(&machine, "worker-8").recv().await.expect("ответ").expect_err("нет такого");
     assert!(unknown.message().contains("резервного воркера worker-8 нет"), "{unknown}");
+    let mut repeated = None;
     for standby in [WORKERS[0], WORKERS[1]] {
         rig.fleet.protect(&machine, standby).recv().await.expect("ответ").expect("Protect");
         assert_eq!((rig.unit().state(), rig.unit().standby.as_str()), (State::Arming, standby));
         assert_eq!(rig.record(&machine).await.labels["lazarus.standby"], standby);
+        // Прежний назвали раньше, чем сменили: поздний Protect он не отменит, хотя такой воркер в кластере есть.
+        repeated.get_or_insert_with(|| rig.fleet.protect(&machine, standby));
     }
-    // Последним действует он: «worker-9» пришёл раньше, а теперь это смена на негодный.
-    let refused = same.recv().await.expect("ответ").expect_err("нет такого");
-    assert!(refused.message().contains("резервного воркера worker-9 нет"), "{refused}");
+    assert!(same.try_recv().is_err(), "агент ещё молчит");
     rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    for mut earlier in [same, repeated.expect("второй")] {
+        earlier.recv().await.expect("ответ").expect("Protect");
+    }
     rig.state(&machine, State::Protected).await;
     assert_eq!((rig.unit().standby.as_str(), rig.unit().alarm.as_str()), (WORKERS[1], ""));
+    assert_eq!(rig.record(&machine).await.labels["lazarus.standby"], WORKERS[1]);
 }
 
 /// `Protect` с другим резервным и метка открытого окна правят метки машины разом: целы обе.

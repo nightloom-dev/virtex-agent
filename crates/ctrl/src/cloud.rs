@@ -31,7 +31,7 @@ pub(crate) const WORKER: &str = "lazarus.worker";
 const WINDOW: &str = "lazarus.window";
 /// Машину потеряли, когда поднимать было не из чего: слова тревоги.
 pub(crate) const FAILED: &str = "lazarus.failed";
-/// Значение метки длиннее этого virtax не берёт (замер на 0.1.18 в эмуляции), в байтах.
+/// До скольких байт режем значение метки: с запасом, virtax берёт 255 знаков (замер на 0.1.18 в эмуляции).
 const LABEL: usize = 255;
 /// Метка, которой человек кончает защиту машины (ADR-0021).
 const PROTECT: (&str, &str) = ("lazarus.protect", "off");
