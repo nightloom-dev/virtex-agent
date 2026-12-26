@@ -196,6 +196,9 @@ after=$(sed -n '/^cut$/,$p' "$copy/state/calls" | grep -E '^(state |unwatch)')
 [[ $(paste -sd, <<<"$after") =~ ^state\ -,state\ [0-9]+,unwatch$ ]] || fail "узел не дождались до уборки сторожа: $after"
 all_removed
 
+[[ $(python3 "$ROOT/deploy/run/tunnel.py" filter 192.0.2.20) == 'udp port 6082 and src host 192.0.2.20' ]] ||
+    die "фильтр туннеля не тот"
+
 # Сторож и моменты из faults-node.sh как есть: вместо systemd-run — обычный фон, /run — своя папка.
 node=$copy/node
 mkdir -p "$node/bin" "$node/run"
