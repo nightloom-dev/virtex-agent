@@ -8,8 +8,8 @@ On its own, virtax takes the machines of a dead worker down until that worker co
 Lazarus adds Remus-style fault tolerance from the outside, through the public API. virtax itself is not patched.
 
 > **Status: work in progress, no measurements yet.** Nothing here has run on a virtax cluster with KVM. The table below
-> says what was checked and where. Every number in this file is either a goal or a figure published by the virtax team,
-> and is labelled as such.
+> says what was checked and where. No number in this file is a measured result: they are goals, limits of the design,
+> figures published by the virtax team, or counts from an emulated cluster, and each is labelled as such.
 
 ## What was checked, and where
 
@@ -105,7 +105,9 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
    `just virtax-secrets`, `just ctrl` and `just install full`: the last one adds the two services to the cluster. It
    restarts the control node and drains the workers, so do it before the demo, not during it.
 
-`just demo`, `just bench` and `just chaos` are not written yet.
+`just bench` runs the whole series: worker failures under a Redis, Postgres and SSH load, then the same failures without
+Lazarus, then a report by the verifier. Start small: `just bench --failures 6 --per-machine 3`. So far it has run only
+against a stub cluster. `just demo` and `just chaos` are not written yet.
 
 ### Settings on the client
 
