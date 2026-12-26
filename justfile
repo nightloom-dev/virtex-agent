@@ -47,6 +47,10 @@ check-deploy:
 bench *flags:
     exec deploy/run/bench.sh {{flags}}
 
+# окна для съёмки видео (docs/state/VIDEO.md)
+film:
+    exec deploy/run/film.sh
+
 # сценарий приёмки на стенде: just e2e 1 (e2e/README.md)
 e2e n:
     exec e2e/ac-{{n}}.sh
