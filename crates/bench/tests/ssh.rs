@@ -512,7 +512,7 @@ fn a_word_vim_never_got_stays_unanswered_after_the_nudges() {
     let flags = ["--seconds", "1", "--verify-s", "4", "--pause-ms", "100"];
     let (summary, records, said) = nudged(&sshd, "ssh-lost-word", &flags);
     assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(1)), "{summary} {said}");
-    let last = records.iter().filter(|r| r.client == 2).next_back().unwrap();
+    let last = records.iter().rfind(|r| r.client == 2).unwrap();
     assert!(matches!(&last.op, Op::Append(w) if w == "w3.") && last.outcome == Outcome::Unknown, "{last:?}");
     assert!(said.matches("послано событие фокуса").count() >= 3, "{said}");
 }
