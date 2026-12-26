@@ -58,6 +58,9 @@ fn settings() -> Settings {
 /// Машина и сигнал, которого ждёт её чтение.
 type Holds = Arc<Mutex<Option<(String, Arc<Notify>)>>>;
 
+/// Машина, сигнал «прочитана» и сигнал, после которого прочитанное отдают.
+type Late = Arc<Mutex<Option<(String, Arc<Notify>, Arc<Notify>)>>>;
+
 /// Настоящий `Virtax`, у которого тест может подвесить `Capture` одной машины и добавить событие кластера.
 #[derive(Clone)]
 struct Wrapped {
@@ -80,6 +83,8 @@ struct Wrapped {
     slow_nodes: Arc<Mutex<Option<Duration>>>,
     /// Следующее чтение этой машины ждёт сигнала.
     holds: Holds,
+    /// Следующее чтение этой машины читает сразу, а отвечает по сигналу.
+    late: Late,
     /// Что кластер пишет в `Machine.waiting`, пока у машины есть неготовая точка; `{point}` — её id.
     waiting: Arc<Mutex<Option<String>>>,
     /// Чтения машины не проходят.
@@ -159,7 +164,13 @@ impl Cloud for Wrapped {
         if let Some((_, go)) = held {
             go.notified().await;
         }
-        self.real.machine(machine).await
+        let answer = self.real.machine(machine).await;
+        let late = self.late.lock().unwrap().take_if(|(late, ..)| late == machine);
+        if let Some((_, read, go)) = late {
+            read.notify_one();
+            go.notified().await;
+        }
+        answer
     }
 
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
@@ -363,6 +374,7 @@ async fn rig(settings: Settings) -> Rig {
         stalls: Arc::default(),
         slow_nodes: Arc::default(),
         holds: Arc::default(),
+        late: Arc::default(),
         waiting: Arc::default(),
         unread: Arc::default(),
         silent: Arc::default(),
@@ -1497,6 +1509,29 @@ async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_
     assert_eq!(why, "машина перезагрузилась: другой boot_id");
     assert!(case.rig.fleet.workers().iter().all(|worker| !worker.linked), "потоки хостов не возвращались");
     case.left_home().await;
+    // `moved` видит только тревогу в конце, а подъём её уже снял бы: смотрим, что не было ни одной.
+    let alarms = case.rig.alarms();
+    assert!(alarms.is_empty(), "{alarms:?}");
+}
+
+#[tokio::test]
+async fn with_neither_host_heard_and_both_workers_alive_the_standby_is_taken() {
+    let mut case = doomed(settings()).await;
+    case.hosts = [None, None];
+    tokio::time::timeout(WITHIN, async {
+        while case.rig.fleet.workers().iter().any(|worker| worker.linked) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("потоки закрыты");
+    assert!(case.rig.fleet.workers().iter().all(|worker| worker.alive), "{:?}", case.rig.fleet.workers());
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    case.rig.failed_over(&case.unit).await;
+    case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[1]).await;
+    assert_eq!(case.rig.unit().standby, WORKERS[0]);
+    let alarms = case.rig.alarms();
+    assert!(alarms.is_empty(), "{alarms:?}");
 }
 
 #[tokio::test]
@@ -1610,6 +1645,39 @@ async fn read_of_the_old_machine_that_ends_after_restored_is_ignored() {
     case.rig.state(&case.unit, State::Protected).await;
     go.notify_one();
     case.left_alone().await;
+}
+
+#[tokio::test]
+async fn read_of_the_old_machine_that_ends_after_created_keeps_the_new_worker_in_status() {
+    let mut case = doomed(settings()).await;
+    // Машина ещё работает: `Stop` длится, `Remove` ждёт. Новая не запустится: failover стоит после CREATED и шаг не
+    // повторяет — повтор записал бы в `Status` воркер заново и спрятал поломку.
+    case.rig.fake.set_delays(Delays { stop: Duration::from_secs(1), start: HOUR, ..Delays::default() });
+    case.hosts[0].as_ref().expect("хост").says_dirty(&case.unit, "another".into());
+    case.rig.step(2, Step::Verdict).await;
+    let (read, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *case.rig.cloud.late.lock().unwrap() = Some((case.unit.clone(), read.clone(), go.clone()));
+    case.rig.inject(CloudEvent::Machine { machine: case.unit.clone() }).await;
+    tokio::time::timeout(WITHIN, read.notified()).await.expect("чтение начато");
+    assert_eq!(case.rig.record(&case.unit).await.on.expect("воркер").to_string(), WORKERS[0], "прочитана до Remove");
+    let new = case.rig.step(2, Step::Ports).await;
+    go.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = case.rig.unit();
+    let shown = (now.machine.as_str(), now.worker.as_str(), now.standby.as_str());
+    assert_eq!((now.state(), shown), (State::Restoring, (new.as_str(), WORKERS[1], WORKERS[0])));
+}
+
+#[tokio::test]
+async fn end_of_protection_lifts_the_alarm_about_lost_machines() {
+    let mut case = doomed(settings()).await;
+    lose_new_machines(&mut case, 3).await;
+    let machine = case.rig.unit().machine;
+    case.rig.switch_off(&machine).await;
+    case.rig.stop(&machine).await;
+    case.rig.state(&case.unit, State::Unspecified).await;
+    let last = case.rig.alarms().pop().expect("тревоги были");
+    assert!(!last.raised && last.text.contains("раз за разом"), "{last:?}");
 }
 
 #[tokio::test]
