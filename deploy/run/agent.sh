@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034 # ADDRESS, HELD, SOCKET, QUEUED читают те, кто подключает
+# shellcheck disable=SC2034 # ADDRESS, HELD, SOCKET, QUEUED, STALL читают те, кто подключает
 # Машина с агентом lazarus-guest. В экспериментах 3 и 4 контроллера нет: эпохи ведёт сам скрипт, вызовы Guard — через vx
 # machine call. В e2e ту же машину защищает контроллер. Функции — в deploy/run/README.md.
 # shellcheck source=deploy/run/machine.sh
@@ -27,14 +27,14 @@ agent_create() {
 }
 redis_answers() { [[ $(guest "$MACHINE" 'redis-cli ping' 2>/dev/null) == PONG* ]]; }
 
-# parking_up СЕТЬ — остановленная машина, на которую смотрит порт, пока его машину пересаживают: порту без цели ядро
+# parking_up СЕТЬ [ВОРКЕР] — остановленная машина, на которую смотрит порт, пока его машину пересаживают: порту без цели ядро
 # ingress отвечает RST (ADR-0017). Метка только своя: чужую стоянку контроллера не заменяет. Печатает id.
 parking_up() {
     local disk id
     disk=$(make disk create 1GiB --name lazarus-parking "${MADE[@]}" | jq -r .id)
     vx_wait 600 disk wait "$disk" || die "диск стоянки $disk не готов за 600 с: $(<"$VX_ERROR")"
     id=$(make machine create "$disk" --name lazarus-parking --cpus 1 --memory 128M --net "eth0=$1" --command /none \
-        "${MADE[@]}" | jq -r .id)
+        ${2:+--on "$2"} "${MADE[@]}" | jq -r .id)
     vx machine stop "$id" --force --json >/dev/null
     vx_wait 120 machine wait "$id" stopped || die "стоянка $id не остановилась: $(<"$VX_ERROR")"
     echo "$id"
@@ -97,12 +97,18 @@ seal() {
 seal_held() { seal && ((HELD > 0)); }
 
 # pump СРОК_С КОМАНДА… — выпускать эпоху за эпохой, пока команда не удастся: контроллера нет, и больше это делать некому.
+# STALL — самое долгое за этот вызов время без удавшегося Release, мс.
 pump() {
-    local end=$((SECONDS + $1))
+    local end=$((SECONDS + $1)) last now released
     shift
+    last=$(now_ms) STALL=0
     until "$@"; do
         ((SECONDS < end)) || return
-        if seal; then guard "$MACHINE" Release "$GUARD_TERM" "$GUARD_EPOCH" "$GUARD_RUN" || true; fi
+        released=''
+        if seal && guard "$MACHINE" Release "$GUARD_TERM" "$GUARD_EPOCH" "$GUARD_RUN"; then released=1; fi
+        now=$(now_ms)
+        ((now - last <= STALL)) || STALL=$((now - last))
+        [[ -z $released ]] || last=$now
     done
 }
 
