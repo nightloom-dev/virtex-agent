@@ -35,6 +35,7 @@ run() {
     mkdir -p "$copy/state/live" "$copy/state/tmp"
     echo 1000000 >"$copy/state/clock"
     : >"$copy/state/journal"
+    : >"$copy/state/worker-log"
     code=0
     # Своя группа процессов: заглушка изображает Ctrl-C сигналом всей группе.
     "${run_in[@]}" setsid -w env --default-signal=INT -i PATH="$copy/stub:$PATH" HOME="$copy" STUB="$copy/state" \
