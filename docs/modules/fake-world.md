@@ -1,6 +1,7 @@
 # Модуль fake: что есть
 
-Проверено только тестами модуля; с virtax подделку не сверяли.
+С virtax 0.1.18 сверены только вызовы, которым не нужен воркер (`tests/control.rs`, на `virtax-control`, 26 декабря);
+остальное проверено только тестами модуля.
 
 - `Machine`: `Create` (образ или точка, `on`, адрес, сеть), `Get`, `List`, `Update`, `Stop`, `Remove`, `Capture`, `Egress`,
   `Unplug` (только сетевые карты); `Inside/Services`, `Inside/Call`.
@@ -17,8 +18,16 @@
   `Port`: `Allocate`, `Get`, `List`, `Update`, `Point`. `Network`: `Create`, `Get`, `List`, `Remove`.
 - `Cluster`: `Nodes` (с `health`), `Leadership`, `Pool`, `Events` (`after`, `follow`, `machine`, `node`; номера с
   пропусками, у событий одного коммита номер общий: продолжать с `after` можно только после всех).
-- Отказы, события, порты и слои — как увидено на virtax 0.1.18 в эмуляции (`virtax-0.1.18.md`, `deploy/run/testdata/vx/`).
+- Отказы, события, порты и слои — по увиденному на virtax 0.1.18 в эмуляции (`virtax-0.1.18.md`,
+  `deploy/run/testdata/vx/`), но не все: часть отказов взята из SDK и подделки из npm и на virtax не видана.
 - Прочее — `Unimplemented`. Пределы имён, меток и правил egress и сам `range` сети не проверяются.
 
 Ещё из источников: `NoSuchCaller` — `hosted.proto`; у вызова гостя неработающей машины `WrongPhase`, у `efi`-машины
 `NoInit` — из SDK (`machines.rs`, `exec` и `call`).
+
+## Сверка с настоящим узлом управления
+
+`cargo test -p lazarus-fake-virtax --test control`: сети, порты, диски, метки, события и отказы. На подделке — всегда,
+против записи `tests/control.txt`. С `LAZARUS_TEST_VIRTAX` (адрес) и `LAZARUS_TEST_VIRTAX_KEY` тот же сценарий идёт и на
+этом узле и сравнивается построчно; без них тест зелёный и пишет в stderr, что сверки не было. Узел нужен свежий, с
+диапазоном портов `public` = `203.0.113.1/32`. Расхождение — ошибка подделки.
