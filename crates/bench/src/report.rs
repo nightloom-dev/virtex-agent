@@ -55,6 +55,7 @@ struct Event {
     epoch: Option<Epoch>,
     window_opened: Option<Opened>,
     window_closed: Option<IgnoredAny>,
+    state: Option<Changed>,
     failover: Option<Step>,
     missed: Option<IgnoredAny>,
 }
@@ -69,8 +70,14 @@ struct Epoch {
 
 #[derive(Deserialize)]
 struct Opened {
+    kind: String,
     /// Куда откатит отказ; 0 — некуда.
     base_epoch: u64,
+}
+
+#[derive(Deserialize)]
+struct Changed {
+    to: String,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +133,8 @@ pub struct Injected {
     pub class: Class,
     /// `term` failover этого отказа.
     pub failover: Option<u64>,
+    /// Отказ попал в полное окно, и машина пропала насовсем.
+    pub lost: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,6 +157,8 @@ pub struct Connections {
     /// Из них заставшие отказ критерия и порвавшиеся без отказа: знаменатель критерия.
     pub judged: usize,
     pub never_connected: usize,
+    /// Оборвались вместе с машиной, потерянной в полном окне: в `closed` не входят.
+    pub lost: usize,
     /// Вид последнего отказа перед обрывом -> сколько оборвалось.
     pub closed: BTreeMap<String, usize>,
 }
@@ -168,6 +179,8 @@ pub struct Rto {
 pub struct Report {
     pub header: Header,
     pub losses: Losses,
+    /// Машины, потерянные отказом в полном окне (SPEC §4.4).
+    pub lost_machines: usize,
     pub violations: Vec<Found>,
     pub faults: Vec<Injected>,
     pub spontaneous: Vec<Spontaneous>,
@@ -234,7 +247,7 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
             open.iter_mut().for_each(|w| w.2 = true);
         }
         run = Some(&e.run);
-        if let Some(Opened { base_epoch }) = e.window_opened {
+        if let Some(Opened { base_epoch, .. }) = e.window_opened {
             open.push((e.time_us, keeps(&events[..at], base_epoch), false));
         }
         let closed = e.window_closed.is_some();
@@ -259,6 +272,33 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
         done.push(Window { from_us, to_us: None, keeps });
     }
     done
+}
+
+/// Отказ, после которого машина не вернулась (SPEC §4.4): последнее состояние журнала — FAILED, полное окно открыто и не
+/// закрыто, а отказ — последний, начавшийся не позже FAILED, — целиком в нём. Разрыв журнала мог скрыть конец окна.
+fn lost_fault(events: &[Event], faults: &[Fault], offset: Offset) -> Result<Option<usize>, String> {
+    let (mut run, mut full, mut failed) = (None, None, None);
+    for e in events {
+        if run.is_some_and(|r| r != &e.run) || e.missed.is_some() {
+            full = None;
+        }
+        run = Some(&e.run);
+        if let Some(opened) = &e.window_opened {
+            full = (opened.kind == "FULL").then_some(e.time_us);
+        }
+        if e.window_closed.is_some() {
+            full = None;
+        }
+        if let Some(state) = &e.state {
+            failed = (state.to == "FAILED").then_some(e.time_us);
+        }
+    }
+    let (Some(from_us), Some(failed)) = (full, failed) else { return Ok(None) };
+    let latest = failed - offset.min_us;
+    let Some(at) = faults.iter().rposition(|f| f.from_us <= latest) else { return Ok(None) };
+    let window = [Window { from_us, to_us: None, keeps: Keeps::Nothing }];
+    let classes = check(&[], Failures { faults: &faults[at..=at], windows: &window, offset })?.faults;
+    Ok((classes == [Class::Inside]).then_some(at))
 }
 
 /// Что сохранит откат из окна: граница — `EpochDone` базовой точки этой эпохи, последний перед открытием окна. Одного
@@ -440,8 +480,12 @@ fn one(
         }
     }
 
+    // Начатый failover — не этот случай: машину было из чего поднимать.
+    let lost = lost_fault(&events, &faults, offset)?.filter(|&at| own[at].is_none());
+    report.lost_machines += usize::from(lost.is_some());
+
     let classes = check(&[], failures)?.faults;
-    for ((cut, class), failover) in cuts.iter().zip(classes).zip(&own) {
+    for (at, ((cut, class), failover)) in cuts.iter().zip(classes).zip(&own).enumerate() {
         report.faults.push(Injected {
             folder: number,
             kind: cut.kind.clone(),
@@ -449,6 +493,7 @@ fn one(
             to_us: cut.to_us,
             class,
             failover: failover.as_ref().map(|f| f.term),
+            lost: lost == Some(at),
         });
     }
 
@@ -461,7 +506,9 @@ fn one(
         report.losses.in_window += found.lost_acked(true);
         report.losses.unclear += found.violations.iter().filter(|v| v.unclear).count();
         report.losses.unverified += found.unverified;
-        report.losses.unread += summary.unread;
+        // Машины нет: непрочитанное потеряно, и это потеря в окне.
+        let unread = if lost.is_some() { &mut report.losses.in_window } else { &mut report.losses.unread };
+        *unread += summary.unread;
         let of_name = |violation| Found { folder: number, load: (*name).to_owned(), violation };
         let changed = summary.clients.iter().filter_map(|c| failures.changed(history, c));
         report.violations.extend(found.violations.into_iter().chain(changed).map(of_name));
@@ -486,8 +533,13 @@ fn one(
             }
             row.total += 1;
             let alive = |cut: &Cut| client.closed.as_ref().is_none_or(|c| c.at_us >= cut.from_us);
-            let mut judged = cuts.iter().zip(&hit).any(|(c, &h)| h && alive(c) && !APART.contains(&c.kind.as_str()));
-            if let Some(closed) = &client.closed {
+            // Отказ потерянной машины и всё после него соединения не судят.
+            let before = &cuts[..lost.unwrap_or(cuts.len())];
+            let mut judged = before.iter().zip(&hit).any(|(c, &h)| h && alive(c) && !APART.contains(&c.kind.as_str()));
+            let gone = lost.is_some_and(|at| client.closed.as_ref().is_some_and(|c| c.at_us >= cuts[at].from_us));
+            if gone {
+                row.lost += 1;
+            } else if let Some(closed) = &client.closed {
                 let after = cuts.iter().zip(&hit).rev().find(|(c, h)| **h && c.from_us <= closed.at_us);
                 judged |= after.is_none();
                 *row.closed.entry(after.map_or(NO_FAULT, |(c, _)| c.kind.as_str()).to_owned()).or_default() += 1;
@@ -521,6 +573,7 @@ fn one(
     for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
         if meta.protected && !measured[at] {
             let reason = match failover {
+                None if lost == Some(at) => "машина потеряна в полном окне",
                 None => "failover не было",
                 Some(f) if !f.steps.contains_key("PROMOTED") => "не дошёл до PROMOTED",
                 _ if !under_load[at] => "нагрузки не было",
@@ -580,6 +633,7 @@ impl Report {
         writeln!(out, "- **потеряно вне окон, старше базовой точки и неясные: {}**", l.outside)?;
         writeln!(out, "- из них неясные (часы или неизвестная базовая точка): {}", l.unclear)?;
         writeln!(out, "- потеряно внутри окон (отдельно, в сумму не входит): {}", l.in_window)?;
+        writeln!(out, "- машин потеряно отказом в полном окне (SPEC §4.4): {}", self.lost_machines)?;
         writeln!(out, "- unverified: {}, unread: {}", l.unverified, l.unread)?;
         let mut kinds: BTreeMap<String, [usize; 2]> = BTreeMap::new();
         for f in &self.violations {
@@ -614,12 +668,15 @@ impl Report {
             writeln!(out, "- failover не дошёл до PROMOTED: {}", self.unfinished)?;
         }
 
-        writeln!(out, "\n## Соединения\n\n| клиенты | было | не подключились | оборвалось после отказа |")?;
-        writeln!(out, "| --- | --- | --- | --- |")?;
+        writeln!(
+            out,
+            "\n## Соединения\n\n| клиенты | было | не подключились | оборвалось после отказа | с потерянной машиной |"
+        )?;
+        writeln!(out, "| --- | --- | --- | --- | --- |")?;
         let (mut kept, mut cut, mut apart) = (0, 0, [0; APART.len()]);
         for (key, c) in &self.connections {
             let closed = if c.closed.is_empty() { "0".into() } else { by_kind(&c.closed) };
-            writeln!(out, "| {key} | {} | {} | {closed} |", c.total, c.never_connected)?;
+            writeln!(out, "| {key} | {} | {} | {closed} | {} |", c.total, c.never_connected, c.lost)?;
             if !key.ends_with("/no-keepalive") {
                 kept += c.judged;
                 for (kind, n) in &c.closed {

@@ -371,7 +371,7 @@ fn loads_one_after_another_are_told_apart() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(
         report["connections"]["redis/plain"],
-        json!({"total": 3, "judged": 2, "never_connected": 0, "closed": {"без отказа": 1}})
+        json!({"total": 3, "judged": 2, "never_connected": 0, "lost": 0, "closed": {"без отказа": 1}})
     );
     assert!(text.contains("оборвалось 1 из 2"), "{text}");
     assert_eq!(report["unanswered"], json!({}));
@@ -675,5 +675,111 @@ fn the_first_step_is_compared_with_the_answer_at_opening() {
         let history = [write(1, "a", call, 35_000_000)];
         let found = changed_session(&dir, &i.to_string(), why, opened, &history, &events, &[32_000_000]);
         assert_changed(found, why, expected, i);
+    }
+}
+
+fn state(time: i64, to: &str) -> Value {
+    event("r1", time, "state", json!({"from": "RESTORING", "to": to, "why": ""}))
+}
+
+fn full_opened(time: i64) -> Value {
+    event("r1", time, "window_opened", json!({"kind": "FULL", "base_epoch": 0}))
+}
+
+/// Отказ в полном окне оставил серию без машины (SPEC §4.4): ключи потеряны в окне, соединения оборваны законно. То, что
+/// случилось раньше в том же раунде, это не извиняет.
+#[test]
+fn a_machine_lost_in_a_full_window_is_counted_apart() {
+    let dir = Dir::new("lost");
+    let history = [
+        write(1, "a", 1_000_000, 1_100_000),
+        write(2, "b", 1_000_000, 1_100_000),
+        write(3, "c", 1_000_000, 1_100_000),
+        closed(2, 21_000_000),
+        closed(1, 41_000_000),
+    ];
+    let events = [
+        step(2, "VERDICT", 22_000_000),
+        step(2, "PROMOTED", 24_000_000),
+        full_opened(30_000_000),
+        state(52_000_000, "FAILED"),
+    ];
+    // Третий отказ пришёл уже после FAILED: машину отнял не он.
+    let faults = [fault("reboot", 20_000_000), fault("reboot", 40_000_000), fault("reboot", 60_000_000)];
+    let clients = load(&[(1, "plain", None), (2, "plain", Some(21_000_000)), (3, "plain", None)], 2);
+    let mut summary: Value = serde_json::from_str(&clients).unwrap();
+    summary["clients"][0]["closed"] = json!({"at_us": 41_000_000, "why": "сброс"});
+    let files = machine(&events, &faults, &history, summary.to_string());
+    let (code, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!(code, 0, "{text}");
+    let losses = &report["losses"];
+    assert_eq!(
+        (&report["lost_machines"], &losses["in_window"], &losses["unread"], &losses["outside"], &report["unfinished"]),
+        (&json!(1), &json!(2), &json!(0), &json!(0), &json!(0))
+    );
+    let lost: Vec<&Value> = report["faults"].as_array().unwrap().iter().map(|f| &f["lost"]).collect();
+    assert_eq!(lost, [false, true, false]);
+    assert_eq!(
+        report["connections"]["redis/plain"],
+        json!({"total": 3, "judged": 3, "never_connected": 0, "lost": 1, "closed": {"reboot": 1}})
+    );
+    for line in [
+        "- потеряно внутри окон (отдельно, в сумму не входит): 2\n- машин потеряно отказом в полном окне (SPEC §4.4): 1\n",
+        "| redis/plain | 3 | 0 | reboot: 1 | 1 |",
+        "не вошёл в «всего»: reboot (папка 1, 40000000): машина потеряна в полном окне",
+    ] {
+        assert!(text.contains(line), "нет «{line}» в\n{text}");
+    }
+}
+
+/// Соединение, заставшее только отказ, отнявший машину, не свидетель того, что соединения переживают отказ.
+#[test]
+fn a_connection_that_met_only_the_loss_is_not_judged() {
+    let dir = Dir::new("unjudged");
+    let history = [write(1, "a", 35_000_000, 35_100_000)];
+    let events = [full_opened(30_000_000), state(52_000_000, "FAILED")];
+    let files = machine(&events, &[fault("reboot", 40_000_000)], &history, load(&[(1, "plain", None)], 1));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, _) = written.unwrap();
+    assert_eq!((&report["lost_machines"], &report["connections"]["redis/plain"]["judged"]), (&json!(1), &json!(0)));
+}
+
+#[test]
+fn a_failure_without_an_open_full_window_excuses_nothing() {
+    let dir = Dir::new("not-lost");
+    let failed = || state(42_000_000, "FAILED");
+    let closed_window = event("r1", 41_000_000, "window_closed", json!({"kind": "FULL", "base_epoch": 0}));
+    let cases = [
+        ("FAILED вне окна", vec![failed()]),
+        ("окно закрыто", vec![full_opened(30_000_000), closed_window, failed()]),
+        (
+            "окно поколения",
+            vec![event("r1", 30_000_000, "window_opened", json!({"kind": "GENERATION", "base_epoch": 7})), failed()],
+        ),
+        ("FAILED не последнее", vec![full_opened(30_000_000), failed(), state(45_000_000, "PROTECTED")]),
+        ("FAILED нет", vec![full_opened(30_000_000), state(42_000_000, "COMPACTING")]),
+        ("окно позже отказа", vec![full_opened(40_500_000), failed()]),
+        ("пропуск журнала", vec![full_opened(30_000_000), event("r1", 35_000_000, "missed", json!({})), failed()]),
+        ("новый запуск", vec![full_opened(30_000_000), event("r2", 42_000_000, "state", json!({"to": "FAILED"}))]),
+        ("failover начат", vec![full_opened(30_000_000), step(2, "VERDICT", 41_000_000), failed()]),
+    ];
+    for (i, (name, events)) in cases.iter().enumerate() {
+        let history = [write(1, "a", 1_000_000, 1_100_000), closed(1, 41_000_000)];
+        let clients = load(&[(1, "plain", Some(41_000_000))], 2);
+        let files = machine(events, &[fault("reboot", 40_000_000)], &history, clients);
+        let (_, written) = dir.report(&[dir.folder(&i.to_string(), &files)]);
+        let (report, _) = written.unwrap();
+        let row = &report["connections"]["redis/plain"];
+        assert_eq!(
+            (&report["lost_machines"], &report["losses"]["unread"], &report["losses"]["in_window"]),
+            (&json!(0), &json!(2), &json!(0)),
+            "{name}"
+        );
+        assert_eq!(
+            (&report["faults"][0]["lost"], &row["lost"], &row["closed"]["reboot"]),
+            (&json!(false), &json!(0), &json!(1)),
+            "{name}"
+        );
     }
 }
