@@ -275,7 +275,9 @@ whole() {
     has "незасчитанных попыток (в числа выше не входят): 0"
     [[ $(sort -u "$copy/state/bench-args") == $'pg --verify-s 60\nredis --verify-s 60\nssh --verify-s 60' ]] ||
         fail "сроки нагрузок: $(<"$copy/state/bench-args")"
-    has "lazarus-bench check, pg-3: нарушений 0"
+    has "- lazarus-bench check, pg-3: нарушений 0"
+    want=$(awk '/^\| (pg|redis|ssh)-/ { if (NR != last + 1) n++; last = NR } END { print n }' <<<"$report")
+    [[ $want == 5 ]] || fail "таблица соединений порвана: кусков $want на 5 попыток"
     has "убрано всё с меткой"
     all_removed
     # Порядок одной попытки: стоянка и эпохи, отказ, Stop, порты на стоянку, Remove, копия, Create, порты, агент, Promote.
@@ -478,6 +480,8 @@ try чужой-узел unlisted "$tcp" LAZARUS_FAULT_NODES=control & jobs+=($!)
 try без-стоянки plain_no "${one[@]}" EXP2_PARKING=no & jobs+=($!)
 TOML='dead_after=12' try ложная-смерть second "${dead[@]}" & jobs+=($!)
 TOML='dead_after=12' try не-по-порядку second "${dead[@]}" "EXP2_DEAD_AFTER=8 3 5" & jobs+=($!)
+TOML='dead_after=12' try потерянная-машина second "${dead[@]}" LAZARUS_CTRL=https://stand.invalid \
+    'STUB_UNITS={"state":"FAILED"}' & jobs+=($!)
 TOML='dead_after=12' try отказ-Capture second "${dead[@]}" STUB_FALSE= "STUB_DYING=machine capture" & jobs+=($!)
 TOML='dead_after=12' try упавшая-точка second "${dead[@]}" STUB_FALSE= "STUB_DYING=point wait" & jobs+=($!)
 try воркер-не-успел settled "${dead[@]}" STUB_FALSE= STUB_SLOW=10 & jobs+=($!)
@@ -491,7 +495,7 @@ TOML='' try нет-строки no_line "${dead[@]}" & jobs+=($!)
 try через-запятую commas "${dead[@]}" EXP2_DEAD_AFTER=3,5,8 & jobs+=($!)
 try дробное fraction "${dead[@]}" "EXP2_DEAD_AFTER=2.5 3" & jobs+=($!)
 TOML='dead_after = 12, 5' try прежнее-не-целое old_value "${dead[@]}" & jobs+=($!)
-try защищённые protected "${dead[@]}" LAZARUS_CTRL=https://stand.invalid "STUB_UNITS={}" & jobs+=($!)
+try защищённые protected "${dead[@]}" LAZARUS_CTRL=https://stand.invalid 'STUB_UNITS={"state":"PROTECTED"}' & jobs+=($!)
 failed=0
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 ((failed == 0)) || die "exp-2: есть проваленные случаи"
