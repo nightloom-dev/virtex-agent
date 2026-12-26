@@ -234,7 +234,7 @@ done
 for fault in 'fault_reboot worker2' 'fault_cut worker2 5' "fault_vmm $ours" 'fault_host worker2' \
     "vmm_at worker2 $ours" 'fault_pool 3'; do
     run "$fault" STUB_ON=worker-2 FAULT_BACK_S=1
-    [[ $code == 1 && $(<"$state/err") == *"ронять узел 'worker2' нельзя"* && $(<"$state/log") != *"bash -s"* ]] ||
+    [[ $code == 1 && $(<"$state/err") == *"node 'worker2' may not be brought down"* && $(<"$state/log") != *"bash -s"* ]] ||
         fail "$fault: узел не из списка"
 done
 
@@ -272,14 +272,14 @@ head -n 1 <<<"$out" | jq -e --argjson after "$(tail -n 1 <<<"$out")" '.kind == "
 # Узел отвечает, но не падал: чужая метка прошлого обрыва и прежняя загрузка — не возвращение.
 run 'fault_cut worker1 4 >/dev/null; node_back worker1 20; fault_expect worker1 none; node_back worker1 2' \
     FAULT_BACK_S=1
-[[ $code == 1 && $(<"$state/err") == *"worker1 не вернулся за 2 с"* ]] || fail "неупавший узел принят"
+[[ $code == 1 && $(<"$state/err") == *"worker1 did not come back in 2 s"* ]] || fail "неупавший узел принят"
 # ssh пережил бы такой обрыв: до узла не доходит.
 run 'fault_cut worker1 3'
-[[ $code == 1 && $(<"$state/err") == *"нужно больше 3 "* && $(<"$state/log") != *"bash -s"* ]] || fail "слишком короткий обрыв"
+[[ $code == 1 && $(<"$state/err") == *"it takes more than 3 "* && $(<"$state/log") != *"bash -s"* ]] || fail "слишком короткий обрыв"
 # Узел устоял: это провал, и ждать его возвращения уборке незачем.
 for fault in 'fault_reboot worker1' 'fault_cut worker1 5'; do
     SOLID=1 run "$fault" FAULT_BACK_S=1
-    [[ $code == 1 && -z $out && $(<"$state/err") == *"не удался, код 1: "*"пережил"* && $report != *верн* ]] ||
+    [[ $code == 1 && -z $out && $(<"$state/err") == *"did not happen, code 1: "*"survived"* && $report != *"come back"* ]] ||
         fail "$fault: узел устоял, а отказ засчитан"
 done
 
@@ -288,7 +288,7 @@ run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=20
 [[ $code == 143 && $report == *"worker1 вернулся за "*"убрано всё с меткой"* ]] || fail "прерванный прогон"
 [[ -e $state/worker1/back && ! -e $state/early ]] || fail "уборка машин не дождалась сети"
 run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=1
-[[ $report == *"worker1 не вернулся за 1 с"*"уборка faults_cleanup не удалась"*"убрано всё с меткой"* ]] ||
+[[ $report == *"worker1 did not come back in 1 s"*"cleanup faults_cleanup failed"*"убрано всё с меткой"* ]] ||
     fail "невернувшийся узел остановил уборку"
 
 run 'fault_host worker1; now_us'
@@ -371,7 +371,7 @@ for node in worker1 worker2; do
     [[ -e $state/$node/opened && ! -e $state/$node/shut ]] || fail "$node: таймер сработал раньше закрытия, пул закрыт"
 done
 run 'fault_pool 4; kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=1
-[[ $report == *"пул всё ещё закрыт"*"уборка faults_cleanup не удалась"*"убрано всё с меткой"* ]] ||
+[[ $report == *"пул всё ещё закрыт"*"cleanup faults_cleanup failed"*"убрано всё с меткой"* ]] ||
     fail "неоткрытый пул остановил уборку"
 
 # Узел молчит, когда пул уже пора открыть: молчание — не «открыт».

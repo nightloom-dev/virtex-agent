@@ -35,3 +35,19 @@
    `LAZARUS_SSH_KEY` (открытый ключ, вход `root`). Redis в ней без пароля. Когда образы в реестре: `just virtax-secrets`,
    `just ctrl`, `just install full`. Последнее перезапускает control-узлы и освобождает воркеры: делать не во время демо,
    на одном сервере сначала остановить машины.
+
+## Показ: `just demo` и `just chaos`
+
+Нужны кластер, `just ctrl`, `just install full`, образ `LAZARUS_DEMO_IMAGE`, `LAZARUS_FAULT_NODES="worker1 worker2"` и
+сборка `cargo build --release` (`lazarus`, `lazarus-bench`). Текст на экране — по-английски.
+
+- `just demo [--cut] [--wait] [--unprotected] [--fill МИБ] [--keep]` — своя машина, отказ её воркера и итог «было →
+  стало». Код 1 — потеряна подтверждённая запись, оборвано соединение или клиент молчит; с `--unprotected` потери не
+  ошибка. Файла в `results/` нет: это показ, а не измерение, и цифры с экрана в README не идут. Журнал прогона — в
+  `.lazarus-state/demo/`. С `--keep` ключ ssh остаётся там же, команды уборки печатаются.
+- `just chaos reboot|cut|vmm [МАШИНА] [--keep-ssh]` — один отказ под уже защищённой машиной. `--keep-ssh` (только `cut`,
+  только для показа) оставляет узлу ssh и ARP и печатает команду `tail -f` журнала `lazarus-host`; путь журнала на
+  virtax не проверен.
+
+На стенде не запускалось: проверено на подделке (`deploy/test_demo.py`), правила обрыва — на ядре Linux в сетевых
+namespace.

@@ -47,6 +47,14 @@ check-deploy:
 bench *flags:
     exec deploy/run/bench.sh {{flags}}
 
+# показ failover одной командой: just demo [--cut] [--wait] [--unprotected] [--fill МИБ] [--keep]
+demo *flags:
+    exec deploy/run/demo.sh {{flags}}
+
+# один отказ под защищённой машиной: just chaos reboot|cut|vmm [МАШИНА] [--keep-ssh]
+chaos *flags:
+    exec deploy/run/chaos.sh {{flags}}
+
 # сценарий приёмки на стенде: just e2e 1 (e2e/README.md)
 e2e n:
     exec e2e/ac-{{n}}.sh

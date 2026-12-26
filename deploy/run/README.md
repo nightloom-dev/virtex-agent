@@ -39,10 +39,20 @@ just bench --failures 6 --per-machine 3     # коротко
 На стенде не запускалось. Проверено на подделке (`e2e/test_bench.py`): отказы, нагрузки и контроллер изображены, отчёт
 строит настоящий `lazarus-bench`.
 
+## `just demo` и `just chaos`: `demo.sh`, `chaos.sh`
+
+Запуск и смысл — `deploy/README.md`. Оба стоят на `unit.sh` и `faults.sh`. `demo.sh` зовёт `result_start demo
+.lazarus-state/demo`, поэтому в `results/` не пишет; отчёт о потерях строит `lazarus-bench report` по папке прогона.
+`chaos.sh` файла результата не заводит и машин не создаёт: отказ до первого действия, если защищённой машины нет, их
+несколько без имени или воркер не из `LAZARUS_FAULT_NODES`.
+
+На стенде не запускалось. Проверено на подделке (`deploy/test_demo.py`, стенд из `e2e/test_scripts.py`); `--fill` — на
+настоящем `redis-server`, правила `cut` и `cut-keep-ssh` — *на ядре Linux* в сетевых namespace.
+
 ## `unit.sh`: машина под защитой
 
-Общее для `bench.sh` и `e2e/`: `demo_up`, `machine_up`, `public`, `protect`, `unit`, ожидания эпох, `load_start
-redis|pg|ssh` и `load_stop`, `failover ОТКАЗ…`, `standby_ready`, `identity`, `journal`, `health_follow`. Файлы прогона —
+Общее для `bench.sh`, `demo.sh`, `chaos.sh` и `e2e/`: `fill_redis`, `answers`, `demo_up`, `machine_up`, `public`, `protect`, `unit`, ожидания эпох, `load_start
+redis|pg|ssh` и `load_stop`, `failover ОТКАЗ…`, `standby_ready`, `identity [МАШИНА]`, `journal`, `health_follow`. Файлы прогона —
 в папке `$RUN`. `failover`, `standby_ready` и ожидания эпох на `FAILED` не ждут: прогон кончается кодом 1 с текстом тревоги.
 
 ## `machine.sh`
@@ -91,7 +101,7 @@ Guard идут через `vx machine call`, а контроллер этих м
 | Функция | Что делает |
 | --- | --- |
 | `fault_reboot УЗЕЛ` | мгновенная перезагрузка, `echo b`; от `echo c` сервер завис бы до ручного сброса |
-| `fault_cut УЗЕЛ СЕКУНД` | отрезать узел от `control`, ingress, другого воркера и этой машины; сеть вернёт он сам по таймеру |
+| `fault_cut УЗЕЛ СЕКУНД [keep-ssh]` | отрезать узел от `control`, ingress, другого воркера и этой машины; сеть вернёт он сам по таймеру; с `keep-ssh` проходят ssh и ARP |
 | `fault_vmm МАШИНА` | SIGKILL её процессу `virtax-vmm`; узел и остальные машины живы |
 | `fault_host УЗЕЛ` | SIGKILL процессу `lazarus-host`; поднимает его сам virtax, функция этого не ждёт |
 | `fault_pool СЕКУНД` | `nft drop` к `LAZARUS_NVME_PATH` на обоих воркерах сразу; открывают их таймеры |

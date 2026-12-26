@@ -107,8 +107,30 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
 
 `just bench` runs the whole series: worker failures under a Redis, Postgres and SSH load, then the same failures without
 Lazarus, then a report by the verifier. Start small: `just bench --failures 6 --per-machine 3`. So far it has run
-once from start to end, with three failures, in an emulated cluster: a rehearsal, not a result. `just demo` and
-`just chaos` are not written yet.
+once from start to end, with three failures, in an emulated cluster: a rehearsal, not a result.
+
+### See a failover
+
+`just demo` does it in one command: it starts a machine with Redis (no persistence), Postgres, `sshd` and `vim`,
+protects it, puts load on it, reboots its worker and shows on one screen what was before and after, and what the
+verifier found lost. It prints an `ssh` command to keep `vim` open next to it.
+
+```bash
+just demo                  # reboot the worker
+just demo --cut --wait     # cut it off the network instead, when you press Enter
+just demo --fill 500       # with 500 MiB of data in Redis
+just demo --unprotected    # the same without Lazarus: see what is lost
+just demo --keep           # leave the machine; how to remove it is printed
+```
+
+`just chaos reboot|cut|vmm [MACHINE]` causes one failure under a machine that is already protected and waits until it
+is protected again. `just chaos cut --keep-ssh` leaves ssh to the cut-off worker working, to watch it hold the packets.
+
+Both need a cluster with the controller and the services in it (step 5), `lazarus` and `lazarus-bench` built with
+`cargo build --release`, and three more values in `.env`: `LAZARUS_CTRL` (address and port 7600 of the controller),
+`LAZARUS_TOKEN` (from `.lazarus-state/operator-token`) and `LAZARUS_FAULT_NODES`, the list of servers they may bring
+down, for example `"worker1 worker2"`. Neither has run on a cluster
+yet: they were checked against a fake stand, and the network rules of the cut on a Linux kernel in network namespaces.
 
 ### Settings on the client
 

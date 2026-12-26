@@ -301,7 +301,7 @@ try порт-закрыт 1 STUB_DO=allocate:cut <<EOF &
 - $held$no_proof 0 из 3
 EOF
 try запрос-пропал 1 STUB_DO=incr:lost <<EOF &
-ошибка: не дождались: INCR в Redis
+ошибка: timed out waiting for: INCR в Redis
 - $held$no_proof 0 из 3
 EOF
 try обрыв-соединения 1 STUB_DO=point:rst <<EOF &
@@ -357,16 +357,16 @@ try агент-не-убит 1 STUB_DO=kill:miss <<EOF &
 - $death$no_proof 0 из 3
 EOF
 try агент-не-вернулся 1 STUB_DO=kill:vanish <<EOF &
-ошибка: не дождались: агент после SIGKILL
+ошибка: timed out waiting for: агент после SIGKILL
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
 # Свободны только 64 ГиБ, выданные одному из воркеров: прогону нужны оба.
 try пул-мал 1 STUB_POOL=68719476736 STUB_RESERVE=0 \
-    <<<"в пуле свободно 0 МиБ для worker-1, а на 2 эпох нужно 128 МиБ" &
+    <<<"the pool has 0 MiB free for worker-1, but 2 epochs need 128 MiB" &
 try пул-мал-у-второго 1 STUB_POOL=68719476736 STUB_RESERVE=0 \
     STUB_BY='[{"node":"worker-1","handed":68719476736,"used":0}]' \
-    <<<"в пуле свободно 0 МиБ для worker-0, а на 2 эпох нужно 128 МиБ" &
+    <<<"the pool has 0 MiB free for worker-0, but 2 epochs need 128 MiB" &
 # Ctrl-C, когда порт уже на стоянке: убрано всё, и стоянка тоже.
 try прерван 130 STUB_INT="port route" <<EOF &
 - $held$no_proof 0 из 3

@@ -35,7 +35,7 @@ slay() {
         kill -0 "$@" 2>/dev/null || return 0
         sleep 0.1
     done
-    fail "процесс $* пережил SIGKILL"
+    fail "process $* survived SIGKILL"
 }
 
 case $1 in
@@ -48,32 +48,40 @@ case $1 in
         sleep 2
         echo b >/proc/sysrq-trigger
         wait
-        fail "узел пережил echo b"
+        fail "the node survived echo b"
         ;;
-    cut) # СЕКУНД МЕТКА АДРЕС… — отрезать карты, через которые узел видит эти адреса
+    cut | cut-keep-ssh) # СЕКУНД МЕТКА АДРЕС… — отрезать карты, через которые узел видит эти адреса
+        keep_in='' keep_out=''
+        [[ $1 == cut ]] || keep_in='ether type arp accept; tcp dport 22 accept;' \
+            keep_out='ether type arp accept; tcp sport 22 accept;'
         devices=$(for address in "${@:4}"; do ip -o route get "$address"; done |
             sed -n 's/.* dev \([^ ]*\).*/"\1"/p' | sort -u | paste -sd,)
-        [[ -n $devices && $devices != *'"lo"'* ]] || fail "какие карты отрезать, не понять: ${devices:-ни одной}"
+        [[ -n $devices && $devices != *'"lo"'* ]] || fail "cannot tell which interfaces to cut: ${devices:-none}"
         cat >/run/lazarus-cut.nft <<RULES
 table netdev lazarus-cut {
-    chain in { type filter hook ingress devices = { $devices } priority -500; policy drop; }
-    chain out { type filter hook egress devices = { $devices } priority -500; policy drop; }
+    chain in { type filter hook ingress devices = { $devices } priority -500; policy drop; $keep_in }
+    chain out { type filter hook egress devices = { $devices } priority -500; policy drop; $keep_out }
 }
 RULES
         nft -c -f /run/lazarus-cut.nft
         # Возврат заводится раньше обрыва: дальше до узла не достучаться.
         systemd-run --quiet --collect --unit=lazarus-heal --on-active="$2" --timer-property=AccuracySec=100ms \
             sh -c "nft delete table netdev lazarus-cut && echo $3 >/run/lazarus-healed"
+        if [[ $1 == cut-keep-ssh ]]; then # ssh цел: момент отказа — эта строка, и кончать надо успехом
+            echo
+            nft -f /run/lazarus-cut.nft
+            exit 0
+        fi
         beat &
         sleep 2
         nft -f /run/lazarus-cut.nft
         wait
-        fail "ssh пережил обрыв сети"
+        fail "ssh survived the network cut"
         ;;
     vmm) # МАШИНА
         find_vmm "$2"
-        [[ -n $tap ]] || fail "в журнале virtax-worker нет карты машины $2"
-        [[ -n $pid ]] || fail "нет процесса virtax-vmm с картой $tap"
+        [[ -n $tap ]] || fail "the virtax-worker journal has no interface of machine $2"
+        [[ -n $pid ]] || fail "no virtax-vmm process with interface $tap"
         slay "$pid"
         ;;
     vmm-at) # МАШИНА

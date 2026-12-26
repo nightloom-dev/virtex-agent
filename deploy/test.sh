@@ -32,7 +32,7 @@ fails_naming "не latest" LAZARUS_GUEST_IMAGE=r.example:5000/g LAZARUS_HOST_IMA
     LAZARUS_DEMO_IMAGE=r.example/d:1 "$copy/deploy/images/build.sh"
 [[ ! -e $copy/cluster.toml && ! -e $copy/.virtax-state && ! -e $copy/.lazarus-state ]] || die "скрипт без переменных что-то создал"
 # shellcheck disable=SC2016
-fails_naming "нет в списке" LAZARUS_LAYOUT=single bash -c '. "$0"; ssh_node worker2 true' "$copy/deploy/run/lib.sh"
+fails_naming "not in the list" LAZARUS_LAYOUT=single bash -c '. "$0"; ssh_node worker2 true' "$copy/deploy/run/lib.sh"
 
 clean "$copy/deploy/secrets.sh" 2>/dev/null
 dir=$copy/.lazarus-state
@@ -177,9 +177,9 @@ probe TERM 143 "ПРОВАЛ, код 143"
 probe HUP 129 "ПРОВАЛ, код 129"
 probe PIPE 141 "ПРОВАЛ, код 141"
 for _ in 1 2 3; do probe TERM-storm 143 "ПРОВАЛ, код 143"; done # второй сигнал попадает в опасный миг не каждый раз
-probe tidy-fails 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 1"
-probe HUP-again 129 "ПРОВАЛ, код 129" "уборка tidy не удалась, код 130"
-probe ok-again 1 "ПРОВАЛ, код 1" "уборка tidy не удалась, код 130"
+probe tidy-fails 1 "ПРОВАЛ, код 1" "cleanup tidy failed with code 1"
+probe HUP-again 129 "ПРОВАЛ, код 129" "cleanup tidy failed with code 130"
+probe ok-again 1 "ПРОВАЛ, код 1" "cleanup tidy failed with code 130"
 
 # Чужой кластер или воркер без KVM: прогон не начинается, файла нет, причина названа.
 refuses() {
@@ -190,11 +190,11 @@ refuses() {
     [[ $out == *"$want"* ]] || die "$*: нет '$want': $out"
     [[ ! -e $copy/results ]] || die "$*: появился файл результата"
 }
-refuses "не сборка virtax" STUB_BUILD=4c1d07e9a2b35f86
-refuses "не сборка virtax" STUB_DIFFERING='"ctl-0"'
-refuses "а не 0.1.18" STUB_RELEASE=0.1.17
-refuses "control: нет /dev/kvm" STUB_NO_KVM=1
-refuses "control: узел не назвал своё имя" STUB_NO_NAME=1
+refuses "does not run the virtax" STUB_BUILD=4c1d07e9a2b35f86
+refuses "does not run the virtax" STUB_DIFFERING='"ctl-0"'
+refuses "not 0.1.18" STUB_RELEASE=0.1.17
+refuses "control: no /dev/kvm" STUB_NO_KVM=1
+refuses "control: the node did not tell its name" STUB_NO_NAME=1
 
 clean "${stubbed[@]}" "$copy/deploy/run/first-day.sh" >/dev/null || die "first-day не прошёл на годных узлах"
 clean "${stubbed[@]}" "${cluster[@]}" LAZARUS_INGRESS_IF=eth1 "$copy/deploy/run/first-day.sh" >/dev/null ||
@@ -476,3 +476,4 @@ raft_watch STUB_NO_DESTROY=1
 "$ROOT/deploy/test-exp-1.sh"
 "$ROOT/deploy/test-exp-3.sh"
 "$ROOT/deploy/test-exp-4.sh"
+python3 -B "$ROOT/deploy/test_demo.py"
