@@ -733,6 +733,25 @@ fn a_machine_lost_in_a_full_window_is_counted_apart() {
     }
 }
 
+/// Нагрузку, кончившуюся до потери, машина ещё застала: её непрочитанное потерей машины не объясняется.
+#[test]
+fn a_load_that_ended_before_the_loss_keeps_its_unread_keys() {
+    let dir = Dir::new("lost-two-loads");
+    let events = [full_opened(30_000_000), state(52_000_000, "FAILED")];
+    let ended = [write(1, "a", 1_000_000, 1_100_000)];
+    let mut files = machine(&events, &[fault("reboot", 40_000_000)], &ended, load_for(10.0, &[(1, "plain", None)], 3));
+    files.push(("history-redis-2.jsonl", lines(&[write(1, "b", 35_000_000, 35_100_000)])));
+    files.push(("load-redis-2.json", load(&[(1, "plain", None)], 1)));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    let losses = &report["losses"];
+    assert_eq!(
+        (&report["lost_machines"], &losses["unread"], &losses["in_window"]),
+        (&json!(1), &json!(3), &json!(1)),
+        "{text}"
+    );
+}
+
 /// Соединение, заставшее только отказ, отнявший машину, не свидетель того, что соединения переживают отказ.
 #[test]
 fn a_connection_that_met_only_the_loss_is_not_judged() {

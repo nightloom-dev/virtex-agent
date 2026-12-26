@@ -506,14 +506,16 @@ fn one(
         report.losses.in_window += found.lost_acked(true);
         report.losses.unclear += found.violations.iter().filter(|v| v.unclear).count();
         report.losses.unverified += found.unverified;
-        // Машины нет: непрочитанное потеряно, и это потеря в окне.
-        let unread = if lost.is_some() { &mut report.losses.in_window } else { &mut report.losses.unread };
+        let hit: Vec<bool> =
+            cuts.iter().map(|c| life.is_some_and(|(from, to)| from <= c.to_us && to >= c.from_us)).collect();
+        // Нагрузка застала отказ, отнявший машину: непрочитанное потеряно, и это потеря в окне. Кончившаяся раньше
+        // судится как обычно.
+        let gone = lost.is_some_and(|at| hit[at]);
+        let unread = if gone { &mut report.losses.in_window } else { &mut report.losses.unread };
         *unread += summary.unread;
         let of_name = |violation| Found { folder: number, load: (*name).to_owned(), violation };
         let changed = summary.clients.iter().filter_map(|c| failures.changed(history, c));
         report.violations.extend(found.violations.into_iter().chain(changed).map(of_name));
-        let hit: Vec<bool> =
-            cuts.iter().map(|c| life.is_some_and(|(from, to)| from <= c.to_us && to >= c.from_us)).collect();
         for client in &summary.clients {
             let group = match client.group {
                 Group::Plain => "plain",
