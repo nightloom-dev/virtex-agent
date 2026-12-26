@@ -1,0 +1,58 @@
+порт 20001: ok prt#1 :20001 to=None from=[] name="" labels={}
+    событие Changed(Changed { of: Port, id: "prt#1", gone: false })
+тот же порт: ОТКАЗ the port is taken (port 20001) || Conflict(PortTaken { port: 20001, address: None })
+тот же порт, адрес назван: ОТКАЗ the port is taken (port 20001, address 203.0.113.1) || Conflict(PortTaken { port: 20001, address: Some("203.0.113.1") })
+занятый диапазон: ОТКАЗ no port is free || Exhausted(NoFreePort { address: None })
+занятый диапазон, адрес назван: ОТКАЗ no port is free (address 203.0.113.1) || Exhausted(NoFreePort { address: Some("203.0.113.1") })
+диапазон со свободным: ok prt#2 :20002 to=None from=[] name="" labels={}
+    событие Changed(Changed { of: Port, id: "prt#2", gone: false })
+тот же номер, udp: ok prt#3 :20001 to=None from=[] name="" labels={}
+    событие Changed(Changed { of: Port, id: "prt#3", gone: false })
+порт не для всех: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"a": "b"}
+    событие Changed(Changed { of: Port, id: "prt#4", gone: false })
+прочитать: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"a": "b"}
+те же метки: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"a": "b"}
+то же имя: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"a": "b"}
+новые метки: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"c": "d"}
+    событие Changed(Changed { of: Port, id: "prt#4", gone: false })
+нет цели -> нет цели: ok prt#4 :20003 to=None from=["192.0.2.0/24"] name="closed" labels={"c": "d"}
+цель — машины нет: ОТКАЗ no such machine (machine mch#1) || Missing(NoSuchMachine { machine: MachineId("mch#1") })
+выдать на машину, которой нет: ОТКАЗ no such machine (machine mch#1) || Missing(NoSuchMachine { machine: MachineId("mch#1") })
+порта нет: ОТКАЗ no such public port (port prt#5) || Missing(NoSuchPort { port: PortId("prt#5") })
+порта нет, цель: ОТКАЗ no such public port (port prt#5) || Missing(NoSuchPort { port: PortId("prt#5") })
+порта нет, метки: ОТКАЗ no such public port (port prt#5) || Missing(NoSuchPort { port: PortId("prt#5") })
+порты по метке: ok [20003]
+порты машины: ok 0
+сеть: ok net#1 "lazarus-parking" {"lazarus": "parking"}
+    событие NetworkCreated(NetworkCreated { network: "net#1" })
+сеть по метке: ok 1
+сеть удалить: ok
+    событие NetworkRemoved(NetworkRemoved { network: "net#1" })
+сети уже нет: ОТКАЗ no such network (network net#1) || Missing(NoSuchNetwork { network: NetworkId("net#1") })
+диск: ok dsk#1 Making { waiting: None } {"lazarus": "parking"}
+    событие DiskCreated(DiskCreated { disk: "dsk#1" })
+второй диск: ok dsk#2 Making { waiting: None } {"lazarus.disk": "0", "lazarus.term": "2"}
+    событие DiskCreated(DiskCreated { disk: "dsk#2" })
+диски: ok ["one:false", "two:false"]
+диски по метке: ok ["two:false"]
+диски по двум меткам: ok []
+диски по имени: ok ["one:false"]
+замороженные: ok []
+незамороженные: ok ["one:false", "two:false"]
+свободные: ok ["one:false", "two:false"]
+свободные по метке: ok ["one:false"]
+копия неготового: ОТКАЗ it is still being made (disk dsk#1) || Conflict(NotReady { what: Disk(DiskId("dsk#1")) })
+удалить: ok
+    событие DiskRemoved(DiskRemoved { disk: "dsk#1" })
+gRPC, выдать: ok
+gRPC, занят: FailedPrecondition «the port is taken» 0809121174686520706f72742069732074616b656e1a340a2c747970652e676f6f676c65617069732e636f6d2f7669727461782e636c75737465722e506f727454616b656e12040889a401
+gRPC, занят, адрес: FailedPrecondition «the port is taken» 0809121174686520706f72742069732074616b656e1a410a2c747970652e676f6f676c65617069732e636f6d2f7669727461782e636c75737465722e506f727454616b656e12110889a401120b3230332e302e3131332e31
+gRPC, нет свободного: ResourceExhausted «no port is free» 0808120f6e6f20706f727420697320667265651a2f0a2d747970652e676f6f676c65617069732e636f6d2f7669727461782e636c75737465722e4e6f46726565506f7274
+gRPC, нет свободного, адрес: ResourceExhausted «no port is free» 0808120f6e6f20706f727420697320667265651a3e0a2d747970652e676f6f676c65617069732e636f6d2f7669727461782e636c75737465722e4e6f46726565506f7274120d0a0b3230332e302e3131332e31
+gRPC, порта нет: NotFound «no such public port» 080512136e6f2073756368207075626c696320706f72741a4b0a2d747970652e676f6f676c65617069732e636f6d2f7669727461782e636c75737465722e4e6f53756368506f7274121a0a187072745f3030303030303030303030303030303030303030
+gRPC, сети нет: NotFound «no such network» 0805120f6e6f2073756368206e6574776f726b1a4e0a30747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f537563684e6574776f726b121a0a186e65745f3030303030303030303030303030303030303030
+gRPC, сети нет, удалить: NotFound «no such network» 0805120f6e6f2073756368206e6574776f726b1a4e0a30747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f537563684e6574776f726b121a0a186e65745f3030303030303030303030303030303030303030
+gRPC, диска нет: NotFound «no such disk» 0805120c6e6f2073756368206469736b1a4b0a2d747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f537563684469736b121a0a1864736b5f3030303030303030303030303030303030303030
+gRPC, точки нет: NotFound «no such point» 0805120d6e6f207375636820706f696e741a4c0a2e747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f53756368506f696e74121a0a18706e745f3030303030303030303030303030303030303030
+gRPC, машины нет: NotFound «no such machine» 0805120f6e6f2073756368206d616368696e651a4e0a30747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f537563684d616368696e65121a0a186d63685f3030303030303030303030303030303030303030
+gRPC, машины нет, остановить: NotFound «no such machine» 0805120f6e6f2073756368206d616368696e651a4e0a30747970652e676f6f676c65617069732e636f6d2f7669727461782e6d616368696e652e4e6f537563684d616368696e65121a0a186d63685f3030303030303030303030303030303030303030
