@@ -46,7 +46,7 @@ if [[ -n $KEEP_SSH ]]; then
     ssh_var=LAZARUS_${NODE^^}_SSH
     need "$ssh_var"
     echo "Watch the cut-off worker hold packets:"
-    echo "  ssh ${!ssh_var} 'sudo tail -f /var/lib/virtax/services/host/lazarus-host/log'"
+    echo "  ssh \$$ssh_var 'sudo tail -f /var/lib/virtax/services/host/lazarus-host/log'"
 fi
 echo "$MACHINE is protected on $on. Failure: $KIND on $NODE."
 case $KIND in
