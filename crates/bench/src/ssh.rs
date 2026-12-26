@@ -230,6 +230,12 @@ fn visible(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Что набрать в `vim` на шаге `n`. Перевод строки — перед словом: после него экран прокрутился бы посреди слова, и `vim`,
+/// прочитав ввод двумя кусками, нарисовал бы его в двух местах — в выводе такого слова нет.
+fn typed(n: u64) -> String {
+    format!("{}w{n}.", if n > 1 { "\r" } else { "" })
+}
+
 fn shows(text: &'static str) -> impl Fn(&[u8]) -> Option<()> {
     move |seen| visible(seen).contains(text).then_some(())
 }
@@ -309,7 +315,7 @@ impl Load {
             if vim {
                 let word = format!("w{n}.");
                 let echoed = |s: &[u8]| visible(s).contains(&word).then_some(None);
-                link.exchange(&format!("{word}\r"), echoed).await
+                link.exchange(&typed(n), echoed).await
             } else {
                 link.exchange(&command(n, Some(n)), |s| answer(s, n)).await?.map(Some)
             }
@@ -523,6 +529,11 @@ mod tests {
         assert_eq!(answer(b"motd\n@ 3 2 7 a 10.5\n", 3), Some(Ok(whole)));
         assert_eq!(answer(b"@ 0 - 7 a 1\n", 0), Some(Ok(tick(7, "a", 1.0))));
         assert!(answer(b"@ 2 2 7 a 10.5\n", 3).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_word_is_typed_after_the_line_break() {
+        assert_eq!((typed(1).as_str(), typed(23).as_str()), ("w1.", "\rw23."));
     }
 
     #[test]
