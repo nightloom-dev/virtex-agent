@@ -146,21 +146,27 @@ exec redis-benchmark -q -t set -r $((half * 128)) -d 4096 -n 2000000000 -c 4 >/d
         --net "eth0=$net${ip:+:$ip}" ${on:+--on "$on"} --command sh --wait "${MADE[@]}" -- -c "$script"
 }
 
-# redis_from_point ТОЧКА [ВОРКЕР] [IP] [ФЛАГИ vx machine create…] — машина из точки: называет копию каждого диска и каждую
-# карту точки.
-redis_from_point() {
-    local point=$1 on=${2:-} ip=${3:-} shape name disk net address boot=''
-    local -a args=()
-    shape=$(vx point get "$point" --json)
+# point_copy ТОЧКА [IP] — копии всех дисков точки и флаги машины из неё: BOOT_DISK и FROM_ARGS, с копией каждого диска и
+# каждой картой точки. Звать не в $(…).
+point_copy() {
+    local shape name disk net address ip=${2:-}
+    BOOT_DISK='' FROM_ARGS=()
+    shape=$(vx point get "$1" --json)
     while read -r name disk; do
         disk=$(disk_copy "$disk" </dev/null)
-        if [[ $name == boot ]]; then boot=$disk; else args+=(--block "$name=$disk"); fi
+        if [[ $name == boot ]]; then BOOT_DISK=$disk; else FROM_ARGS+=(--block "$name=$disk"); fi
     done < <(jq -r '.disks[] | "\(.name) \(.disk)"' <<<"$shape") # диски самой точки, не машины
     while read -r name net address; do
-        args+=(--net "$name=$net:${ip:-$address}")
+        FROM_ARGS+=(--net "$name=$net:${ip:-$address}")
     done < <(jq -r '.shape.devices[] | select(.kind == "net") | "\(.name) \(.network) \(.address)"' <<<"$shape")
-    [[ -n $boot ]] || die "у точки $point нет диска boot"
-    make machine create "$boot" --point "$point" --name lazarus-redis "${args[@]}" ${on:+--on "$on"} --wait \
+    [[ -n $BOOT_DISK ]] || die "у точки $1 нет диска boot"
+}
+
+# redis_from_point ТОЧКА [ВОРКЕР] [IP] [ФЛАГИ vx machine create…] — машина из точки; печатает ответ vx machine create.
+redis_from_point() {
+    local point=$1 on=${2:-}
+    point_copy "$point" "${3:-}"
+    make machine create "$BOOT_DISK" --point "$point" --name lazarus-redis "${FROM_ARGS[@]}" ${on:+--on "$on"} --wait \
         "${MADE[@]}" "${@:4}"
 }
 

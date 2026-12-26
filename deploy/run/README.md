@@ -41,9 +41,10 @@ just bench --failures 6 --per-machine 3     # коротко
 
 ## `unit.sh`: машина под защитой
 
-Общее для `bench.sh` и `e2e/`: `demo_up`, `machine_up`, `public`, `protect`, `unit`, ожидания эпох, `load_start
-redis|pg|ssh` и `load_stop`, `failover ОТКАЗ…`, `standby_ready`, `identity`, `journal`, `health_follow`. Файлы прогона —
-в папке `$RUN`. `failover`, `standby_ready` и ожидания эпох на `FAILED` не ждут: прогон кончается кодом 1 с текстом тревоги.
+Общее для `bench.sh` и `e2e/`: `demo_up`, `machine_up`, `public` (пишет порты в `$RUN/ports`), `protect`, `unit`, ожидания эпох,
+`load_start redis|pg|ssh`, `load_stop` и `load_kill`, `failover ОТКАЗ…`, `standby_ready`, `identity`, `journal`,
+`health_follow`. Файлы прогона — в папке `$RUN`. `failover`, `standby_ready` и ожидания эпох на `FAILED` не ждут:
+прогон кончается кодом 1 с текстом тревоги.
 
 ## `machine.sh`
 
@@ -56,6 +57,7 @@ redis|pg|ssh` и `load_stop`, `failover ОТКАЗ…`, `standby_ready`, `identi
 | `net_create` | сеть; id |
 | `disk_template` | диск из образа Redis (`LAZARUS_REDIS_IMAGE`), один на прогон; id |
 | `redis_up ПАМЯТЬ СЕТЬ [ВОРКЕР] [IP]` | машина с Redis под записью в RAM; JSON `vx machine create` |
+| `point_copy ТОЧКА [IP]` | не в `$(…)`: копии дисков точки и флаги машины из неё — `BOOT_DISK`, `FROM_ARGS` |
 | `redis_from_point ТОЧКА [ВОРКЕР] [IP] [ФЛАГИ…]` | машина из точки с копиями всех её дисков; JSON `vx machine create` |
 | `guest МАШИНА КОМАНДА` | `sh -c` внутри; вывод команды. Не дольше `GUEST_LIMIT` (60 с): без срока `vx` ждёт пропавший воркер вечно |
 | `capture МАШИНА СРОК_С` | не в `$(…)`: `CAPTURE_STATE` (`ready`, `refused`, `failed`, `not-ready` — `waiting` машины называет слои этой точки, `lost` — отказ не доказан: нет связи с кластером или причины нет), `CAPTURE_ID`, `CALL_MS`, `READY_MS`, `CAPTURE_ERROR` |
@@ -76,10 +78,10 @@ Guard идут через `vx machine call`, а контроллер этих м
 | --- | --- |
 | `agent_create СЕТЬ ВОРКЕР [ФЛАГИ…]` | не в `$(…)`: машина с агентом, без флагов — голый Redis без записи на диск; задаёт `MACHINE`, `ADDRESS`. Пустой массив `AGENT_SERVICE` — та же машина без агента |
 | `redis_answers` | отвечает ли Redis в `$MACHINE` |
-| `parking_up СЕТЬ` | остановленная машина для порта на время пересадки (ADR-0017); id |
+| `parking_up СЕТЬ [ВОРКЕР]` | остановленная машина для порта на время пересадки (ADR-0017); id |
 | `guard МАШИНА МЕТОД [TERM ЭПОХА [RUN]]` | вызов агента; ответ — в `ANSWER` по номерам полей контракта. Код 4 — отказ агента, 7 — не дозвались, 124 — молчит дольше `GUEST_LIMIT` |
 | `seal`, `seal_held` | запечатать следующую эпоху: `HELD`, `GUARD_EPOCH`, `GUARD_RUN`, `GUARD_BOOT`; `seal_held` — и в ней есть пакеты |
-| `pump СРОК_С КОМАНДА…` | выпускать эпоху за эпохой, пока команда не удастся |
+| `pump СРОК_С КОМАНДА…` | выпускать эпоху за эпохой, пока команда не удастся; `STALL` — сколько мс дольше всего не выходило |
 | `queue` | очередь в ядре машины: `SOCKET` (пусто — её нет), `QUEUED` |
 | `agent_kill МАШИНА` | SIGKILL агенту от ядра, как при нехватке памяти; ядро выбрало другой процесс — ненулевой код. Init поднимает агента снова |
 | `client_open ХОСТ:ПОРТ`, `client_send СТРОКА`, `client_saw ЧТО`, `client_close` | одно TCP-соединение в фоне; `client_saw connected`, `closed` или `'reply <строка>'` |
@@ -144,6 +146,41 @@ Guard идут через `vx machine call`, а контроллер этих м
 скрипт с настоящими агентом и Redis в сетевом namespace; `vx`, ssh и старт из точки — подставные. В эмуляции (настоящий
 virtax в QEMU без KVM) скрипт прошёл один раз, один прогон из трёх, и это было до правок ревью: разбора отказов `Promote` и
 `Release`, вопроса к машине, когда ответа нет, и сверки очереди с числом агента. На стенде его ещё не запускали.
+
+## Эксперимент 2: `exp-2.sh`
+
+```bash
+deploy/run/exp-2.sh                                   # обе части
+EXP2_PARTS=tcp deploy/run/exp-2.sh                    # только соединения
+EXP2_PARTS=tcp EXP2_PARKING=no deploy/run/exp-2.sh    # без стоянки, для сравнения
+EXP2_PARTS=dead-after deploy/run/exp-2.sh             # только dead_after
+```
+
+Нужен кластер. Части `tcp`: `cargo build --release` (`lazarus-bench`), образ `LAZARUS_DEMO_IMAGE` с guest-сервисом
+`lazarus-guest` (`just install full`), `LAZARUS_PUBLIC_ADDRESS`, `LAZARUS_FAULT_NODES` — первый узел в нём и теряет
+питание, машина из точки встаёт на другой воркер. Контроллер не нужен; задан `LAZARUS_CTRL` — часть `dead-after` спросит
+`lazarus status` и при защищённых машинах откажет.
+
+- **tcp** (`EXP2_RUNS=5` попыток): машина из `lazarus-demo`, стоянка на другом воркере, нагрузки Redis, SSH и Postgres,
+  `EXP2_EPOCHS=10` эпох с точками, `echo b`, после `dead` — шаги ADR-0017 самим скриптом, `EXP2_AFTER_S=60` с под той же
+  нагрузкой. Соединение живо, если не оборвано и получило ответ на запрос, посланный после `Promote`; молчащее нагрузки
+  ждут `EXP2_QUIET_S` (60 с, их `--verify-s`; меньше 120 с, после которых `ssh` сдаётся сам). «Да» — 5 засчитанных
+  попыток из 5. Не засчитаны и в суммы не входят: воркер вернулся раньше `dead` (A-25), выпуск после `Promote` стоял
+  дольше `EXP2_STALL_S` (10 с), прогон прочитал не всё. Failover начинается по событию `dead`, узел о нём не спрашивают;
+  «dead → начало» — отдельный столбец. Времена шагов — по часам оператора, вместе с дорогой до кластера.
+- **dead-after**: значения `EXP2_DEAD_AFTER="3 5 8"` по возрастанию, по `EXP2_DEAD_MIN=30` минут; первое без ложных
+  смертей — ответ. Меняет одну строку `dead_after` в `/etc/virtax/control.toml` и перезапускает `virtax-control`
+  (нужен `sudo -n`). До первого действия проверяет: значения — целые больше нуля, строка одна и вида
+  `dead_after = <целое>`. Прежняя строка возвращается при любом выходе, кроме `kill -9`; не вышло — команда в файле
+  результата.
+- **Срок** не измерен. По плану: `dead-after` — от 30 до 90 минут замеров; `tcp` — пять раз завести машину, поднять
+  упавший узел и минута после `Promote`; закладывай два-три часа на всё.
+- **Место в пуле.** Скрипт требует по 100 эпох (6,4 ГиБ) на каждом воркере перед попыткой. Это порог, а не расход: в
+  `dead-after` живут до 40 точек на машину, после `Promote` точек не снимают. Сколько берёт прогон, не измерено.
+
+`deploy/test-exp-2.sh` (из `just check-deploy`) гоняет скрипт с подставными `vx`, ssh, `lazarus-bench` и часами. На стенде
+и в эмуляции не запускалось; догадки: `Stop{force}` и порт на стоянку проходят при мёртвом воркере за один вызов,
+`virtax-control` перечитывает `dead_after` после `systemctl restart`, `vx cluster events` переживает весь замер.
 
 ## Эксперимент 4: `exp-4.sh`
 

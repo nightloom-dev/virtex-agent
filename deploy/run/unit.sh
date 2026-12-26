@@ -42,10 +42,13 @@ demo_up() {
 listens() {
     [[ $(guest "$MACHINE" 'cat /proc/net/tcp /proc/net/tcp6' 2>/dev/null) =~ $(printf ':%04X [0-9A-F]+:0000 0A' "$1") ]]
 }
-# public ПОРТ — открыть порт машины; печатает, куда подключаться: на GCP публичный адрес снаружи другой.
+# public ПОРТ — открыть порт машины; печатает, куда подключаться: на GCP публичный адрес снаружи другой. id порта и порт
+# машины — строкой в $RUN/ports: по ним порт переводят на другую машину.
 public() {
-    local port
-    port=$(port_open "$MACHINE" "$1" | jq -er .port)
+    local out port
+    out=$(port_open "$MACHINE" "$1")
+    port=$(jq -er .port <<<"$out")
+    echo "$(jq -er .id <<<"$out") $1" >>"$RUN/ports"
     echo "${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port"
 }
 # Журнал машины — в сырые файлы: остановленная его уже не отдаст.
@@ -220,15 +223,21 @@ health_follow() {
 
 # --- уборка -----------------------------------------------------------------------------------------------------------
 
-# unit_cleanup — журнал прерванного прогона, нагрузки и чтение журнала машины.
-unit_cleanup() {
+# load_kill — оборвать все нагрузки без сверки.
+load_kill() {
     local pid
     # SIGKILL: по SIGTERM нагрузка ещё долго сверялась бы с машиной, которой уже нет.
     # Сначала дети: ssh этой нагрузки без неё остался бы жить.
     for pid in "${!LOAD[@]}"; do
         pkill -KILL -P "$pid" || true
         { kill -KILL "$pid" && wait "$pid"; } 2>/dev/null || true
+        unset "LOAD[$pid]"
     done
+}
+
+# unit_cleanup — журнал прерванного прогона, нагрузки и чтение журнала машины.
+unit_cleanup() {
+    load_kill
     # Прогон прерван: без журнала не понять, на чём.
     [[ -z ${RUN:-} || -s $RUN/events.jsonl ]] || journal || true
     [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true

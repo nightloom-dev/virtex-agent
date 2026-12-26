@@ -474,5 +474,6 @@ raft_watch STUB_NO_DESTROY=1
 
 "$ROOT/deploy/test-faults.sh"
 "$ROOT/deploy/test-exp-1.sh"
+"$ROOT/deploy/test-exp-2.sh"
 "$ROOT/deploy/test-exp-3.sh"
 "$ROOT/deploy/test-exp-4.sh"
