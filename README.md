@@ -129,7 +129,8 @@ is protected again. `just chaos cut --keep-ssh` leaves ssh to the cut-off worker
 Both need a cluster with the controller and the services in it (step 5), `lazarus` and `lazarus-bench` built with
 `cargo build --release`, and three more values in `.env`: `LAZARUS_CTRL` (address and port 7600 of the controller),
 `LAZARUS_TOKEN` (from `.lazarus-state/operator-token`) and `LAZARUS_FAULT_NODES`, the list of servers they may bring
-down, for example `"worker1 worker2"`. PLACEHOLDER
+down, for example `"worker1 worker2"`. So far both have run only on an emulated cluster: the real virtax 0.1.18 on
+virtual machines without hardware virtualization. That is a rehearsal, not a result.
 
 ### Settings on the client
 
