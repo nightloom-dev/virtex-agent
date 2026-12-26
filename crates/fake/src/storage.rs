@@ -37,6 +37,9 @@ impl State {
         describe(&mut disk.name, &mut disk.labels, &mut disk.tags, described);
         (disk.id, disk.made) = (self.new_id("dsk"), now());
         self.disks.insert(disk.id.clone(), disk.clone());
+        // Своё содержимое; копия тут же берёт его у источника.
+        self.ids += 1;
+        self.contents.insert(disk.id.clone(), self.ids);
         self.happen(What::DiskCreated(events::DiskCreated { disk: disk.id.clone() }));
         disk
     }
@@ -59,10 +62,29 @@ impl State {
         // Имя копии не переходит, метки и теги переходят. Готова она сразу, события `DiskReady` о ней нет.
         let copy = Disk { name: String::new(), frozen: false, ..source.clone() };
         let copy = self.new_disk(copy, request.described);
-        if let Some(layers) = self.layers.get(&request.disk) {
-            self.layers.insert(copy.id.clone(), layers.clone());
+        // Диск, с которым работает машина, копия замораживает: у источника слоем больше. Закрытый — нет.
+        let open = self.user(&request.disk).is_some_and(|machine| self.memory.contains_key(machine));
+        let layers = if open { Some(self.freeze(&request.disk)) } else { self.layers.get(&request.disk).cloned() };
+        if let Some(layers) = layers {
+            self.layers.insert(copy.id.clone(), layers);
         }
+        self.carry(&request.disk, &copy.id);
         Ok(copy)
+    }
+
+    /// Замораживает верхний слой диска и отдаёт всю замороженную цепочку.
+    fn freeze(&mut self, disk: &str) -> Vec<u64> {
+        self.ids += 1;
+        let layers = self.layers.entry(disk.to_owned()).or_default();
+        layers.push(self.ids);
+        layers.clone()
+    }
+
+    /// У `to` то же содержимое, что у `from`.
+    pub(crate) fn carry(&mut self, from: &str, to: &str) {
+        if let Some(&content) = self.contents.get(from) {
+            self.contents.insert(to.to_owned(), content);
+        }
     }
 
     fn remove_disk(&mut self, id: &str) -> Result<disks::RemoveAnswer, Status> {
@@ -75,6 +97,7 @@ impl State {
         }
         self.disks.remove(id);
         self.layers.remove(id);
+        self.contents.remove(id);
         self.happen(What::DiskRemoved(events::DiskRemoved { disk: id.to_owned() }));
         Ok(disks::RemoveAnswer { removed: id.to_owned() })
     }
@@ -98,10 +121,7 @@ impl State {
             let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
             let frozen = Disk { id: self.new_id("dsk"), frozen: true, ready: false, made: now(), ..source };
             // Слой замораживается, даже если на диск не писали.
-            self.ids += 1;
-            let layers = self.layers.entry(block.disk.clone()).or_default();
-            layers.push(self.ids);
-            let layers = layers.clone();
+            let layers = self.freeze(&block.disk);
             self.layers.insert(frozen.id.clone(), layers);
             point.disks.push(model::PointDisk { name: block.name.clone(), disk: frozen.id.clone() });
             happened.push(What::DiskCreated(events::DiskCreated { disk: frozen.id.clone() }));
@@ -169,6 +189,7 @@ impl State {
         for held in point.disks {
             self.disks.remove(&held.disk);
             self.layers.remove(&held.disk);
+            self.contents.remove(&held.disk);
             happened.push(What::DiskRemoved(events::DiskRemoved { disk: held.disk }));
         }
         happened.push(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));

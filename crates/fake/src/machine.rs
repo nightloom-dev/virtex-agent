@@ -31,6 +31,36 @@ impl State {
         user.map(|m| m.id.as_str())
     }
 
+    /// Блоки машины: имя и диск.
+    pub(crate) fn blocks(&self, id: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.machines.get(id).into_iter().flat_map(devices).filter_map(|d| match d {
+            Device::Block(block) => Some((block.name.as_str(), block.disk.as_str())),
+            Device::Net(_) => None,
+        })
+    }
+
+    pub(crate) fn write_disk(&mut self, id: &str) -> Result<(), Status> {
+        self.running(id)?;
+        self.memory.get_mut(id).ok_or_else(refusal::nothing_listens)?.disk_writes += 1;
+        let disks: Vec<String> = self.blocks(id).map(|(_, disk)| disk.to_owned()).collect();
+        for disk in disks {
+            self.ids += 1;
+            self.contents.insert(disk, self.ids);
+        }
+        Ok(())
+    }
+
+    /// Есть ли среди названных блоков диск не с тем содержимым, что у одноимённого диска точки. `Create` этого не
+    /// проверяет, как и virtax.
+    fn differs(&self, point: &str, asked: &[model::Device]) -> bool {
+        let Some(point) = self.points.get(point) else { return false };
+        asked.iter().any(|device| {
+            let Some(Device::Block(block)) = &device.kind else { return false };
+            let kept = point.disks.iter().find(|kept| kept.name == block.name);
+            kept.is_some_and(|kept| self.contents.get(&kept.disk) != self.contents.get(&block.disk))
+        })
+    }
+
     fn taken(&self, address: &str) -> bool {
         let mut nets = self.machines.values().flat_map(devices);
         nets.any(|d| matches!(d, Device::Net(n) if n.address.as_deref() == Some(address)))
@@ -160,6 +190,7 @@ impl State {
         let block = model::BlockDevice { name: "boot".to_owned(), disk: boot.clone(), mount_at: None };
         asked.insert(0, model::Device { kind: Some(Device::Block(block)) });
         let devices = self.plug(asked)?;
+        let wrong_disk = machine.from.as_ref().is_some_and(|point| self.differs(point, &devices));
         if machine.from.is_none() {
             let size = size.ok_or_else(|| refusal::not_given("size"))?;
             let most = size.most.unwrap_or_default();
@@ -177,6 +208,9 @@ impl State {
         }
         describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
         machine.id = self.new_id("mch");
+        if wrong_disk {
+            self.wrong_disks.insert(machine.id.clone());
+        }
         if let Some(memory) = machine.from.as_ref().and_then(|point| self.snapshots.get(point)) {
             self.unstarted.insert(machine.id.clone(), memory.clone());
         }

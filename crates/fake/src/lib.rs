@@ -9,7 +9,7 @@ mod refusal;
 mod storage;
 mod worker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr};
@@ -176,6 +176,21 @@ impl Fake {
         self.world.lock().packet(machine, packet.to_owned())
     }
 
+    /// Машина пишет на диск: растёт счёт, который называет агент (`StatusAnswer.disk_writes`), и меняется содержимое
+    /// всех её дисков. Счёт настоящего агента подделка не меняет.
+    ///
+    /// # Errors
+    ///
+    /// Машины нет или она не работает.
+    pub fn write_disk(&self, machine: &str) -> Result<(), Status> {
+        self.world.lock().write_disk(machine)
+    }
+
+    /// Подняли ли машину из точки хоть на одном диске не с тем содержимым, что у диска точки. Помнится и после `Remove`.
+    pub fn wrong_disk(&self, machine: &str) -> bool {
+        self.world.lock().wrong_disks.contains(machine)
+    }
+
     /// Пакеты машины, ушедшие наружу, по порядку. Переживают машину.
     pub fn sent(&self, machine: &str) -> Vec<String> {
         self.world.lock().sent.get(machine).cloned().unwrap_or_default()
@@ -316,6 +331,10 @@ struct State {
     networks: BTreeMap<String, Network>,
     /// Слои каждого диска в пуле.
     layers: BTreeMap<String, Vec<u64>>,
+    /// Номер содержимого каждого диска: у копии и снимка тот же.
+    contents: BTreeMap<String, u64>,
+    /// Машины, поднятые из точки на диске с другим содержимым.
+    wrong_disks: BTreeSet<String>,
 }
 
 impl State {
