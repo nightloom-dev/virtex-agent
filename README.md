@@ -145,7 +145,9 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 ## Limits
 
 - **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
-  dies inside a full compaction (one window in twelve), the whole memory of the machine is lost.
+  dies inside a full compaction (one window in twelve, and often the first one after a failover), no point is left and
+  the machine is lost: Lazarus reports `FAILED`, and you start a new machine and protect it again. It happened once in the
+  emulated cluster. `just bench` is meant to count such machines next to the lost writes; that part is not written yet.
 - **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits
   for several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
 - **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
