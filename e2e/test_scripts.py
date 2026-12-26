@@ -131,6 +131,7 @@ class Stand:
         "key": None,  # где лежит ключ Control API: guest или файл воркера
         "late": 0,  # sshd в машине открывает порт на столько секунд позже Redis
         "bare": False,  # на узлах нет tcpdump
+        "unwritten": "",  # команда lazarus-bench, у которой так и не появится подтверждённой записи
     }
 
     def __init__(self, **odd):
@@ -227,8 +228,15 @@ class Stand:
                 call.say("2", "lazarus-bench: не подключились: timed out")
                 return 2
             else:
+                self.record(args)
                 self.load(True)
         return self.tcpdump(call) if name == "ssh" else self.bench(call)
+
+    def record(self, args):
+        """Первая запись нагрузки: до неё сценарий отказа не устраивает."""
+        outcome = "unknown" if args[0] == self.unwritten else "ok"
+        path = pathlib.Path(args[args.index("--history") + 1])
+        path.write_text(f'{{"op":"write","outcome":"{outcome}"}}\n', encoding="utf-8")
 
     def shell(self):
         self.shell_at = self.shell_at or self.run.now + self.late * SECOND
@@ -432,6 +440,8 @@ class Stand:
             answer = json.loads(status(dropped=self.dropped))
             answer["now_us"] = self.run.now
             mine = answer["units"][1]
+            mine["unit"] = self.run.unit
+            answer["units"][0]["unit"] = "mch_other"  # id наших машин растут и дошли бы до чужой
             answer["run"] = self.run.life
             steps = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
             state = "RESTORING" if self.verdict_at or steps[-1:] not in ([], ["PROMOTED"]) else "PROTECTED"
@@ -690,6 +700,8 @@ class Scripts(Play):
                 code, out = self.play("ac-4.sh", stand, **demo)
                 self.assertEqual((code, why in out), (want, True), out)
                 self.assertIn("reboot", stand.faults)
+        code, out = self.play("ac-4.sh", stand := Stand(unwritten="ssh"), **demo)
+        self.assertEqual((code, "не дождались: первая запись нагрузки ssh-2" in out, stand.faults), (1, True, []), out)
         code, out = self.play("ac-4.sh", stand := Stand(late=9), **demo, E2E_WAIT_S="5")
         self.assertEqual((code, "не дождались: sshd в машине" in out, stand.faults), (1, True, []), out)
 

@@ -9,14 +9,6 @@
 # Перезагрузка быстрее dead_after: кластер считает воркер живым и сам запускает машину с диска, с новым boot_id.
 # shellcheck disable=SC2317 # её зовёт failover
 reboot_fast() { fault_reboot "$1" | jq -c '.kind = "reboot-fast"'; }
-# health_follow ВОРКЕР — в $RUN/health раз в секунду: живым ли его считает кластер. Кончает вместе со скриптом.
-health_follow() {
-    while kill -0 $$ 2>/dev/null; do
-        vx node list --json 2>/dev/null | jq -r --arg name "$1" '.members[] | select(.name == $name) | .health' || true
-        sleep 1
-    done >"$RUN/health" &
-    HEALTH=$!
-}
 
 e2e_start ac-6
 run_meta "$RUN" true

@@ -281,15 +281,15 @@ labelled() {
 }
 
 # Всё своё ищем по метке: ответ на создание мог не дойти, а failover — завести новую машину и диски. Поэтому кругами,
-# пока что-то находится. Не удалилось или уже пропало — не ошибка круга: решает то, что осталось в списках.
-machine_cleanup() {
-    local round kind id ids left
+# пока что-то находится. Не удалилось или уже пропало — не ошибка круга: решает то, что осталось в списках, — в LEFT.
+machine_sweep() {
+    local round kind id ids
     for ((round = 1; round <= 6; round++)); do
-        left=''
+        LEFT=''
         for kind in port machine point disk network; do
-            ids=$(labelled "$kind") || { left+=" $kind: список не получен;"; continue; }
+            ids=$(labelled "$kind") || { LEFT+=" $kind: список не получен;"; continue; }
             for id in $ids; do
-                left+=" $id"
+                LEFT+=" $id"
                 ((round < 6)) || continue # последний круг только проверяет
                 case $kind in
                     port) vx port release "$id" --json >/dev/null || true ;;
@@ -298,10 +298,15 @@ machine_cleanup() {
                 esac
             done
         done
-        [[ -n $left ]] || break
+        [[ -n $LEFT ]] || break
         ((round == 6)) || sleep 2
     done
+    rm -f "$OWNED/template" # диска-шаблона больше нет: следующая машина того же прогона заведёт новый
+}
+
+machine_cleanup() {
+    machine_sweep
     rm -rf "$OWNED"
-    [[ -z $left ]] || die "не всё убрано, метка прогона $RUN_LABEL; осталось:$left"
+    [[ -z $LEFT ]] || die "не всё убрано, метка прогона $RUN_LABEL; осталось:$LEFT"
     echo "убрано всё с меткой $RUN_LABEL"
 }
