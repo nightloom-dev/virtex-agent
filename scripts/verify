@@ -293,9 +293,11 @@ def make_step(step):
 def count_tests(cmd, cwd, env=None):
     rc, out = run(cmd, cwd=cwd, env=env)
     try:
-        return int(out.strip().splitlines()[-1]), None
+        if rc == 0:
+            return int(out.strip().splitlines()[-1]), None
     except (ValueError, IndexError):
-        return None, f"не могу посчитать тесты в {cwd}: `{cmd}` → {out.strip()[-300:]}"
+        pass
+    return None, f"не могу посчитать тесты в {cwd}: `{cmd}` → код {rc}: {out.strip()[-300:]}"
 
 
 def base_test_count(cmd, base):
@@ -368,6 +370,9 @@ def main(argv):
                   f"{hit.read_text().split()[-1]}) — `--force` прогонит заново")
         return bool(hit)
 
+    def same_tree():  # what is checked is still the commit this run was asked about
+        return git("rev-parse", "HEAD") == head and not git("status", "--porcelain")
+
     if green():
         return 0
     base = base_ref()
@@ -385,8 +390,8 @@ def main(argv):
         (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
         lock = open(common_dir() / "longhaul" / "verify.lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # While this run waited, another one may have proved the same commit. The tree must still be the one we asked about.
-        if git("rev-parse", "HEAD") == head and not git("status", "--porcelain") and green():
+        # While this run waited, another one may have proved the same commit.
+        if same_tree() and green():
             return 0
     checks = [("size-limits", check_size_limits), ("unique-numbers", check_unique_numbers),
               ("invariants", check_invariants),
@@ -419,6 +424,8 @@ def main(argv):
             print(f"  ✓ {name}")
     if ctx["not_run"]:
         print("verify: не прогнано: " + ", ".join(ctx["not_run"]) + (" — полный набор без --fast" if fast else ""))
+    if clean and not same_tree():  # the steps saw a mix of two states, so a green would be about neither
+        failed.append("дерево изменилось во время прогона")
     print("verify: " + ("КРАСНЫЙ — " + ", ".join(failed) if failed else "зелёный"))
     if clean and not failed and not only and not skip:
         ev = evidence / (head + (".fast" if fast else ""))
