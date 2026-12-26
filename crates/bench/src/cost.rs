@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::Offset;
 use crate::plot;
-use crate::report::{self, Event, Folder, Found, Header};
+use crate::report::{self, Event, Folder, Found, Header, outside, render};
 use crate::summary::percentile;
 
 const MINUTE_US: i64 = 60_000_000;
@@ -282,10 +282,6 @@ pub fn soak(folder: &Folder) -> Result<Soak, String> {
     })
 }
 
-fn outside(violations: &[Found]) -> usize {
-    violations.iter().filter(|f| !f.violation.in_window).count()
-}
-
 fn head(out: &mut String, title: &str, h: &Header) -> std::fmt::Result {
     writeln!(out, "# {title}\n")?;
     h.list(out, ["date", "commit", "virtax", "hardware", "dead_after, s", "layout"])
@@ -314,10 +310,7 @@ impl Soak {
     }
 
     pub fn markdown(&self) -> String {
-        let mut out = String::new();
-        // Запись в String не падает.
-        let _ = self.write(&mut out);
-        out
+        render(|out| self.write(out))
     }
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
