@@ -364,7 +364,7 @@ offline() {
 }
 unlisted() {
     ((code != 0)) || fail "чужой узел принят"
-    [[ $(<"$copy/state/out") == *"'control' — не воркер стенда"* ]] || fail "$name: не та причина"
+    [[ $(<"$copy/state/out") == *"'control' is not a worker of the stand"* ]] || fail "$name: не та причина"
     [[ $log != *create* && $log != *reboot* && -z $report ]] || fail "до отказа что-то сделано: $log"
 }
 refused() { ok; has "$alive**нет** — попытка 1: агент отклонил Promote: error: эпоха не запечатана"; }

@@ -309,7 +309,7 @@ tcp_part() {
     local n
     say ""
     say "## Часть tcp"
-    say "dead_after на стенде: $(dead_after_now). Воркер $PLACE (узел $NODE), машина из точки — на $SPARE; память \
+    say "dead_after на стенде: $(dead_after). Воркер $PLACE (узел $NODE), машина из точки — на $SPARE; память \
 $AGENT_MEMORY; эпох до отказа $EXP2_EPOCHS, после Promote $EXP2_AFTER_S с; стоянка: $EXP2_PARKING; Postgres: \
 $([[ -n $PG ]] && echo да || echo "нет такой нагрузки")."
     say "Как мерили: клиенты — на машине оператора, через публичные порты; времена — по её часам, вместе с дорогой до \
@@ -319,9 +319,6 @@ $([[ -n $PG ]] && echo да || echo "нет такой нагрузки")."
 
 # --- часть dead-after -------------------------------------------------------------------------------------------------
 
-dead_after_now() {
-    ssh_node control "sudo -n sed -n 's/^dead_after *= *\\([0-9]*\\).*/\\1/p' $CONF"
-}
 set_dead_after() { # СТРОКА — меняется только она
     ssh_node control "sudo -n sed -i 's/^dead_after *=.*/$1/' $CONF && sudo -n systemctl restart virtax-control"
 }
