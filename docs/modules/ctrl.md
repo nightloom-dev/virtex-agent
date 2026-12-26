@@ -4,7 +4,7 @@
 - Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`, `operator-ctrl-cli-bench.proto`
 - Связанные ADR: ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0012, ADR-0013, ADR-0014, ADR-0016,
   ADR-0017, ADR-0019, ADR-0021
-- Устройство — исполнитель, журнал, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
+- Устройство — исполнитель, рестарт, журнал, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
 
 ## Назначение
 
@@ -32,6 +32,7 @@
 Потеря машины (`dead`, остановка, другой `boot_id`) без подтверждённой точки — `FAILED`. С ней `term + 1`,
 `Fence` → `Fenced` → `Restore` → `Restored{boot_id}` → базовая эпоха `E_last + 1`. Другой `boot_id` или `RestoredLost`
 — снова `FENCING`. Прочее там не слушается, прошлое отсеивает `stale`. До новой базовой `E_last` прежняя.
+Защиту прошлого запуска продолжают `Machine::inherit` и `fail_over` (`ctrl-inside.md`, «Рестарт»).
 
 **Предел попыток** (ADR-0006, A-45). Попытка — новая машина, потерянная раньше своей подтверждённой базовой точки;
 `lost()` — сколько их подряд, отказ вызова и ожидание воркера не в счёт. Со второй — тревога «новую машину теряем раз за
@@ -84,17 +85,22 @@
 
 | Где | Метка | Значение |
 | --- | --- | --- |
-| `Machine` | `lazarus.standby` | резервный воркер, с ответа агента; на точку не переносится |
+| `Machine` | `lazarus.standby` | резервный воркер, с ответа агента |
+| `Machine` | `lazarus.worker` | где машина работает: у остановленной virtax этого не говорит |
+| `Machine` | `lazarus.window` | вид открытого окна: от первого удаления точек до первого `Release` после него |
 | `Machine` | `lazarus.protect` | `off`, ставит человек: защита окончена |
 | новая `Machine` | `lazarus.unit` | id защиты |
 | `Point` | `lazarus.term`, `lazarus.epoch` | поколение контроллера и номер эпохи |
 | `Point` | `lazarus.boot_id` | `boot_id` из `SealAnswer` этой эпохи |
 | `Point` `E_last` | `lazarus.failover` | поколение решения о failover |
+| она же | `lazarus.failover.{point,unit,to,standby,window}` | её id, id защиты, где поднимать, резервный, окно |
+| она же | `lazarus.failover.port.<id порта>` | `карта:номер`, куда вёл порт |
 | новая `Machine` | `lazarus.term`, `lazarus.e_last` | новое поколение и номер `E_last` |
 | копия диска, новая `Machine` | `lazarus.point` | id точки: `lazarus.term` у разных защищаемых машин совпадает |
 | копия диска | `lazarus.block` | номер блока в точке |
 | `Machine`, `Disk`, `Network` стоянки | `lazarus` | `parking` |
 
 Метки `Capture` заменяют унаследованные, поэтому свои добавляются к меткам машины. Поднятая из точки машина
-получает и `lazarus.epoch`, `lazarus.boot_id` этой точки.
+получает и `lazarus.epoch`, `lazarus.boot_id` этой точки. `standby`, `window`, `unit` и `failover*` на точку и с точки на
+машину не переходят. id в `lazarus.failover.point` выдаёт метки, скопированные virtax с другой точки.
 

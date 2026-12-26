@@ -6,16 +6,17 @@ use std::sync::{Arc, Mutex};
 
 use contracts::lazarus::event::What;
 use contracts::lazarus::failover_step::Step;
-use contracts::lazarus::{FailoverStep, PromoteRequest, StatusAnswer, StatusRequest};
+use contracts::lazarus::{FailoverStep, PromoteRequest, StatusAnswer, StatusRequest, WindowKind};
 use tokio::time::Instant;
 use tonic::{Code, Status};
 use virtax::{DiskId, Phase, PublicPort};
 
 use crate::alarms::{Alarms, Cause};
-use crate::cloud::{self, Failure, STANDBY};
-use crate::failover::{Raise, UNIT};
+use crate::cloud::{self, Failure, STANDBY, WORKER};
+use crate::failover::{Decision, Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
-use crate::unit::{ask, within};
+use crate::past::Midway;
+use crate::unit::{ask, taken, within};
 
 /// Один failover: что решено и что уже сделано.
 pub(crate) struct Recovery {
@@ -32,6 +33,8 @@ pub(crate) struct Recovery {
     /// E_last и её точка.
     pub(crate) epoch: u64,
     pub(crate) point: String,
+    /// Незакрытое окно, в котором потеряли машину.
+    pub(crate) window: Option<WindowKind>,
     pub(crate) place: Arc<Mutex<Place>>,
     pub(crate) alarms: Alarms,
     pub(crate) memo: Mutex<Memo>,
@@ -49,7 +52,15 @@ pub(crate) struct Memo {
     failing: Option<Instant>,
 }
 
-#[derive(Clone)]
+impl Memo {
+    /// Failover прошлого запуска: приговор — в его журнале, прочитанное о старой машине — в метках решения.
+    pub(crate) fn of(midway: Midway) -> Self {
+        let record = Record { disks: midway.disks, ports: midway.ports };
+        Self { record: Some(record), told: Step::Verdict.into(), ..Self::default() }
+    }
+}
+
+#[derive(Clone, Default)]
 struct Record {
     /// По именам блоков.
     disks: BTreeMap<String, DiskId>,
@@ -63,6 +74,8 @@ pub(crate) struct Raised {
     pub(crate) disks: Vec<DiskId>,
     /// Ответ её агента; `None` — машина остановилась, не дождавшись его.
     pub(crate) status: Option<StatusAnswer>,
+    /// Выше этого номера эпох у неё ещё не было: прошлый запуск мог уже снимать с неё точки.
+    pub(crate) epoch: u64,
 }
 
 impl Recovery {
@@ -138,7 +151,7 @@ impl Recovery {
             }
         };
         self.tell(common, Step::Verdict);
-        within(limit, cloud.decide(&self.point, self.term)).await?;
+        within(limit, cloud.decide(&self.point, &self.decision(&record.ports))).await?;
         lock(&self.memo).record = Some(record.clone());
         within(limit, cloud.stop(&self.old)).await?;
         self.park(common, &record.ports).await;
@@ -147,15 +160,42 @@ impl Recovery {
         Ok(None)
     }
 
+    fn decision(&self, ports: &[PublicPort]) -> Decision {
+        let ports = ports.iter().filter_map(|port| {
+            let to = port.to.as_ref()?;
+            Some((port.id.to_string(), (to.net.clone(), to.port)))
+        });
+        Decision {
+            term: self.term,
+            unit: self.unit.clone(),
+            to: self.to.clone(),
+            standby: self.standby.clone(),
+            window: self.window,
+            ports: ports.collect(),
+        }
+    }
+
+    /// Окно, в котором потеряли машину, закрыто: журнал об этом сказал, и новый запуск второй раз не скажет.
+    pub(crate) async fn close_window(&self, common: &Common) -> Result<(), Failure> {
+        let cloud = common.cloud.failover();
+        let record = lock(&self.memo).record.clone().unwrap_or_default();
+        if cloud.decision(&self.point).await? != Some(self.term) {
+            return Ok(());
+        }
+        cloud.decide(&self.point, &Decision { window: None, ..self.decision(&record.ports) }).await
+    }
+
     /// Диски, машина, порты, агент, `Promote`. Поднятая машина, потерянная до конца, тоже результат: что с ней делать,
     /// решает автомат.
     pub(crate) async fn restore(&self, common: &Common) -> Result<Raised, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let record = lock(&self.memo).record.clone();
         let record = record.ok_or_else(|| Failure::Refused("подъём без решения о failover".to_owned()))?;
+        // Старую машину мог удалить прошлый запуск, не успев об этом сказать.
+        self.tell(common, Step::Fenced);
         let copies = within(limit, cloud.copy_disks(&self.point, self.term, &record.disks)).await?;
         self.tell(common, Step::Disks);
-        let marks = [(STANDBY, self.standby.as_str()), (UNIT, self.unit.as_str())];
+        let marks = [(STANDBY, self.standby.as_str()), (WORKER, self.to.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
         let raised = cloud.raise(&self.point, &copies, &how);
         let machine = within(limit, raised).await?;
@@ -172,21 +212,25 @@ impl Recovery {
             within(limit, cloud.move_port(port, &machine)).await?;
         }
         self.tell(common, Step::Ports);
-        let raised =
-            |status| Raised { machine: machine.clone(), disks: record.disks.values().cloned().collect(), status };
+        let raised = |status, epoch| {
+            let disks = record.disks.values().cloned().collect();
+            Raised { machine: machine.clone(), disks, status, epoch }
+        };
         if !self.start(common, &machine, &record.ports).await? {
-            return Ok(raised(None));
+            return Ok(raised(None, 0));
         }
         let status = self.agent(common, &machine).await?;
         if status.boot_id != self.boot_id {
-            return Ok(raised(Some(status)));
+            return Ok(raised(Some(status), 0));
         }
         self.tell(common, Step::Running);
         if let Some(rebooted) = self.promote(common, &machine).await? {
-            return Ok(raised(Some(rebooted)));
+            return Ok(raised(Some(rebooted), 0));
         }
         self.tell(common, Step::Promoted);
-        Ok(raised(Some(status)))
+        let points = within(limit, common.cloud.points(&machine)).await?;
+        let epoch = taken(&points, &status);
+        Ok(raised(Some(status), epoch))
     }
 
     /// Ждёт `running`. `false` — машина остановилась: её не запускают и не запустят. Отменённый кластером старт — машину

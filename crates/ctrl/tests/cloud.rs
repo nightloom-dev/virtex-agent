@@ -7,7 +7,7 @@ use std::time::Duration;
 use contracts::GuardCall;
 use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest};
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
-use lazarus_ctrl::failover::{Failover, Raise, decided};
+use lazarus_ctrl::failover::{Decision, Failover, Raise, decided};
 use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
 use prost::Message;
@@ -264,6 +264,10 @@ fn onto(e_last: u64) -> Raise<'static> {
     Raise { on: WORKERS[1], term: 4, e_last, marks: &[] }
 }
 
+fn decision(term: u64) -> Decision {
+    Decision { term, ..Decision::default() }
+}
+
 fn card() -> [String; 1] {
     ["net0".to_owned()]
 }
@@ -287,7 +291,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     fake.set_delays(Delays::default());
 
     for _ in 0..2 {
-        cloud.decide(&point, 4).await.expect("решение");
+        cloud.decide(&point, &decision(4)).await.expect("решение");
         cloud.stop(&old).await.expect("остановка");
     }
     let ports = cloud.ports(&old).await.expect("порты");
@@ -329,7 +333,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     assert_eq!(decided(&made.labels), None, "решение остаётся на точке");
     let kept = client.point(point.as_str()).get().await.expect("точка");
     assert_eq!((decided(&kept.labels), Mark::read(&kept.labels)), (Some(4), Some(mark(7))));
-    assert!(matches!(cloud.decide(&point, 3).await, Err(Failure::Refused(_))));
+    assert!(matches!(cloud.decide(&point, &decision(3)).await, Err(Failure::Refused(_))));
 
     // Две старые машины нет, есть новая и стоянка.
     assert_eq!(client.machines().list().await.expect("машины").len(), 2);

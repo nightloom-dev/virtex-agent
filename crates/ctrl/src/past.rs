@@ -1,0 +1,217 @@
+//! Что прошлый запуск контроллера оставил в кластере (ADR-0007): по меткам машин и точек — какие защиты продолжать и с какого
+//! места, а чьи точки и диски остались без хозяина. Только разбор прочитанного, сам ничего не меняет.
+
+use std::collections::{BTreeMap, HashSet};
+
+use contracts::lazarus::WindowKind;
+use virtax::{DiskId, Machine, Point, PointState, PublicPort, Target};
+
+use crate::cloud::{self, Everything, Mark, STANDBY, WORKER};
+use crate::failover::{Decision, FROM, UNIT};
+use crate::machine::{Left, PointId};
+
+/// Машина, которой больше нет, и диски, оставшиеся от неё.
+pub(crate) type Gone = (String, Vec<DiskId>);
+
+/// Одна защита.
+pub(crate) struct Past {
+    pub(crate) unit: String,
+    /// Машина сейчас; посреди failover — та, на смену которой поднимают.
+    pub(crate) machine: String,
+    pub(crate) name: String,
+    pub(crate) worker: String,
+    pub(crate) standby: String,
+    pub(crate) term: u64,
+    /// Готовые точки от старых к новым.
+    pub(crate) points: Vec<Left>,
+    pub(crate) window: Option<WindowKind>,
+    /// Что удалить, когда новая базовая точка выпущена: от старых машин к новым.
+    pub(crate) old: Vec<Gone>,
+    pub(crate) midway: Option<Midway>,
+}
+
+/// Failover, который не довели.
+pub(crate) struct Midway {
+    pub(crate) decision: Decision,
+    /// Старой машины уже нет.
+    pub(crate) fenced: bool,
+    /// Сколько новых машин подряд потеряно до этого решения.
+    pub(crate) lost: u32,
+    /// Диски старой машины по именам блоков и порты с целями, какими они были до переводов.
+    pub(crate) disks: BTreeMap<String, DiskId>,
+    pub(crate) ports: Vec<PublicPort>,
+}
+
+/// Защиты и то, что осталось от законченных.
+pub(crate) fn read(all: &Everything) -> (Vec<Past>, Vec<Gone>) {
+    let marked: Vec<_> = all.points.iter().filter_map(|point| Some((point, Mark::read(&point.labels)?))).collect();
+    let mut decisions: Vec<_> = all.points.iter().filter_map(|p| Some((p, Decision::read(p)?))).collect();
+    decisions.sort_by_key(|(_, decision)| decision.term);
+    let seen = Seen { all, marked, decisions };
+    // У каждой защиты действует последнее решение.
+    let latest: BTreeMap<_, _> = seen.decisions.iter().map(|(point, d)| (d.unit.as_str(), (*point, d))).collect();
+
+    let mut units: Vec<Past> = latest.values().filter_map(|(point, decision)| seen.midway(point, decision)).collect();
+    for machine in all.machines.iter().filter(|m| cloud::unprotected(Some(m)).is_none() && is_marked(m)) {
+        if !units.iter().any(|past| past.unit == unit(machine)) {
+            units.push(seen.whole(machine));
+        }
+    }
+
+    // Точки с нашими метками, чью машину человек удалил или снял с защиты (ADR-0021).
+    let kept: HashSet<_> = units.iter().flat_map(|p| p.old.iter().map(|(id, _)| id).chain([&p.machine])).collect();
+    let mut ended = Vec::new();
+    for (unit, (_, decision)) in latest {
+        if !units.iter().any(|past| past.unit == unit) {
+            join(&mut ended, seen.old(unit, decision.term));
+        }
+    }
+    for (point, _) in &seen.marked {
+        let of = point.of.to_string();
+        let ours = seen.machine(&of).is_none_or(|machine| cloud::unprotected(Some(machine)).is_some());
+        if ours && !kept.contains(&of) {
+            join(&mut ended, [(of, Vec::new())]);
+        }
+    }
+    (units, ended)
+}
+
+struct Seen<'a> {
+    all: &'a Everything,
+    marked: Vec<(&'a Point, Mark)>,
+    /// От старых к новым.
+    decisions: Vec<(&'a Point, Decision)>,
+}
+
+impl Seen<'_> {
+    fn machine(&self, id: &str) -> Option<&Machine> {
+        self.all.machines.iter().find(|machine| machine.id.as_ref() == id)
+    }
+
+    /// Машина, поднятая по этому решению.
+    fn made(&self, point: &Point, term: u64) -> Option<&Machine> {
+        let from = |machine: &&Machine| {
+            raised_from(&machine.labels, point) && cloud::term(&machine.labels) == term && is_marked(machine)
+        };
+        self.all.machines.iter().find(from)
+    }
+
+    /// Готовые точки машины от старых к новым.
+    fn ready(&self, machine: &str) -> Vec<Left> {
+        let own = self.marked.iter().filter(|(p, _)| p.of.as_ref() == machine && p.state == PointState::Ready);
+        let mut ready: Vec<_> = own.map(|(point, mark)| left(point, mark)).collect();
+        ready.sort_by_key(|left| left.epoch);
+        ready
+    }
+
+    /// Failover, не доведённый до своей базовой точки; `None` — доведён или новую машину удалил человек.
+    fn midway(&self, point: &Point, decision: &Decision) -> Option<Past> {
+        let term = decision.term;
+        let made = self.made(point, term);
+        let done = match made {
+            // Окно открывают только после базовой точки.
+            Some(made) => cloud::window(&made.labels).is_some() || !self.ready(made.id.as_ref()).is_empty(),
+            None => self.marked.iter().any(|(p, mark)| mark.term == term && raised_from(&p.labels, point)),
+        };
+        if done {
+            return None;
+        }
+        let (of, mark) = (point.of.to_string(), Mark::read(&point.labels)?);
+        let is_old = |m: &&Machine| {
+            m.id == point.of || is_marked(m) && unit(m) == decision.unit && cloud::term(&m.labels) < term
+        };
+        let old = self.all.machines.iter().find(is_old);
+        let (labels, shape) = old.map_or((&point.labels, &point.shape), |old| (&old.labels, &old.shape));
+        let worker = labels.get(WORKER).unwrap_or(&decision.standby).clone();
+        let standby = if decision.to == worker { &decision.standby } else { &decision.to }.clone();
+        let mut points = self.ready(&of);
+        points.retain(|left| left.epoch <= mark.epoch);
+        let ports = self.all.ports.iter().filter_map(|port| {
+            let (net, number) = decision.ports.get(port.id.as_ref())?;
+            let mut port = port.clone();
+            port.to = Some(Target::new(old.map_or(&point.of, |old| &old.id), net, *number));
+            Some(port)
+        });
+        Some(Past {
+            unit: decision.unit.clone(),
+            machine: old.map_or(of, |old| old.id.to_string()),
+            name: point.name.clone(),
+            worker,
+            standby,
+            term,
+            points,
+            window: decision.window,
+            old: self.old(&decision.unit, term),
+            midway: Some(Midway {
+                decision: decision.clone(),
+                fenced: old.is_none(),
+                lost: u32::try_from(term.saturating_sub(mark.term + 1)).unwrap_or(u32::MAX),
+                disks: shape.blocks().map(|block| (block.name.clone(), block.disk.clone())).collect(),
+                ports: ports.collect(),
+            }),
+        })
+    }
+
+    /// Защита, у которой failover не идёт.
+    fn whole(&self, machine: &Machine) -> Past {
+        let (labels, id) = (&machine.labels, machine.id.to_string());
+        let (unit, term, window) = (unit(machine), cloud::term(labels), cloud::window(labels));
+        let standby = labels.get(STANDBY).cloned().unwrap_or_default();
+        let mut points = self.ready(&id);
+        // Базовая точка поднятой машины могла остаться неподтверждённой: тогда `E_last` — та, из которой её подняли.
+        let from = self.decisions.iter().find(|(p, d)| d.term == term && raised_from(labels, p));
+        if let Some((point, _)) = from.filter(|_| window.is_none() && !points.is_empty()) {
+            points.splice(0..0, Mark::read(&point.labels).map(|mark| left(point, &mark)));
+        }
+        let worker = labels.get(WORKER).unwrap_or(&standby).clone();
+        let (name, old) = (machine.name.clone(), self.old(&unit, term));
+        Past { unit, machine: id, name, worker, standby, term, points, window, old, midway: None }
+    }
+
+    /// Удалённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий. Диски поколения
+    /// `term` — нынешней машины.
+    fn old(&self, unit: &str, term: u64) -> Vec<Gone> {
+        let mut old = Vec::new();
+        for (point, _) in self.decisions.iter().filter(|(_, decision)| decision.unit == unit) {
+            let copies =
+                self.all.disks.iter().filter(|disk| {
+                    !disk.frozen && raised_from(&disk.labels, point) && cloud::term(&disk.labels) != term
+                });
+            // Замороженные уходят со своей точкой.
+            let left = |disk: &DiskId| self.all.disks.iter().any(|known| known.id == *disk && !known.frozen);
+            let own = point.shape.blocks().map(|block| block.disk.clone()).filter(left);
+            let lost = self.marked.iter().filter(|(p, _)| raised_from(&p.labels, point));
+            join(&mut old, [(point.of.to_string(), own.chain(copies.map(|disk| disk.id.clone())).collect())]);
+            join(&mut old, lost.map(|(p, _)| (p.of.to_string(), Vec::new())));
+        }
+        old.retain(|(id, _)| self.machine(id).is_none());
+        old
+    }
+}
+
+fn left(point: &Point, mark: &Mark) -> Left {
+    Left { epoch: mark.epoch, point: PointId(point.id.to_string()), boot_id: mark.boot_id.clone() }
+}
+
+fn raised_from(labels: &BTreeMap<String, String>, point: &Point) -> bool {
+    labels.get(FROM).is_some_and(|from| from == point.id.as_ref())
+}
+
+fn is_marked(machine: &Machine) -> bool {
+    machine.labels.contains_key(STANDBY)
+}
+
+/// Id защиты: свой у первой машины, меткой у поднятых.
+fn unit(machine: &Machine) -> String {
+    machine.labels.get(UNIT).cloned().unwrap_or_else(|| machine.id.to_string())
+}
+
+/// Дополняет список, не повторяя машин.
+pub(crate) fn join(all: &mut Vec<Gone>, more: impl IntoIterator<Item = Gone>) {
+    for (id, disks) in more {
+        match all.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, known)) => known.extend(disks),
+            None => all.push((id, disks)),
+        }
+    }
+}

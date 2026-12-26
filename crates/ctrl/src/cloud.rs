@@ -5,14 +5,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use contracts::GUEST_SERVICE;
+use contracts::lazarus::WindowKind;
 use tokio::sync::{Mutex, mpsc};
 use tonic::Status;
-use virtax::{Client, Conflict, Error, Machine, Member, Missing, Point, PointState, Unavailable, UsesService};
+use virtax::{
+    Client, Conflict, Disk, Error, Machine, Member, Missing, Point, PointState, PublicPort, Unavailable, UsesService,
+};
 use virtax_control_api::inside::{CallRequest, CallStart, Chunk, call_request};
 
 use crate::events;
 pub use crate::events::CloudEvent;
-use crate::failover::Failover;
+use crate::failover::{DECIDED, Failover, UNIT};
 use crate::link::Inside;
 
 pub(crate) const TERM: &str = "lazarus.term";
@@ -20,6 +23,10 @@ const EPOCH: &str = "lazarus.epoch";
 const BOOT_ID: &str = "lazarus.boot_id";
 /// Метка защищаемой машины: по ней новый запуск находит, что защищать и где поднимать.
 pub(crate) const STANDBY: &str = "lazarus.standby";
+/// Воркер защищаемой машины: у остановленной virtax его уже не называет.
+pub(crate) const WORKER: &str = "lazarus.worker";
+/// Вид открытого окна без гарантии: журнал умирает вместе с контроллером, а закрыть окно должен следующий.
+const WINDOW: &str = "lazarus.window";
 /// Метка, которой человек кончает защиту машины (ADR-0021).
 const PROTECT: (&str, &str) = ("lazarus.protect", "off");
 /// Слова `Machine.waiting` о пределе слоёв памяти: ничего другого virtax об этой причине не говорит.
@@ -37,6 +44,17 @@ pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
     let Some(machine) = record else { return Some("записи о машине нет: удалил человек") };
     let (label, off) = PROTECT;
     machine.labels.get(label).is_some_and(|value| value == off).then_some("метка lazarus.protect=off")
+}
+
+/// Метка о самой машине: на точку, а с точки на другую машину она не переходит. Иначе машина, поднятая из точки человеком,
+/// сошла бы за защищаемую.
+pub(crate) fn own(label: &str) -> bool {
+    [STANDBY, UNIT, WINDOW].contains(&label) || label.starts_with(DECIDED)
+}
+
+/// Окно, которое прошлый запуск открыл и не закрыл.
+pub(crate) fn window(labels: &BTreeMap<String, String>) -> Option<WindowKind> {
+    labels.get(WINDOW).and_then(|kind| WindowKind::from_str_name(kind))
 }
 
 /// Почему действие не вышло.
@@ -96,6 +114,14 @@ pub struct Node {
     pub alive: bool,
 }
 
+/// Всё, по чему новый запуск узнаёт защиты прошлого.
+pub struct Everything {
+    pub points: Vec<Point>,
+    pub machines: Vec<Machine>,
+    pub disks: Vec<Disk>,
+    pub ports: Vec<PublicPort>,
+}
+
 /// Всё, что контроллер просит у кластера. [`Inside`] — запасной путь до агента.
 #[tonic::async_trait]
 pub trait Cloud: Inside {
@@ -108,10 +134,11 @@ pub trait Cloud: Inside {
     async fn remove_point(&self, point: &str) -> Result<(), Failure>;
     /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
     async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
-    /// Машины под защитой, помеченные [`Cloud::set_standby`], и те, где защиту кончил человек (ADR-0021).
-    async fn protected(&self) -> Result<Vec<Machine>, Failure>;
+    async fn everything(&self) -> Result<Everything, Failure>;
     /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются.
     async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure>;
+    /// Помечает машину открытым окном этого вида; `None` — окна нет.
+    async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure>;
     async fn nodes(&self) -> Result<Vec<Node>, Failure>;
     /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
     fn events(&self) -> mpsc::Receiver<CloudEvent>;
@@ -130,6 +157,18 @@ pub struct Virtax {
 impl Virtax {
     pub fn new(client: Client) -> Self {
         Self { client, parking: Arc::default() }
+    }
+
+    async fn existing(&self, id: &str) -> Result<Machine, Failure> {
+        self.machine(id).await?.ok_or_else(|| Failure::Refused(format!("машины {id} нет")))
+    }
+
+    /// Заменяет метки машины целиком, если они другие.
+    async fn relabel(&self, now: &Machine, labels: BTreeMap<String, String>) -> Result<(), Failure> {
+        if labels != now.labels {
+            self.client.machine(&now.id).update().labels(labels).await?;
+        }
+        Ok(())
     }
 }
 
@@ -162,13 +201,10 @@ impl Cloud for Virtax {
         if let Some(point) = taken.into_iter().next() {
             return Ok(point);
         }
-        let Some(now) = self.machine(machine).await? else {
-            return Err(Failure::Refused(format!("машины {machine} нет")));
-        };
+        let now = self.existing(machine).await?;
         // Заданные метки заменяют унаследованные целиком, а с точки они переходят на поднятую из неё машину.
         let mut labels = now.labels;
-        // Машина, поднятая из точки человеком, защищаемой не становится.
-        labels.remove(STANDBY);
+        labels.retain(|key, _| !own(key));
         labels.extend(mark.labels().map(|(key, value)| (key.to_owned(), value)));
         let mut capture = self.client.machine(machine).capture();
         // Имя точки получит поднятая из неё машина (`failover`).
@@ -186,9 +222,7 @@ impl Cloud for Virtax {
     }
 
     async fn add_guest(&self, machine: &str) -> Result<(), Failure> {
-        let Some(now) = self.machine(machine).await? else {
-            return Err(Failure::Refused(format!("машины {machine} нет")));
-        };
+        let now = self.existing(machine).await?;
         let has = now.inside.is_some_and(|inside| inside.services.iter().any(|s| s.service == GUEST_SERVICE));
         if !has {
             self.client.machine(machine).add_service(UsesService::new(GUEST_SERVICE)).await?;
@@ -196,23 +230,28 @@ impl Cloud for Virtax {
         Ok(())
     }
 
-    async fn protected(&self) -> Result<Vec<Machine>, Failure> {
-        let mut machines = self.client.machines().list().await?;
-        machines.retain(|machine| machine.labels.contains_key(STANDBY) || unprotected(Some(machine)).is_some());
-        Ok(machines)
+    async fn everything(&self) -> Result<Everything, Failure> {
+        // Точки раньше машин: точка без машины — значит, машины уже нет.
+        let points = self.client.points().list().await?;
+        let machines = self.client.machines().list().await?;
+        let (disks, ports) = (self.client.disks().list().await?, self.client.ports().list().await?);
+        Ok(Everything { points, machines, disks, ports })
     }
 
     async fn set_standby(&self, machine: &str, standby: &str) -> Result<(), Failure> {
-        let Some(now) = self.machine(machine).await? else {
-            return Err(Failure::Refused(format!("машины {machine} нет")));
-        };
-        if now.labels.get(STANDBY).is_some_and(|marked| marked == standby) {
-            return Ok(());
-        }
-        let mut labels = now.labels;
+        let now = self.existing(machine).await?;
+        let mut labels = now.labels.clone();
         labels.insert(STANDBY.to_owned(), standby.to_owned());
-        self.client.machine(machine).update().labels(labels).await?;
-        Ok(())
+        labels.extend(now.on.as_ref().map(|on| (WORKER.to_owned(), on.to_string())));
+        self.relabel(&now, labels).await
+    }
+
+    async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure> {
+        let Some(now) = self.machine(machine).await? else { return Ok(()) };
+        let mut labels = now.labels.clone();
+        labels.remove(WINDOW);
+        labels.extend(kind.map(|kind| (WINDOW.to_owned(), kind.as_str_name().to_owned())));
+        self.relabel(&now, labels).await
     }
 
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {

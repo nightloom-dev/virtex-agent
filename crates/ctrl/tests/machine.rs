@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lazarus_ctrl::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, Settings, State};
+use lazarus_ctrl::machine::{Action, Compaction, Event, Kind, Left, Machine, PointId, Reason, Settings, State};
 
 const TERM: u64 = 7;
 
@@ -805,4 +805,77 @@ fn silence_of_the_heartbeat_does_not_count_against_the_point() {
     assert_eq!(m.handle(ms(33_000), Event::Tick), []);
     assert_eq!(m.compaction().map(|window| window.kind), Some(Kind::Generation));
     assert_eq!(m.e_last(), Some((1, &point("base"))));
+}
+
+/// Машина прошлого запуска: он оставил точки `p3` и `p4` этой загрузки и запечатанную эпоху 9.
+fn inherited(window: Option<Kind>) -> Machine {
+    let left = |epoch: u64| Left { epoch, point: point(&format!("p{epoch}")), boot_id: boot() };
+    let mut m = Machine::inherit(settings(), TERM, vec![left(3), left(4)], window);
+    assert_eq!(m.handle(ms(0), Event::Tick), [Action::Prepare]);
+    assert_eq!(m.e_last(), Some((4, &point("p4"))));
+    m.resume(TERM, 9);
+    m
+}
+
+#[test]
+fn inherited_machine_takes_its_own_base_point_above_everything_sealed_before() {
+    let mut m = inherited(None);
+    assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(10)]);
+    assert_eq!(m.state(), State::Arming, "точку прошлого запуска этот не подтверждал");
+    assert_eq!(m.handle(ms(0), sealed(10, 0)), [capture(10)], "и при пустой очереди");
+    assert_eq!(m.handle(ms(0), ready(10, "p10")), [Action::Status { epoch: 10 }]);
+    assert_eq!(m.handle(ms(0), status(10)), [release(10)]);
+    assert_eq!((m.state(), m.base(), m.chain()), (State::Protected, Some(10), 0));
+    assert_eq!(m.handle(ms(0), Event::Released { epoch: 10 }), [Action::RemovePoint(point("p4"))]);
+}
+
+#[test]
+fn window_of_the_former_run_ends_with_the_new_base_point() {
+    for kind in [Kind::Generation, Kind::Full] {
+        let mut m = inherited(Some(kind));
+        assert_eq!((m.state(), m.compaction().map(|window| window.kind)), (State::Compacting, Some(kind)));
+        assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(10)]);
+        m.handle(ms(0), sealed(10, 0));
+        m.handle(ms(0), ready(10, "p10"));
+        assert!(m.handle(ms(0), status(10)).contains(&release(10)));
+        assert_eq!((m.state(), m.compaction()), (State::Protected, None));
+    }
+}
+
+/// Поднятая машина назвала загрузку `boot_id`, а не ту, что в метке точки.
+fn restored_as(m: &mut Machine, boot_id: &str) -> Vec<Action> {
+    m.handle(ms(0), Event::Fenced);
+    m.handle(ms(0), Event::Restored { boot_id: boot_id.into() })
+}
+
+#[test]
+fn point_with_the_memory_of_another_boot_gives_way_to_the_previous_one() {
+    let mut m = inherited(None);
+    let rebooted = Event::Prepared { boot_id: "boot-2".into() };
+    assert_eq!(m.handle(ms(0), rebooted), [fence(TERM + 1, 4, "p4")]);
+    // Один раз машина могла перезагрузиться и сама: такую поднимают из той же точки.
+    assert_eq!(restored_as(&mut m, "boot-2"), [fence(TERM + 2, 4, "p4")]);
+    assert_eq!(restored_as(&mut m, "boot-2"), [fence(TERM + 3, 3, "p3")]);
+    assert_eq!(restored_as(&mut m, &boot()), [Action::Seal { term: TERM + 3, epoch: 10 }]);
+
+    let mut m = inherited(None);
+    m.handle(ms(0), Event::NodeDead);
+    for (n, boot_id) in ["boot-2", "boot-3"].iter().enumerate() {
+        let again = fence(TERM + 2 + n as u64, 4, "p4");
+        assert_eq!(restored_as(&mut m, boot_id), [again], "загрузка каждый раз своя: точка годна");
+    }
+}
+
+#[test]
+fn failover_of_the_former_run_goes_on_in_its_term_and_keeps_the_count_of_lost_machines() {
+    for fenced in [false, true] {
+        let mut m =
+            Machine::inherit(settings(), TERM, vec![Left { epoch: 4, point: point("p4"), boot_id: boot() }], None);
+        m.fail_over(fenced, 2);
+        let step = if fenced { restore(TERM, 4, "p4") } else { fence(TERM, 4, "p4") };
+        assert_eq!(m.handle(ms(0), Event::Tick), [step]);
+        m.handle(ms(0), Event::Fenced);
+        assert_eq!(m.handle(ms(0), Event::RestoredLost), [fence(TERM + 1, 4, "p4")]);
+        assert_eq!(m.lost(), 3);
+    }
 }
