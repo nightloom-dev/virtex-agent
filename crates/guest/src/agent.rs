@@ -7,7 +7,7 @@ use std::fmt::Display;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 use contracts::lazarus::door_client::DoorClient;
@@ -26,6 +26,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Code, Request, Response, Status};
 
+use crate::disks;
 use crate::ledger::{Ledger, Verdict};
 use crate::netlink::{Queue, Watch};
 use crate::rules;
@@ -36,6 +37,8 @@ const DOOR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 64, 255, 201), DO
 const DIRTY_EVERY: Duration = Duration::from_millis(200);
 /// Сколько агент без очереди или правила отвечает на `Status`, прежде чем выйти.
 const FAULT_LINGER: Duration = Duration::from_secs(5);
+/// Где ядро считает записи на диски.
+const SYS_BLOCK: &str = "/sys/block";
 /// Больше ядро в одной очереди не держит.
 const MAXLEN: u32 = 65_536;
 const RCVBUF: u32 = 8 << 20;
@@ -52,6 +55,8 @@ struct Agent {
     run: String,
     /// Появился первый незапечатанный пакет или пришёл хук.
     dirty: Notify,
+    /// Причина, по которой счёт записей неизвестен, пишется в журнал один раз.
+    disks_unknown: Once,
 }
 
 /// Выход запирает вывод: вместе с сокетом очереди ядро отбрасывает удержанное и новое, правило остаётся.
@@ -89,7 +94,7 @@ pub async fn serve(socket: &Path) -> io::Result<()> {
     let (boot_id, run) = (kernel_id("boot_id")?, kernel_id("uuid")?);
     let watch = queue.as_ref().map(Queue::watch).transpose()?;
     let state = Mutex::new(State { ledger, queue, door: DOOR });
-    let agent = Arc::new(Agent { state, boot_id, run, dirty: Notify::new() });
+    let agent = Arc::new(Agent { state, boot_id, run, dirty: Notify::new(), disks_unknown: Once::new() });
 
     match std::fs::remove_file(socket) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -227,6 +232,10 @@ impl Guard for Agent {
         self.drain(&mut state);
         let mut status = state.ledger.status();
         status.boot_id = self.boot_id.clone();
+        status.disk_writes = disks::writes(Path::new(SYS_BLOCK)).unwrap_or_else(|why| {
+            self.disks_unknown.call_once(|| eprintln!("lazarus-guest: счёт записей неизвестен: {why}"));
+            None
+        });
         if let Some(queue) = &state.queue {
             let counters = queue.counters().unwrap_or_else(|e| die(format_args!("счётчики очереди: {e}")));
             status.dropped = counters.full.saturating_add(counters.overrun);
