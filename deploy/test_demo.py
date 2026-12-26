@@ -243,7 +243,7 @@ class Chaos(Show):
                 if kind == "cut":
                     self.assertEqual(stand.cuts, [("72", "keep-ssh")])
                     # Окно снимают: имя переменной, а не адрес узла.
-                    self.assertIn("ssh $LAZARUS_WORKER1_SSH 'sudo tail -f /var/lib/virtax/services/host/lazarus-host/log'", out)
+                    self.assertIn("  ssh $LAZARUS_WORKER1_SSH 'sudo tail -f /var/lib/virtax/services/host/lazarus-host/log'", out)
 
     def test_lost_machine(self):
         out = self.chaos(self.protected(failed={1: "FULL"}), "reboot", "mch_1")

@@ -44,7 +44,7 @@ if ((${#missing[@]})); then
 else
     # Сцена 4: после первого отказа машина на worker2.
     # shellcheck disable=SC2016 # на экране — имена переменных, а не адреса
-    type "$log" 'ssh $LAZARUS_WORKER2_SSH sudo tail -f /var/lib/virtax/services/host/lazarus-host/log'
+    type "$log" 'ssh $LAZARUS_WORKER2_SSH sudo tail -f /var/lib/virtax/services/host/lazarus-host/log | grep --line-buffered locked'
     # С -v и -w tcpdump показывает только счётчик.
     # shellcheck disable=SC2016
     type "$wire" 'ssh $LAZARUS_CONTROL_SSH "sudo tcpdump -v -i any -w /dev/null udp port 6082 and src host $LAZARUS_WORKER2_AT"'
