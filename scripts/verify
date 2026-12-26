@@ -358,12 +358,18 @@ def main(argv):
     head = git("rev-parse", "-q", "--verify", "HEAD")
     clean = bool(head) and not git("status", "--porcelain")
     evidence = common_dir() / "longhaul" / "verify"
-    if clean and not only and not skip and "--force" not in argv:
+
+    def green():
+        if not clean or only or skip or "--force" in argv:
+            return False
         hit = next((evidence / n for n in [head, head + ".fast"][:2 if fast else 1] if (evidence / n).is_file()), None)
         if hit:
             print(f"verify: зелёный (кэш {hit.name[:10]}{' --fast' if hit.suffix == '.fast' else ''}, "
                   f"{hit.read_text().split()[-1]}) — `--force` прогонит заново")
-            return 0
+        return bool(hit)
+
+    if green():
+        return 0
     base = base_ref()
     if head and not base:  # protected-paths, modules and diff-size would be green over nothing
         print("verify: КРАСНЫЙ — нет общей базы с main, проверить дифф нельзя: `git fetch --unshallow origin`")
@@ -379,6 +385,9 @@ def main(argv):
         (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
         lock = open(common_dir() / "longhaul" / "verify.lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # While this run waited, another one may have proved the same commit. The tree must still be the one we asked about.
+        if git("rev-parse", "HEAD") == head and not git("status", "--porcelain") and green():
+            return 0
     checks = [("size-limits", check_size_limits), ("unique-numbers", check_unique_numbers),
               ("invariants", check_invariants),
               ("protected-paths", check_protected_paths), ("modules", check_modules),
