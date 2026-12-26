@@ -300,6 +300,8 @@ verdict() {
     for kind in простой эпохи; do
         say "- Перезагрузка воркера, $kind: запустилась машина — ${BACK[$kind]:-не мерили}"
     done
+    [[ $LAZARUS_LAYOUT == cluster ]] ||
+        say "- Здесь вместе с воркером перезагружался и пул, файл того же сервера: о кластере эти перезагрузки не говорят."
 }
 
 MACHINE='' PORT_ID='' PROBES='' EPOCHS='' EVENTS='' SUSPECT='' PROBE_N=0 VMM_N=0 RAISED=0 WINDOWS=()
