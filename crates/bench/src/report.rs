@@ -644,17 +644,26 @@ fn one(
     Ok(())
 }
 
+/// Нарушения в главной строке — вне окон.
+pub(crate) fn outside(violations: &[Found]) -> usize {
+    violations.iter().filter(|f| !f.violation.in_window).count()
+}
+
+/// Текст отчёта; запись в String не падает.
+pub(crate) fn render(write: impl FnOnce(&mut String) -> std::fmt::Result) -> String {
+    let mut out = String::new();
+    let _ = write(&mut out);
+    out
+}
+
 impl Report {
     /// Есть нарушения в главной строке.
     pub fn broken(&self) -> bool {
-        self.violations.iter().any(|f| !f.violation.in_window)
+        outside(&self.violations) > 0
     }
 
     pub fn markdown(&self) -> String {
-        let mut out = String::new();
-        // Запись в String не падает.
-        let _ = self.write(&mut out);
-        out
+        render(|out| self.write(out))
     }
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
