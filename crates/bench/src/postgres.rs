@@ -17,7 +17,7 @@ use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Config, Error, NoTls, SimpleQueryMessage};
 
 use crate::conn;
-use crate::run::{self, CONNECT, History, Live, Signals, Waited};
+use crate::run::{self, CONNECT, DRAIN, History, Live, Signals, Waited};
 
 const PASSWORD: &str = "LAZARUS_PG_PASSWORD";
 /// Ключи истории: сумма счетов и список переводов.
@@ -147,11 +147,12 @@ impl Load {
                 let from = fastrand::u32(1..=accounts);
                 let to = (from - 1 + fastrand::u32(1..accounts)) % accounts + 1;
                 let command = transfer(&session.pg, &value, from, to, fastrand::u32(1..=10));
-                let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, command).await;
+                let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, DRAIN, command).await;
                 let (outcome, broken) = self.outcome(reply.map(|r| r.map_err(anyhow::Error::from)));
                 (JOURNAL, Op::Append(value), outcome, broken, at)
             } else {
-                let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, total(&session.pg)).await;
+                let Waited { reply, at } =
+                    run::wait_reply(&self.history, &mut me, &stop, DRAIN, total(&session.pg)).await;
                 let sum = reply.as_ref().and_then(|r| r.as_ref().ok().copied()).unwrap_or_default();
                 let (outcome, broken) = self.outcome(reply.map(|r| r.map(drop)));
                 (ACCOUNTS, Op::Total(sum), outcome, broken, at)

@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-/// Сколько по концу ждём ответа на уже посланное.
+/// Сколько по концу ждут ответа на уже посланное `redis` и `postgres`.
 pub const DRAIN: Duration = Duration::from_secs(5);
 pub const CONNECT: Duration = Duration::from_secs(10);
 
@@ -133,7 +133,7 @@ pub async fn pause<T>(broken: impl Future<Output = T>, stop: &watch::Receiver<bo
     }
 }
 
-/// Ответ на команду клиента: ждём, пока прогон идёт, и ещё `DRAIN` после; без keepalive после конца не ждём.
+/// Ответ на команду клиента: ждём, пока прогон идёт, и ещё `drain` после; без keepalive после конца не ждём.
 pub struct Waited<T> {
     /// `None` — не дождались.
     pub reply: Option<T>,
@@ -151,9 +151,10 @@ pub async fn wait_reply<T>(
     history: &History,
     me: &mut Client,
     stop: &watch::Receiver<bool>,
+    drain: Duration,
     command: impl Future<Output = T>,
 ) -> Waited<T> {
-    let grace = if me.group == Group::NoKeepalive { Duration::ZERO } else { DRAIN };
+    let grace = if me.group == Group::NoKeepalive { Duration::ZERO } else { drain };
     let call_us = history.now();
     let reply = tokio::select! {
         reply = command => Some(reply),

@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Bench, check, closed, free_port, red, signal, within};
 use lazarus_bench::check::FailuresFile;
@@ -231,12 +231,11 @@ fn rolled_back_memory_of_a_live_session_is_found() {
     }
 }
 
-#[test]
-fn a_silent_session_is_unread_and_not_closed() {
-    let sshd = Sshd::start("silent", None);
-    // Одну нагрузку молчание застаёт в паузе, другую — посреди шага.
+/// Две нагрузки на замершем сервере получают SIGTERM: одну молчание застаёт в паузе (ждёт последний обмен), другую —
+/// посреди шага (ждёт начатый).
+fn stopped_while_frozen(sshd: &Sshd, name: &str, verify_s: &str) -> [Bench; 2] {
     let loads = ["600000", "100"].map(|pause| {
-        let bench = sshd.load(&format!("ssh-silent-{pause}"), &["--verify-s", "1", "--pause-ms", pause]);
+        let bench = sshd.load(&format!("{name}-{pause}"), &["--verify-s", verify_s, "--pause-ms", pause]);
         started(&bench, 4);
         bench
     });
@@ -245,11 +244,54 @@ fn a_silent_session_is_unread_and_not_closed() {
     for bench in &loads {
         signal("-TERM", bench.child.id());
     }
+    loads
+}
+
+#[test]
+fn a_silent_session_is_unread_and_not_closed() {
+    let sshd = Sshd::start("silent", None);
+    let loads = stopped_while_frozen(&sshd, "ssh-silent", "1");
     for bench in loads {
         let (summary, _) = bench.summary();
         // Оболочка и vim; сессии без keepalive ничего не обещали.
         assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(2)), "{summary}");
     }
+}
+
+#[test]
+fn a_session_that_answers_seven_seconds_after_the_stop_is_checked() {
+    let sshd = Sshd::start("late", None);
+    let loads = stopped_while_frozen(&sshd, "ssh-late", "30");
+    sleep(Duration::from_secs(7));
+    sshd.signal("-CONT");
+    for bench in loads {
+        let (summary, history) = bench.summary();
+        assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(0)), "{summary}");
+        assert!(check(&history).0.status.success());
+    }
+}
+
+/// Оболочка после второй команды не отвечает вовсе, `vim` цел.
+const SHELL_GOES_SILENT: &str = r#"case $SSH_ORIGINAL_COMMAND in
+"exec sh") n=0; while IFS= read -r line; do n=$((n+1)); [ $n -gt 2 ] || eval "$line"; done ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+#[test]
+fn a_session_silent_for_good_is_given_verify_s_and_no_more() {
+    let sshd = Sshd::start("mute", Some(SHELL_GOES_SILENT));
+    let flags = ["--verify-s", "8", "--pause-ms", "100", "--no-keepalive", "0"];
+    let bench = sshd.load("ssh-mute", &flags);
+    // Два шага оболочки — четыре строки; дальше растут только дописывания vim.
+    started(&bench, 10);
+    let stopped = Instant::now();
+    signal("-TERM", bench.child.id());
+    let (summary, _) = bench.summary();
+    let waited = stopped.elapsed();
+    assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(1)), "{summary}");
+    // Сверху запас на выход процессов и чтение файла vim на занятой машине.
+    assert!((Duration::from_secs(8)..Duration::from_secs(14)).contains(&waited), "{waited:?}");
 }
 
 /// Сохранённый файл vim прочитать нельзя.
