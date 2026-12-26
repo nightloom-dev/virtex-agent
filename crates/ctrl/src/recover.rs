@@ -161,7 +161,12 @@ impl Recovery {
         let machine = within(limit, raised).await?;
         lock(&self.memo).made.clone_from(&machine);
         lock(&self.place).machine.clone_from(&machine);
-        common.journal.update(&self.unit, |unit, _| unit.machine.clone_from(&machine));
+        // В `Status` машина, её воркер и будущий резервный меняются вместе (ADR-0006).
+        common.journal.update(&self.unit, |unit, _| {
+            unit.machine.clone_from(&machine);
+            unit.worker.clone_from(&self.to);
+            unit.standby.clone_from(&self.standby);
+        });
         self.tell(common, Step::Created);
         for port in &record.ports {
             within(limit, cloud.move_port(port, &machine)).await?;

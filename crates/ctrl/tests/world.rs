@@ -64,6 +64,8 @@ struct Seen {
     /// Поднятая машина до ответа агента перезагрузилась или остановилась.
     rebooted_raised: u32,
     lost_raised: u32,
+    /// Попытки вышли.
+    given_up: u32,
     generation_windows: u32,
     full_windows: u32,
     /// Отказ в окне: точки уже удалены; ещё целы; удалены все, и поднимать не из чего.
@@ -498,7 +500,13 @@ impl World {
             }
         }
         match self.machine.state() {
-            State::Failed => assert!(self.machine.e_last().is_none()),
+            // Поднимать не из чего, или вышли попытки — тогда E_last и её точка на месте.
+            State::Failed if self.machine.e_last().is_none() => {}
+            State::Failed => {
+                assert_eq!(self.machine.lost(), Settings::default().attempts, "{:?}", self.machine);
+                assert_eq!(self.last().expect("E_last есть").state, Kept::Ready);
+                seen.given_up += 1;
+            }
             state => assert!(
                 state == State::Protected
                     && !self.dead
@@ -526,5 +534,6 @@ fn released_output_is_always_in_the_last_point() {
     assert!(late - layers > 100 && layers > 100 && never > 20, "неготовые точки не испытаны: {seen:?}");
     assert!(releases > 20_000 && refused > 500 && late_seals > 100, "тест пустой: {seen:?}");
     assert!(restored > 500 && again > 10 && promoted > 100, "failover не испытан: {seen:?}");
+    assert!(seen.given_up > 0, "предел попыток не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
 }

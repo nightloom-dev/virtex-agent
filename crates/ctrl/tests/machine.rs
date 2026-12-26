@@ -345,6 +345,49 @@ fn raised_machine_that_rebooted_or_stopped_is_failed_over_from_the_same_e_last()
 }
 
 #[test]
+fn fifth_new_machine_lost_in_a_row_is_not_replaced() {
+    let mut m = with_last();
+    assert_eq!(m.handle(ms(0), Event::NodeDead), [fence(TERM + 1, 2, "p2")]);
+    assert_eq!(m.lost(), 0, "исходная машина — не попытка");
+    // Теряем по-разному: до ответа агента и после него, но до базовой точки.
+    for lost in 1..5 {
+        // Отказ вызова и его повтор — не потеря.
+        m.handle(ms(0), Event::Failed(fence(TERM + u64::from(lost), 2, "p2")));
+        m.handle(ms(100), Event::Tick);
+        m.handle(ms(100), Event::Fenced);
+        let next = [fence(TERM + 1 + u64::from(lost), 2, "p2")];
+        if lost % 2 == 0 {
+            m.handle(ms(100), restored());
+            assert_eq!(m.handle(ms(100), Event::NodeDead), next);
+        } else {
+            assert_eq!(m.handle(ms(100), Event::RestoredLost), next);
+        }
+        assert_eq!(m.lost(), lost);
+    }
+    m.handle(ms(100), Event::Fenced);
+    assert_eq!(m.handle(ms(100), Event::RestoredLost), []);
+    assert_eq!((m.state(), m.lost(), m.term()), (State::Failed, 5, TERM + 5));
+    assert_eq!((m.e_last(), m.deadline()), (Some((2, &point("p2"))), None));
+}
+
+#[test]
+fn confirmed_base_point_starts_the_count_of_lost_machines_anew() {
+    let mut m = raised();
+    m.handle(ms(0), Event::NodeDead);
+    m.handle(ms(0), Event::Fenced);
+    m.handle(ms(0), restored());
+    assert_eq!(m.lost(), 1);
+    m.handle(ms(0), sealed(3, 0));
+    m.handle(ms(0), ready(3, "new"));
+    assert_eq!(m.lost(), 1, "готовая, но не подтверждённая точка счёт не обнуляет");
+    m.handle(ms(0), status(3));
+    assert_eq!(m.lost(), 0);
+    // Потеря машины со своей базовой точкой — не попытка.
+    m.handle(ms(0), Event::NodeDead);
+    assert_eq!((m.state(), m.lost()), (State::Fencing, 0));
+}
+
+#[test]
 fn answers_of_the_old_term_are_stale_except_a_failed_removal() {
     let mut m = with_last();
     m.handle(ms(0), Event::NodeDead);
