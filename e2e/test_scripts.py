@@ -242,8 +242,8 @@ class Stand:
 
     def record(self, args):
         """Первая запись нагрузки: до неё сценарий отказа не устраивает."""
-        if int(args[args.index("--verify-s") + 1]) < int(WAIT_S):
-            self.wrong.append(f"обратное чтение ждёт машину меньше {WAIT_S} с: {args}")
+        if int(args[args.index("--verify-s") + 1]) < int(self.wait_s):
+            self.wrong.append(f"обратное чтение ждёт машину меньше {self.wait_s} с: {args}")
         outcome = "unknown" if args[0] == self.unwritten else "ok"
         path = pathlib.Path(args[args.index("--history") + 1])
         path.write_text(f'{{"op":"write","outcome":"{outcome}"}}\n', encoding="utf-8")
@@ -581,6 +581,7 @@ class Play(unittest.TestCase):
 
     def play(self, script, stand, *row, **env):
         """Прогон скрипта: код выхода и файл результата с выводом. При любом исходе за ним должно быть чисто."""
+        stand.wait_s = env.setdefault("E2E_WAIT_S", WAIT_S)
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Call) as server:
             server.daemon_threads, server.stand = True, stand
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -590,7 +591,6 @@ class Play(unittest.TestCase):
                     "PATH": f"{self.home / 'stub'}:{os.environ['PATH']}",
                     "HOME": str(self.home),
                     "STAND": str(server.server_address[1]),
-                    "E2E_WAIT_S": WAIT_S,
                     "VIRTAX_API": "https://stand.invalid",
                     "VIRTAX_API_KEY": KEY,
                     "LAZARUS_CTRL": "ctrl.invalid:7600",
