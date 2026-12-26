@@ -64,7 +64,7 @@ def losses(series, control, failures, each):
 
     # Отказ, после которого failover не было, ничего не проверил. Попавший в полное окно теряет машину: он в нужное
     # число тоже не входит, но серию не портит (SPEC §4.4, A-48).
-    real = [f["kind"] for f in series["faults"] if f["failover"] is not None]
+    real = [f["kind"] for f in series["faults"] if f["failover"] is not None and not f["lost"]]
     idle = sum(f["failover"] is None and not f["lost"] for f in series["faults"])
     r.say("отказов с failover", len(real))
     r.need(len(real) >= failures, f"отказов {len(real)}, а нужно не меньше {failures}")
