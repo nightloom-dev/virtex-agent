@@ -1157,10 +1157,7 @@ async fn point_that_got_ready_after_the_verdict_is_not_taken_by_the_next_control
 
     rig.fake.set_delays(Delays::default());
     rig.fake.kill_vmm(&unit).expect("VMM убит");
-    drop(hosts);
-    rig.cloud.kill = Arc::default();
-    restart(&mut rig).await;
-    let _hosts = [rig.host(0).await, rig.host(1).await];
+    let _hosts = relieve(&mut rig, hosts).await;
     rig.state(&unit, State::Protected).await;
     let steps = rig.steps(2);
     assert!(rig.unit().term == 2 && steps.iter().all(|step| step.epoch == epoch), "{epoch}: {steps:?}");
@@ -1188,10 +1185,7 @@ async fn twin_of_the_decided_point_is_not_taken_by_the_next_controller() {
     .await
     .expect("машина создана");
     let [made] = &rig.machines().await[..] else { panic!("старой машины нет, новая одна") };
-    drop(hosts);
-    rig.cloud.kill = Arc::default();
-    restart(&mut rig).await;
-    let _hosts = [rig.host(0).await, rig.host(1).await];
+    let _hosts = relieve(&mut rig, hosts).await;
     rig.state(&unit, State::Protected).await;
     assert_eq!((rig.unit().machine, rig.unit().term), (made.clone(), 2));
     assert_eq!(rig.record(made).await.labels["lazarus.point"], decided);
@@ -1909,9 +1903,7 @@ async fn fifth_new_machine_lost_in_a_row_leaves_the_point_to_the_operator() {
 impl Doomed {
     /// Новый контроллер; хосты подключаются к нему заново.
     async fn restarted(&mut self) {
-        self.hosts = [None, None];
-        restart(&mut self.rig).await;
-        self.hosts = [Some(self.rig.host(0).await), Some(self.rig.host(1).await)];
+        self.hosts = relieve(&mut self.rig, std::mem::take(&mut self.hosts)).await.map(Some);
     }
 
     fn shown(&self, unit: &str) -> Unit {
@@ -2604,9 +2596,7 @@ async fn machine_lost_in_a_full_window_fails_and_the_next_protection_closes_it()
 
     // Машина работает, но вывести её из FAILED вправе только человек.
     *rig.cloud.hangs.lock().unwrap() = None;
-    drop(hosts);
-    restart(&mut rig).await;
-    let _hosts = [rig.host(0).await, rig.host(1).await];
+    let _hosts = relieve(&mut rig, hosts).await;
     rig.state(&unit, State::Failed).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(seen(rig.unit()), seen(lost));
@@ -2649,9 +2639,7 @@ async fn machine_lost_without_points_is_failed_for_the_next_controller_too() {
             assert_eq!(rig.state(&unit, State::Failed).await, "машина перезагрузилась: другой boot_id");
         }
         let before = (!alone).then(|| seen(rig.unit()));
-        drop(hosts);
-        restart(&mut rig).await;
-        let _hosts = [rig.host(0).await, rig.host(1).await];
+        let _hosts = relieve(&mut rig, hosts).await;
         rig.state(&unit, State::Failed).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let now = seen(rig.unit());
@@ -2860,6 +2848,14 @@ async fn window_open_when_protection_ends_is_closed() {
 async fn restart(rig: &mut Rig) {
     (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings());
     rig.at = 0;
+}
+
+/// Новый контроллер взамен прежнего, даже убитого; его хосты `hosts` уходят, и к новому подключаются свои.
+async fn relieve<H>(rig: &mut Rig, hosts: H) -> [Host; 2] {
+    drop(hosts);
+    rig.cloud.kill = Arc::default();
+    restart(rig).await;
+    [rig.host(0).await, rig.host(1).await]
 }
 
 #[tokio::test]
