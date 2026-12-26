@@ -84,10 +84,15 @@ struct Changed {
 struct Step {
     step: String,
     term: u64,
+    /// Шаг планового переезда (ADR-0023); в старых журналах поля нет.
+    #[serde(default)]
+    planned: bool,
 }
 
 struct Failover {
     term: u64,
+    /// Плановый переезд, а не failover отказа.
+    planned: bool,
     /// Шаг -> время по часам контроллера.
     steps: BTreeMap<String, i64>,
     first_us: i64,
@@ -184,6 +189,8 @@ pub struct Report {
     pub violations: Vec<Found>,
     pub faults: Vec<Injected>,
     pub spontaneous: Vec<Spontaneous>,
+    /// Плановые переезды (ADR-0023): отказа не было.
+    pub moves: usize,
     /// Failover, не дошедшие до PROMOTED.
     pub unfinished: usize,
     /// `вид нагрузки/группа` -> соединения.
@@ -309,16 +316,19 @@ fn keeps(before: &[Event], base_epoch: u64) -> Keeps {
 }
 
 /// Шаги одного `term` — один failover, какие бы запуски контроллера их ни писали; повторённый шаг — первый по времени.
+/// Плановый — если так помечен хоть один шаг: новый запуск доводит прерванный переезд уже без пометки.
 fn failovers(events: &[Event]) -> Vec<Failover> {
-    let mut terms: BTreeMap<u64, BTreeMap<String, i64>> = BTreeMap::new();
+    let mut terms: BTreeMap<u64, (bool, BTreeMap<String, i64>)> = BTreeMap::new();
     for e in events {
-        let Some(Step { step, term }) = &e.failover else { continue };
-        let time = terms.entry(*term).or_default().entry(step.clone()).or_insert(e.time_us);
+        let Some(Step { step, term, planned }) = &e.failover else { continue };
+        let (moved, steps) = terms.entry(*term).or_default();
+        *moved |= planned;
+        let time = steps.entry(step.clone()).or_insert(e.time_us);
         *time = (*time).min(e.time_us);
     }
-    let first = |(term, steps): (u64, BTreeMap<String, i64>)| {
+    let first = |(term, (planned, steps)): (u64, (bool, BTreeMap<String, i64>))| {
         let first_us = steps.values().copied().min().unwrap_or_default();
-        Failover { term, steps, first_us }
+        Failover { term, planned, steps, first_us }
     };
     let mut all: Vec<Failover> = terms.into_iter().map(first).collect();
     all.sort_by_key(|f| f.first_us);
@@ -467,7 +477,8 @@ fn one(
 
     // Failover принадлежит последнему отказу, начавшемуся не позже вердикта, и у отказа он один.
     let mut own: Vec<Option<Failover>> = faults.iter().map(|_| None).collect();
-    let all = failovers(&events);
+    let (moves, all): (Vec<_>, Vec<_>) = failovers(&events).into_iter().partition(|f| f.planned);
+    report.moves += moves.len();
     report.unfinished += all.iter().filter(|f| !f.steps.contains_key("PROMOTED")).count();
     for f in all {
         let latest = f.first_us - offset.min_us;
@@ -666,6 +677,7 @@ impl Report {
             writeln!(out, "\n- отказ без failover: {} {}", lonely.len(), lonely.join(", "))?;
             writeln!(out, "- failover без отказа: {} {}", extra.len(), extra.join(", "))?;
             writeln!(out, "- failover не дошёл до PROMOTED: {}", self.unfinished)?;
+            writeln!(out, "- плановых переездов (не отказы): {}", self.moves)?;
         }
 
         writeln!(

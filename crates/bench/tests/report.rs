@@ -492,6 +492,75 @@ fn a_failover_resumed_by_a_new_run_is_one() {
     assert_eq!((&stage("диски")["p50_us"], &stage("всего")["n"]), (&json!(4_000_000), &json!(1)));
 }
 
+fn moved(term: u64, name: &str, time: i64) -> Value {
+    let mut step = step(term, name, time);
+    step["failover"]["planned"] = json!(true);
+    step
+}
+
+/// Плановый переезд (ADR-0023) — не отказ, даже сразу за отказом без своего failover.
+#[test]
+fn a_planned_move_is_not_a_failure() {
+    let dir = Dir::new("moves");
+    let history = [write(1, "a", 1_000_000, 1_100_000), write(1, "b", 50_000_000, 50_100_000)];
+    let events = [
+        moved(2, "VERDICT", 10_000_000),
+        moved(2, "PROMOTED", 11_000_000),
+        moved(3, "VERDICT", 20_100_000),
+        moved(3, "PROMOTED", 21_000_000),
+        step(4, "VERDICT", 32_000_000),
+        step(4, "PROMOTED", 34_000_000),
+    ];
+    let faults = [fault("vmm", 20_000_000), fault("reboot", 30_000_000)];
+    let files = machine(&events, &faults, &history, load(&[(1, "plain", None)], 0));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!((&report["spontaneous"], &report["moves"]), (&json!([]), &json!(2)), "{text}");
+    let failovers: Vec<&Value> = report["faults"].as_array().unwrap().iter().map(|f| &f["failover"]).collect();
+    assert_eq!(failovers, [&Value::Null, &json!(4)]);
+    let kinds: Vec<&Value> = report["rto"].as_array().unwrap().iter().map(|r| &r["fault"]).collect();
+    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == "reboot"), "{text}");
+    assert!(text.contains("- плановых переездов (не отказы): 2\n"), "{text}");
+}
+
+/// Отказ посреди переезда — обычный failover следующего `term`; брошенный переезд незаконченным failover не считается.
+#[test]
+fn a_failure_in_the_middle_of_a_move_gets_its_failover() {
+    let dir = Dir::new("move-cut");
+    let history = [write(1, "a", 1_000_000, 1_100_000), write(1, "b", 30_000_000, 30_100_000)];
+    let events = [
+        moved(2, "VERDICT", 19_000_000),
+        moved(2, "FENCED", 19_500_000),
+        step(3, "VERDICT", 22_000_000),
+        step(3, "PROMOTED", 24_000_000),
+    ];
+    let files = machine(&events, &[fault("reboot", 20_000_000)], &history, load(&[(1, "plain", None)], 0));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!(
+        (&report["faults"][0]["failover"], &report["moves"], &report["unfinished"], &report["spontaneous"]),
+        (&json!(3), &json!(1), &json!(0), &json!([])),
+        "{text}"
+    );
+}
+
+/// Перезапущенный контроллер доводит переезд тем же `term`, но уже без пометки.
+#[test]
+fn a_move_finished_by_a_new_run_is_still_a_move() {
+    let dir = Dir::new("move-resumed");
+    let history = [write(1, "a", 1_000_000, 1_100_000), write(1, "b", 30_000_000, 30_100_000)];
+    let resumed = |name: &str, time| event("r2", time, "failover", json!({"step": name, "term": 2, "planned": false}));
+    let events = [moved(2, "VERDICT", 19_000_000), resumed("FENCED", 22_000_000), resumed("PROMOTED", 23_000_000)];
+    let files = machine(&events, &[fault("reboot", 18_000_000)], &history, load(&[(1, "plain", None)], 0));
+    let (_, written) = dir.report(&[dir.folder("1", &files)]);
+    let (report, text) = written.unwrap();
+    assert_eq!(
+        (&report["faults"][0]["failover"], &report["moves"], &report["spontaneous"]),
+        (&Value::Null, &json!(1), &json!([])),
+        "{text}"
+    );
+}
+
 /// Окно поколения обязано сохранить всё, что подтверждено до выпуска базовой точки (SPEC §4.4).
 #[test]
 fn a_generation_window_keeps_what_the_base_point_holds() {
