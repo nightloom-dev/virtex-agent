@@ -59,6 +59,14 @@ async fn machine(client: &Client) -> Machine {
     arrived(client.machines().create_oci(&boot.id, Size::default()).net(net).label("app", "redis").wait()).await
 }
 
+fn boot_disk(machine: &Machine) -> virtax::DiskId {
+    let boot = machine.shape.devices.iter().find_map(|device| match device {
+        virtax::Device::Block(block) => Some(block.disk.clone()),
+        virtax::Device::Net(_) => None,
+    });
+    boot.expect("загрузочный диск")
+}
+
 fn address(machine: &Machine) -> String {
     machine.shape.nets().next().and_then(|net| net.address.clone()).expect("у машины есть адрес")
 }
@@ -909,13 +917,10 @@ async fn every_capture_holds_pool_until_the_disk_is_removed() {
         client.point(&point).remove().await.expect("удаление");
     }
     assert_eq!(used().await, held, "слои остаются на диске машины");
-    let boot = running.shape.devices.iter().find_map(|device| match device {
-        virtax::Device::Block(block) => Some(block.disk.clone()),
-        virtax::Device::Net(_) => None,
-    });
+    let boot = boot_disk(&running);
     client.machine(&running.id).stop().await.expect("остановка");
     a_second_later().await;
-    let copy = client.disk(boot.expect("загрузочный диск")).copy().await.expect("копия");
+    let copy = client.disk(boot).copy().await.expect("копия");
     let removed = client.machine(&running.id).remove().await.expect("удаление");
     for disk in removed.left {
         client.disk(&disk).remove().await.expect("диск");
@@ -1051,11 +1056,7 @@ async fn a_copy_of_a_disk_in_use_adds_a_layer_to_it() {
     let (_fake, client) = start().await;
     let used = async || client.pool().await.expect("пул").volumes[0].used;
     let running = machine(&client).await;
-    let boot = running.shape.devices.iter().find_map(|device| match device {
-        virtax::Device::Block(block) => Some(block.disk.clone()),
-        virtax::Device::Net(_) => None,
-    });
-    let boot = boot.expect("загрузочный диск");
+    let boot = boot_disk(&running);
     let copied_and_removed = async || {
         let copy = client.disk(&boot).copy().await.expect("копия");
         client.disk(&copy.id).remove().await.expect("удаление копии");
