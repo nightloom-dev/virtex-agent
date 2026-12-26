@@ -6,15 +6,20 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::lazarus::event::What;
-use contracts::lazarus::{Counters, Event, Missed, State, Unit, Window, WindowKind, failover_step};
+use contracts::lazarus::{
+    Alarm, Counters, Event, Missed, State, StateChanged, Unit, Window, WindowKind, failover_step,
+};
 use tokio::sync::watch;
 
 use crate::fleet::lock;
+use crate::past::Past;
 
 /// Сколько последних событий помнится (ADR-0014).
 const KEPT: usize = 65_536;
 /// Столько событий отдаётся за одно чтение.
 const BATCH: usize = 256;
+/// Почему защита прошлого запуска сразу в `FAILED`.
+const GIVEN_UP: &str = "защиту бросил прошлый запуск контроллера";
 
 #[derive(Default)]
 struct Inner {
@@ -100,16 +105,29 @@ impl Journal {
         lock(&self.inner).opened.get(id).copied()
     }
 
-    /// Помеченная машина видна ещё до подготовки. `false` — журнал её уже знает и остаётся как был.
-    pub(crate) fn expect(&self, id: &str, name: &str, term: u64, standby: &str) -> bool {
+    /// Защита прошлого запуска видна с первого мига, брошенная — сразу в `FAILED`. Событий о её незакрытом окне здесь не
+    /// будет, а закроет его этот запуск.
+    pub(crate) fn expect(&self, past: &Past) {
+        let Past { unit, machine, name, worker, standby, term, window, points, failed, .. } = past;
+        let (machine, name, worker, standby) = (machine.clone(), name.clone(), worker.clone(), standby.clone());
+        let mut shown = Unit { machine, name, worker, standby, term: *term, ..unknown(unit) };
+        shown.set_state(State::Arming);
         let mut inner = lock(&self.inner);
-        if inner.units.contains_key(id) {
-            return false;
+        if let Some(kind) = *window {
+            inner.opened.insert(unit.clone(), kind);
+            shown.window = Some(Window { kind: kind.into(), since_us: now_us(), ..Window::default() });
+            shown.counters.get_or_insert_default().windows = 1;
         }
-        let mut unit = Unit { name: name.to_owned(), term, standby: standby.to_owned(), ..unknown(id) };
-        unit.set_state(State::Arming);
-        inner.units.insert(id.to_owned(), unit);
-        true
+        if let Some(last) = points.last() {
+            (shown.epoch, shown.point) = (last.epoch, last.point.0.clone());
+        }
+        inner.units.insert(unit.clone(), shown);
+        drop(inner);
+        if let Some(words) = failed {
+            self.record(unit, What::Alarm(Alarm { text: words.clone(), raised: true }));
+            let (from, to, why) = (State::Unspecified.into(), State::Failed.into(), GIVEN_UP.to_owned());
+            self.record(unit, What::State(StateChanged { from, to, why }));
+        }
     }
 
     /// Машина подготовлена. Счётчики идут с начала запуска и новую подготовку переживают.
@@ -195,7 +213,7 @@ fn account(unit: &mut Unit, event: &Event) {
 
 #[cfg(test)]
 mod tests {
-    use contracts::lazarus::{Alarm, WindowClosed, WindowOpened};
+    use contracts::lazarus::{WindowClosed, WindowOpened};
 
     use super::*;
 

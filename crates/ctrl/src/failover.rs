@@ -5,19 +5,20 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use contracts::lazarus::WindowKind;
 use virtax::{
     Bytes, Conflict, Device, DiskId, DiskState, Doing, Egress, Error, Machine, Net, Phase, Point, PublicPort, Size,
     Target,
 };
 
-use crate::cloud::{Failure, TERM, Virtax, found};
+use crate::cloud::{Failure, TERM, Virtax, fitting, found, own};
 
 /// Эпоха `E_last` на машине, поднятой из её точки.
 const E_LAST: &str = "lazarus.e_last";
-/// Решение на точке `E_last`: поколение, ради которого её выбрали.
-const DECIDED: &str = "lazarus.failover";
+/// Решение на точке `E_last`: поколение, ради которого её выбрали. С этого же начинаются метки остального [`Decision`].
+pub(crate) const DECIDED: &str = "lazarus.failover";
 /// Из какой точки сделаны копия диска и новая машина: `term` у разных защищаемых машин совпадает.
-const FROM: &str = "lazarus.point";
+pub(crate) const FROM: &str = "lazarus.point";
 /// Номер блока точки у копии его диска.
 const BLOCK: &str = "lazarus.block";
 /// Id защиты на поднятой машине: у неё самой id уже другой.
@@ -30,6 +31,69 @@ const PARKING_NAME: &str = "lazarus-parking";
 /// Поколение, с которым на точке записано решение о failover; `None` — решения нет.
 pub fn decided(labels: &BTreeMap<String, String>) -> Option<u64> {
     labels.get(DECIDED)?.parse().ok()
+}
+
+/// Чем кончился failover, если не своей базовой точкой.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Попытки вышли, защита в `FAILED`: слова тревоги.
+    Failed(String),
+    /// После этого человек снова защитил последнюю поднятую машину такой, какая она есть.
+    Protected,
+}
+
+/// Решение о failover. Кроме точки, на которой оно записано, помнить его некому: старую машину удалят, а порты уведут.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub term: u64,
+    /// Id защиты.
+    pub unit: String,
+    /// Воркер, на котором поднимать, и резервный после подъёма.
+    pub to: String,
+    pub standby: String,
+    /// Незакрытое окно, в котором потеряли машину.
+    pub window: Option<WindowKind>,
+    /// Порты старой машины: по id порта — её карта и номер.
+    pub ports: BTreeMap<String, (String, u16)>,
+    /// `None` — ещё идёт или кончился базовой точкой новой машины.
+    pub end: Option<End>,
+}
+
+impl Decision {
+    /// `None` — решения нет. Метки точки переходят на машину, поднятую из неё человеком, и на точки той машины: чужую
+    /// копию выдаёт id точки.
+    pub fn read(point: &Point) -> Option<Self> {
+        let text = |key: &str| point.labels.get(&format!("{DECIDED}.{key}")).cloned();
+        text("point").filter(|written| *written == point.id.to_string())?;
+        let ports = point.labels.iter().filter_map(|(key, to)| {
+            let id = key.strip_prefix(DECIDED)?.strip_prefix(".port.")?;
+            let (net, port) = to.rsplit_once(':')?;
+            Some((id.to_owned(), (net.to_owned(), port.parse().ok()?)))
+        });
+        Some(Self {
+            term: decided(&point.labels)?,
+            unit: text("unit")?,
+            to: text("to")?,
+            standby: text("standby")?,
+            window: text("window").and_then(|kind| WindowKind::from_str_name(&kind)),
+            ports: ports.collect(),
+            end: text("protected").map(|_| End::Protected).or_else(|| text("failed").map(End::Failed)),
+        })
+    }
+
+    fn labels(&self, point: &str) -> BTreeMap<String, String> {
+        let texts = [("point", point), ("unit", &self.unit), ("to", &self.to), ("standby", &self.standby)];
+        let window = self.window.map(|kind| ("window", kind.as_str_name()));
+        let end = self.end.as_ref().map(|end| match end {
+            End::Failed(words) => ("failed", fitting(words)),
+            End::Protected => ("protected", "again"),
+        });
+        let texts = texts.into_iter().chain(window).chain(end);
+        let texts = texts.map(|(key, text)| (format!("{DECIDED}.{key}"), text.to_owned()));
+        let ports =
+            self.ports.iter().map(|(id, (net, port))| (format!("{DECIDED}.port.{id}"), format!("{net}:{port}")));
+        [(DECIDED.to_owned(), self.term.to_string())].into_iter().chain(texts).chain(ports).collect()
+    }
 }
 
 /// Как поднимать машину из точки.
@@ -45,8 +109,11 @@ pub struct Raise<'a> {
 
 #[tonic::async_trait]
 pub trait Failover: Send + Sync {
-    /// Пишет на точку `E_last` метку решения. Решение с большим `term` назад не переписывается.
-    async fn decide(&self, point: &str, term: u64) -> Result<(), Failure>;
+    /// Пишет решение на точку `E_last` одним вызовом, поверх прежнего. Решение с большим `term` и кончившееся не
+    /// переписываются.
+    async fn decide(&self, point: &str, decision: &Decision) -> Result<(), Failure>;
+    /// Дописывает к решению этого поколения, чем оно кончилось. Нет точки или решения — писать не о чем, успех.
+    async fn end(&self, point: &str, term: u64, end: End) -> Result<(), Failure>;
     /// Поколение решения, записанного на точке; нет точки или решения — `None`.
     async fn decision(&self, point: &str) -> Result<Option<u64>, Failure>;
     /// Просит остановить машину силой и не ждёт: на мёртвом воркере фаза так и останется `running`.
@@ -80,21 +147,23 @@ pub trait Failover: Send + Sync {
 
 #[tonic::async_trait]
 impl Failover for Virtax {
-    async fn decide(&self, point: &str, term: u64) -> Result<(), Failure> {
+    async fn decide(&self, point: &str, decision: &Decision) -> Result<(), Failure> {
+        let _turn = self.turn(point).await;
         let now = self.client.point(point).get().await?;
-        match decided(&now.labels) {
-            Some(written) if written == term => return Ok(()),
-            Some(written) if written > term => {
-                return Err(Failure::Refused(format!("на точке {point} уже решение поколения {written}")));
-            }
-            _ => {}
+        if let Some(written) = decided(&now.labels).filter(|written| *written > decision.term) {
+            return Err(Failure::Refused(format!("на точке {point} уже решение поколения {written}")));
         }
-        // Заданные метки заменяют прежние целиком.
-        let mut labels = now.labels;
-        labels.insert(DECIDED.to_owned(), term.to_string());
-        let update = self.client.point(point).update();
-        labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await?;
-        Ok(())
+        if Decision::read(&now).is_some_and(|written| written.term == decision.term && written.end.is_some()) {
+            return Ok(());
+        }
+        Ok(self.write(&now, decision).await?)
+    }
+
+    async fn end(&self, point: &str, term: u64, end: End) -> Result<(), Failure> {
+        let _turn = self.turn(point).await;
+        let Some(now) = found(self.client.point(point).get().await)? else { return Ok(()) };
+        let Some(decision) = Decision::read(&now).filter(|decision| decision.term == term) else { return Ok(()) };
+        found(self.write(&now, &Decision { end: Some(end), ..decision }).await).map(drop)
     }
 
     async fn decision(&self, point: &str) -> Result<Option<u64>, Failure> {
@@ -197,9 +266,9 @@ impl Failover for Virtax {
                 }
             };
         }
-        // Заданные метки заменяют унаследованные целиком. Решение остаётся на точке: снимки новой машины его не несут.
+        // Заданные метки заменяют унаследованные целиком. Решение остаётся на точке.
         let mut labels = kept.labels;
-        labels.remove(DECIDED);
+        labels.retain(|key, _| !own(key));
         let ours = [(TERM, term.to_string()), (E_LAST, e_last.to_string()), (FROM, point.to_owned())];
         labels.extend(ours.map(|(key, value)| (key.to_owned(), value)));
         labels.extend(marks.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())));
@@ -290,6 +359,20 @@ impl Failover for Virtax {
 }
 
 impl Virtax {
+    /// Решение на точке вместо прежнего.
+    async fn write(&self, now: &Point, decision: &Decision) -> Result<(), Error> {
+        // Заданные метки заменяют прежние целиком.
+        let mut labels = now.labels.clone();
+        labels.retain(|key, _| !key.starts_with(DECIDED));
+        labels.extend(decision.labels(now.id.as_ref()));
+        if labels == now.labels {
+            return Ok(());
+        }
+        let update = self.client.point(&now.id).update();
+        labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await?;
+        Ok(())
+    }
+
     /// Ждёт, пока диск станет готов.
     async fn usable(&self, disk: &DiskId) -> Result<(), Failure> {
         match self.client.disk(disk).ready().await?.state {

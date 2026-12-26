@@ -312,12 +312,12 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     assert_eq!((again.machine.as_str(), again.standby.as_str()), (id.as_str(), "worker-1"));
     outputs.push(second.kill());
 
-    // Помеченная машина, которую не защитить, видна с причиной.
+    // Машина умерла, пока контроллера не было: новый запуск поднимает её сам.
     client.machine(id.as_str()).stop().force().wait().await.expect("остановка");
     let mut third = ctrl(&good);
     let channel = connect(&third, &ca).await;
-    let failed = unit(&channel, &third, |unit| unit.state() == State::Failed && !unit.alarm.is_empty()).await;
-    assert!(failed.alarm.contains("машина не работает"), "{failed:?}");
+    let raised = unit(&channel, &third, |unit| unit.state() == State::Protected && unit.term == 2).await;
+    assert!(raised.unit == id && raised.machine != id, "{raised:?}");
 
     // SIGTERM посреди работы: хост открыл поток и не отвечает, так что вызовы агента у восьми машин висят.
     let (_silent, said) = mpsc::channel(1);

@@ -84,6 +84,15 @@ struct Kept {
     depth: u32,
 }
 
+/// Готовая точка прошлого запуска контроллера. Подтвердил ли он её, неизвестно.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub epoch: u64,
+    pub point: PointId,
+    /// `boot_id` из ответа на `Seal` этой эпохи.
+    pub boot_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PointId(pub String);
 
@@ -150,6 +159,8 @@ pub enum Action {
         epoch: u64,
         point: PointId,
     },
+    /// Записать в кластер, что защита брошена: `FAILED` переживает контроллер.
+    GiveUp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,9 +235,12 @@ pub enum Event {
     },
     /// Поднятая машина остановилась, не дождавшись ответа агента.
     RestoredLost,
+    /// [`Action::GiveUp`] выполнено.
+    GivenUp,
 }
 
 /// `Ready.late` — срок вышел, а почему, ещё не знаем. `Probe` — окно открыто, но, пока машина не ответит, точки целы.
+/// `GiveUp.shown` — состояние, в котором машину потеряли: `FAILED` видно, только когда он записан.
 #[derive(Debug)]
 enum Step {
     Prepare,
@@ -242,6 +256,7 @@ enum Step {
     Release { epoch: u64, previous: Option<PointId> },
     Fence,
     Restore,
+    GiveUp { shown: State },
 }
 
 #[derive(Debug)]
@@ -257,6 +272,14 @@ pub struct Machine {
     run: String,
     base: Option<Kept>,
     last: Option<Kept>,
+    /// `base` снял прошлый запуск контроллера: первая же подтверждённая точка её сменит.
+    inherited: bool,
+    /// Готовые точки прошлого запуска старше `last`, пока `last` не подтверждена.
+    older: Vec<Left>,
+    /// Не тот `boot_id`, что назвала прошлая поднятая машина.
+    wrong: Option<String>,
+    /// Номер, выше которого начинать эпохи и поднятой машине.
+    taken: u64,
     compaction: Option<Compaction>,
     /// Слоёв памяти у машины, по подтверждённым точкам: virtax глубину не говорит, а failover её не обнуляет.
     depth: u32,
@@ -296,6 +319,10 @@ impl Machine {
             run: String::new(),
             base: None,
             last: None,
+            inherited: false,
+            older: Vec::new(),
+            wrong: None,
+            taken: 0,
             compaction: None,
             depth: 0,
             chain: 0,
@@ -314,21 +341,48 @@ impl Machine {
         }
     }
 
-    /// Что стало известно при подготовке, до [`Event::Prepared`]: поколение машины и номер, выше которого начинать эпохи, —
-    /// прошлый запуск контроллера мог оставить точки и запечатанные агентом эпохи (ADR-0016).
+    /// Машина, которую защищал прошлый запуск контроллера: её готовые точки от старых к новым, загрузка, которую он
+    /// защищал, и окно, которого он не закрыл. Последняя точка — `E_last`; подтвердит её тот же `boot_id` в
+    /// [`Event::Prepared`]. Точек нет — другой `boot_id` значит, что машина потеряна.
+    pub fn inherit(
+        settings: Settings,
+        term: u64,
+        left: Vec<Left>,
+        boot_id: Option<String>,
+        window: Option<Kind>,
+    ) -> Self {
+        let mut machine = Self { older: left, boot_id, ..Self::new(settings, term) };
+        machine.compaction = window.map(|kind| Compaction { kind, reason: Reason::Epochs });
+        machine.inherited = machine.fall_back();
+        if window != Some(Kind::Full) {
+            machine.base.clone_from(&machine.last);
+        }
+        machine
+    }
+
+    /// Прошлый запуск не довёл failover этого поколения; `fenced` — старой машины уже нет, `lost` — сколько новых подряд
+    /// он потерял до неё.
+    pub fn fail_over(&mut self, fenced: bool, lost: u32) {
+        (self.raised, self.lost) = (true, lost);
+        self.step = if fenced { Step::Restore } else { Step::Fence };
+    }
+
+    /// Что стало известно до [`Event::Prepared`] или [`Event::Restored`]: поколение машины и номер, выше которого начинать
+    /// эпохи, — прошлый запуск контроллера мог оставить точки и запечатанные агентом эпохи (ADR-0016).
     pub fn resume(&mut self, term: u64, epoch: u64) {
         self.term = term;
-        self.epoch = epoch;
+        (self.epoch, self.taken) = (epoch, epoch);
     }
 
     pub fn state(&self) -> State {
         match self.step {
             _ if self.failed => State::Failed,
+            Step::GiveUp { shown } => shown,
             Step::Fence => State::Fencing,
             Step::Restore => State::Restoring,
             _ if self.compaction.is_some() && self.silent.is_some() => State::Suspect,
             _ if self.compaction.is_some() => State::Compacting,
-            _ if self.base.is_none() => State::Arming,
+            _ if self.base.is_none() || self.inherited => State::Arming,
             _ if self.silent.is_some() => State::Suspect,
             _ => State::Protected,
         }
@@ -342,6 +396,11 @@ impl Machine {
     /// `PROTECTED`, и ни эпоха, ни окно не идут.
     pub fn resting(&self) -> bool {
         matches!(self.step, Step::Idle) && self.state() == State::Protected
+    }
+
+    /// Защита брошена, но это ещё не записано.
+    pub fn giving_up(&self) -> bool {
+        matches!(self.step, Step::GiveUp { .. }) && !self.failed
     }
 
     /// Поколение: растёт с каждым решением о failover.
@@ -358,6 +417,11 @@ impl Machine {
     /// E_last: последняя готовая и подтверждённая эпоха и её точка.
     pub fn e_last(&self) -> Option<(u64, &PointId)> {
         self.last.as_ref().map(|kept| (kept.epoch, &kept.point))
+    }
+
+    /// Загрузка машины: сейчас, а до подготовки и во время failover — та, что в `E_last`.
+    pub fn boot_id(&self) -> Option<&String> {
+        self.boot_id.as_ref()
     }
 
     /// Эпоха базовой точки: к ней откатит отказ, когда окно удалит остальные.
@@ -412,11 +476,16 @@ impl Machine {
 
     /// `now` — монотонное время от любой точки отсчёта.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
-        let failing = matches!(self.step, Step::Fence | Step::Restore);
-        // О старой машине во время failover слушать нечего: только сроки и ответы на свои действия.
+        let failing = matches!(self.step, Step::Fence | Step::Restore | Step::GiveUp { .. });
+        // О потерянной машине слушать нечего: только сроки и ответы на свои действия.
         let own = matches!(
             event,
-            Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. } | Event::RestoredLost
+            Event::Tick
+                | Event::Failed(_)
+                | Event::Fenced
+                | Event::Restored { .. }
+                | Event::RestoredLost
+                | Event::GivenUp
         );
         if self.failed || failing && !own {
             return Vec::new();
@@ -424,7 +493,12 @@ impl Machine {
         match event {
             Event::Tick => return self.tick(now),
             Event::Prepared { boot_id } if matches!(self.step, Step::Prepare) => {
+                // Перезагрузилась, пока контроллера не было.
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
                 self.boot_id = Some(boot_id);
+                self.older.clear();
                 return self.seal();
             }
             Event::Rejected if matches!(self.step, Step::Prepare) => self.failed = true,
@@ -445,7 +519,7 @@ impl Machine {
                 if matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
                     self.run = run;
                     // Базовая точка нужна и при пустой очереди; пустая эпоха в цикле закрывается без снимка.
-                    return if held == 0 && self.base.is_some() && self.compaction.is_none() {
+                    return if held == 0 && self.base.is_some() && !self.inherited && self.compaction.is_none() {
                         self.next_epoch(now)
                     } else {
                         self.go(Step::Capture { epoch })
@@ -566,19 +640,22 @@ impl Machine {
             Event::NodeDead => return self.lose_machine(),
             Event::Fenced if matches!(self.step, Step::Fence) => return self.go(Step::Restore),
             Event::Restored { boot_id } if matches!(self.step, Step::Restore) => {
-                if let Some(lost) = self.rebooted(&boot_id) {
-                    return lost;
+                if self.boot_id.as_ref() != Some(&boot_id) {
+                    self.doubt(boot_id);
+                    return self.lose_machine();
                 }
                 // Новой базовой точки ещё нет, а `last` — прежняя E_last: новый отказ снова поднимет из неё (A-21). Поэтому
                 // кончилось и окно, в котором машину потеряли.
-                (self.base, self.compaction) = (None, None);
+                (self.base, self.compaction, self.inherited) = (None, None, false);
+                self.older.clear();
                 if let Some(kept) = &self.last {
-                    (self.epoch, self.depth) = (kept.epoch, kept.depth);
+                    (self.epoch, self.depth) = (kept.epoch.max(self.taken), kept.depth);
                 }
                 return self.seal();
             }
             Event::RestoredLost if matches!(self.step, Step::Restore) => return self.lose_machine(),
-            Event::Fenced | Event::Restored { .. } | Event::RestoredLost => {}
+            Event::GivenUp if self.giving_up() => self.failed = true,
+            Event::Fenced | Event::Restored { .. } | Event::RestoredLost | Event::GivenUp => {}
             Event::Prepared { .. } | Event::Rejected | Event::Explained { .. } => {}
         }
         Vec::new()
@@ -599,18 +676,33 @@ impl Machine {
         rebooted.then(|| self.lose_machine())
     }
 
+    /// Поднятая машина назвала не тот `boot_id`. Другой каждый раз — она перезагружалась сама. Дважды один и тот же — он в
+    /// памяти точки: машина перезагрузилась между `Seal` и снимком. Подтвердить такую точку не могли, и эпоху её никто не
+    /// выпускал: поднимаем из предыдущей готовой.
+    fn doubt(&mut self, boot_id: String) {
+        if self.wrong.as_ref() != Some(&boot_id) || !self.fall_back() {
+            self.wrong = Some(boot_id);
+        }
+    }
+
+    /// `E_last` — последняя из готовых точек прошлого запуска, что ещё не пробовали.
+    fn fall_back(&mut self) -> bool {
+        let Some(Left { epoch, point, boot_id }) = self.older.pop() else { return false };
+        (self.last, self.boot_id) = (Some(Kept { epoch, point, depth: 0 }), Some(boot_id));
+        true
+    }
+
     /// Памяти машины больше нет. Поднимать есть из чего — FENCING с новым поколением; нет готовой точки — FAILED:
     /// FENCING удалил бы единственную машину. FAILED и когда вышли попытки: эту машину, её диски и E_last не трогаем.
     fn lose_machine(&mut self) -> Vec<Action> {
+        let shown = self.state();
         if self.last.is_none() {
-            self.failed = true;
-            return Vec::new();
+            return self.go(Step::GiveUp { shown });
         }
         if self.raised {
             self.lost += 1;
             if self.lost >= self.settings.attempts {
-                self.failed = true;
-                return Vec::new();
+                return self.go(Step::GiveUp { shown });
             }
         }
         self.raised = true;
@@ -626,6 +718,9 @@ impl Machine {
         (self.stuck, self.lost, self.raised) = (0, 0, false);
         let kept = Kept { epoch, point, depth: self.depth };
         let closing = self.compaction.take();
+        if std::mem::take(&mut self.inherited) && closing.is_none() {
+            self.base = None;
+        }
         let mut actions = Vec::new();
         if let Some(window) = closing {
             self.generations = if window.kind == Kind::Full { 0 } else { self.generations + 1 };
@@ -713,6 +808,7 @@ impl Machine {
     fn call(&self) -> Option<Action> {
         let term = self.term;
         match self.step {
+            Step::GiveUp { .. } => Some(Action::GiveUp),
             _ if self.silent.is_some() && self.compaction.is_some() => None,
             Step::Ready { ref point, late: true, .. } => Some(Action::Explain { point: point.clone() }),
             Step::Probe { upto } => Some(Action::Probe { upto }),
