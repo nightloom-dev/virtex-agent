@@ -25,14 +25,26 @@ fi
 "$installer" up "$ROOT/cluster.toml" --state "$STATE" ${dry:+"$dry"}
 [[ -z $dry ]] || exit 0
 
-# Обход зависшего Raft нужен и без сервисов lazarus, поэтому ставится в обоих режимах.
-# shellcheck disable=SC2016
-remote='set -eu
-d=$(mktemp -d); trap "rm -rf $d" EXIT
-tar -x -C "$d"
-sudo install -m 0755 "$d/raft-watch.sh" /usr/local/bin/lazarus-raft-watch
-sudo install -m 0644 "$d/lazarus-raft-watch.service" /etc/systemd/system/
+# put_service УЗЕЛ ИМЯ КОМАНДА — deploy/ИМЯ.sh и deploy/lazarus-ИМЯ.service на узел; КОМАНДА запускает службу.
+put_service() {
+    local remote="set -eu
+d=\$(mktemp -d); trap \"rm -rf \$d\" EXIT
+tar -x -C \"\$d\"
+sudo install -m 0755 \"\$d/$2.sh\" /usr/local/bin/lazarus-$2
+sudo install -m 0644 \"\$d/lazarus-$2.service\" /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable lazarus-raft-watch
+$3"
+    tar -c -C "$ROOT/deploy" "$2.sh" "lazarus-$2.service" | ssh_node "$1" "$remote"
+}
+
+# Обход зависшего Raft нужен и без сервисов lazarus, поэтому ставится в обоих режимах.
+put_service control raft-watch 'sudo systemctl enable lazarus-raft-watch
 sudo systemctl restart lazarus-raft-watch'
-tar -c -C "$ROOT/deploy" raft-watch.sh lazarus-raft-watch.service | ssh_node control "$remote"
+
+# Локальные копии слоёв после потери питания (ADR-0024). На одном сервере вместе с воркером теряет питание и пул — это
+# не лечится. Без restart: вместе со службой остановился бы и virtax-storage.
+if [[ $LAZARUS_LAYOUT == cluster ]]; then
+    for node in $(workers); do
+        put_service "$node" layers 'sudo systemctl enable --now lazarus-layers'
+    done
+fi
