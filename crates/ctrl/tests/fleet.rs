@@ -2768,7 +2768,9 @@ async fn first_stream_of_a_worker_ends_the_suspicion_raised_by_the_polls() {
 
 #[tokio::test]
 async fn poll_that_fails_after_the_stream_is_back_does_not_suspect() {
-    let mut rig = rig(settings()).await;
+    // Опросы редкие: третий кончается сроком раньше следующего шага, и о вернувшемся потоке знает только он сам.
+    let settings = Settings { poll: Duration::from_secs(2), ..settings() };
+    let mut rig = rig(settings).await;
     let machine = rig.machine().await;
     rig.protected(&machine).await;
     // Два опроса без ответа, третий висит до срока.
@@ -2776,7 +2778,7 @@ async fn poll_that_fails_after_the_stream_is_back_does_not_suspect() {
     rig.cloud.agent.mute.store(true, Ordering::SeqCst);
     asked_more(&rig, 3).await;
     let _host = rig.host(0).await;
-    tokio::time::sleep(settings().agent_timeout + Duration::from_millis(500)).await;
+    tokio::time::sleep(settings.agent_timeout + Duration::from_millis(500)).await;
     let suspected = rig
         .fleet
         .journal()
@@ -2802,7 +2804,8 @@ async fn answer_to_the_door_question_after_the_epoch_is_over_is_not_news() {
     rig.released(&machine).await;
     assert!(asked.elapsed() < lag, "эпоха кончилась раньше ответа");
     tokio::time::sleep_until(asked + lag + Duration::from_millis(500)).await;
-    assert_eq!(rig.raised("Door молчит"), 0, "{:?}", rig.alarms());
+    // Тревога висела бы до следующего `Dirty`.
+    assert_eq!(rig.unit().alarm, "");
 }
 
 #[tokio::test]
