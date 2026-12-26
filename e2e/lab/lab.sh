@@ -243,7 +243,7 @@ set -e
 modprobe nvmet; modprobe nvmet-tcp
 sub=/sys/kernel/config/nvmet/subsystems/$NQN; port=/sys/kernel/config/nvmet/ports/1
 [ ! -d \$sub ] || exit 0
-mkdir -p /var/lib/lazarus-lab; [ -f /var/lib/lazarus-lab/pool.img ] || truncate -s 400G /var/lib/lazarus-lab/pool.img
+mkdir -p /var/lib/lazarus-lab; [ -f /var/lib/lazarus-lab/pool.img ] || truncate -s 2T /var/lib/lazarus-lab/pool.img
 mkdir \$sub; echo 1 >\$sub/attr_allow_any_host; mkdir \$sub/namespaces/1
 echo -n $NGUID >\$sub/namespaces/1/device_nguid
 echo -n /var/lib/lazarus-lab/pool.img >\$sub/namespaces/1/device_path
@@ -312,7 +312,7 @@ cmd_env() {
     dns=$(dns)
     printf 'export LAZARUS_OUTSIDE_IF=lan0 LAZARUS_DNS=%s\n' "$dns"
     if [[ $(layout) == single ]]; then
-        printf 'export LAZARUS_PUBLIC_ADDRESS=%s LAZARUS_POOL_SIZE=300GiB LAZARUS_FAULT_NODES=control\n' "$(at control)"
+        printf 'export LAZARUS_PUBLIC_ADDRESS=%s LAZARUS_POOL_SIZE=2TiB LAZARUS_FAULT_NODES=control\n' "$(at control)"
     else
         printf 'export LAZARUS_INGRESS_AT=%s LAZARUS_INGRESS_IF=lan0 LAZARUS_PUBLIC_ADDRESS=%s\n' "$NET.11" "$NET.100"
         printf 'export LAZARUS_WORKER1_HOST_ID=%s LAZARUS_WORKER2_HOST_ID=%s\n' \

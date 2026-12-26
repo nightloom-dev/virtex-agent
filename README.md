@@ -8,8 +8,8 @@ On its own, virtax takes the machines of a dead worker down until that worker co
 Lazarus adds Remus-style fault tolerance from the outside, through the public API. virtax itself is not patched.
 
 > **Status: work in progress, no measurements yet.** Nothing here has run on a virtax cluster with KVM. The table below
-> says what was checked and where. Every number in this file is either a goal or a figure published by the virtax team,
-> and is labelled as such.
+> says what was checked and where. No number in this file is a measured result: they are goals, limits of the design,
+> figures published by the virtax team, or counts from an emulated cluster, and each is labelled as such.
 
 ## What was checked, and where
 
@@ -17,8 +17,8 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | --- | --- | --- |
 | The guest agent holds packets, releases them by epoch and survives a restart | a real Linux kernel, in a network namespace; an emulated virtax cluster | latency |
 | Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready, also when the agent is killed or its queue overflows. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
-| The controller moves a machine to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed. In one rehearsal `vim` over SSH went on through five such failures in a row | the same emulated cluster, with our agent. The stopped machine for the ports was prepared by hand, and after the fifth failure a person removed a point: compaction windows were not written yet | recovery time |
-| Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. One full compaction was among them | the same emulated cluster | how long a window lasts and what share of time is protected. During one window the emulator crashed the worker's kernel (a data race in QEMU itself); the machine came back from the base point of that window, as designed |
+| The controller moves a machine to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed. In one run a machine went through five worker reboots in a row with no manual step: every acknowledged Redis write was there, and all Redis and SSH connections stayed open. A worker that was cut off for nine minutes sent nothing from the old machine after it came back | the same emulated cluster, with our agent | recovery time. In another run a failure fell into a full compaction, and the machine was lost ([limits](#limits)) |
+| Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. The longest run went through 17 generations in a row, one of them with a full compaction, and virtax refused no capture | the same emulated cluster | how long a window lasts and what share of time is protected. In an earlier run the emulator crashed the worker's kernel (a data race in QEMU itself); the machine came back from the base point of that window, as designed |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -105,8 +105,10 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
    `just virtax-secrets`, `just ctrl` and `just install full`: the last one adds the two services to the cluster. It
    restarts the control node and drains the workers, so do it before the demo, not during it.
 
-`just bench` runs the whole failure series and its control run without Lazarus. `just demo` and `just chaos` are not
-written yet.
+`just bench` runs the whole series: worker failures under a Redis, Postgres and SSH load, then the same failures without
+Lazarus, then a report by the verifier. Start small: `just bench --failures 6 --per-machine 3`. So far it has run
+once from start to end, with three failures, in an emulated cluster: a rehearsal, not a result. `just demo` and
+`just chaos` are not written yet.
 
 ### Settings on the client
 
@@ -146,7 +148,9 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 ## Limits
 
 - **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
-  dies inside a full compaction (one window in twelve), the whole memory of the machine is lost.
+  dies inside a full compaction (one window in twelve, and often the first one after a failover), no point is left and
+  the machine is lost: Lazarus reports `FAILED`, and you start a new machine and protect it again. It happened once in the
+  emulated cluster. The report counts such machines next to the lost writes.
 - **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits
   for several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
 - **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
@@ -161,10 +165,10 @@ Results will go to `results/`, one file per run, with the hardware and the exact
   second. Seen in an emulated cluster. The monotonic clock is not touched: measure intervals with it.
 - **One controller and one ingress node.** Losing either is not survived in this version.
 - **Every epoch makes the disk's chain one layer longer**, and virtax 0.1.18 has no way to shorten it. virtax counts at
-  least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. An empty layer takes almost no real
-  disk, so declare the pool larger than the disk. A longer chain also makes each epoch slower: in an emulated cluster a
-  point took twice as long to become ready at 1,200 layers. A planned move to a short disk is designed (ADR-0023) and not
-  written yet.
+  least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. The real disk takes far less: about
+  1 MiB an epoch plus, at most, the memory changed in it, so declare the pool larger than the disk. A longer chain also
+  makes each epoch slower: in an emulated cluster a point took twice as long to become ready at 1,200 layers. A planned
+  move to a short disk is designed (ADR-0023) and not written yet.
 - **Root inside the machine is trusted.** It can remove the rule that holds the packets.
 
 ## In this repository

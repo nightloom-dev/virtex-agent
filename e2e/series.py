@@ -62,9 +62,10 @@ def losses(series, control, failures, each):
         same = there and set(there) <= set(header[key])
         r.need(same, f"контрольный прогон с другого стенда, {key}: {'; '.join(there) or 'не названо'}")
 
-    # Отказ, после которого failover не было, ничего не проверил.
+    # Отказ, после которого failover не было, ничего не проверил. Попавший в полное окно теряет машину: он в нужное
+    # число тоже не входит, но серию не портит (SPEC §4.4, A-48).
     real = [f["kind"] for f in series["faults"] if f["failover"] is not None]
-    idle = len(series["faults"]) - len(real)
+    idle = sum(f["failover"] is None and not f["lost"] for f in series["faults"])
     r.say("отказов с failover", len(real))
     r.need(len(real) >= failures, f"отказов {len(real)}, а нужно не меньше {failures}")
     r.need(not idle, f"отказов без failover: {idle}")
@@ -78,6 +79,7 @@ def losses(series, control, failures, each):
     lost = series["losses"]
     r.say("потеряно подтверждённых записей вне окон", f"{lost['outside']}, из них неясных {lost['unclear']}")
     r.say("потеряно внутри окон, отдельно", lost["in_window"])
+    r.say("машин потеряно в полном окне, отдельно", series["lost_machines"])
     r.need(not lost["outside"], f"потеряно вне окон: {lost['outside']}")
     broken = [v for v in series["violations"] if not v["in_window"]]
     r.say("нарушений линеаризуемости вне окон", len(broken))
