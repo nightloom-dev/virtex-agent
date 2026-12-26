@@ -16,12 +16,32 @@ base() { exec "$(dirname "$0")/vx-base" "$@"; }
 tick() { echo $(($(cat "$STUB/clock") + $1)) >"$STUB/clock"; }
 refuse() { echo "error: $2" >&2; exit "$1"; }
 log() { echo "$*" >>"$STUB/log"; }
+# Подписка открыта: всё, что записано после этого, до скрипта дойдёт.
+subscribed() { until [[ -e $STUB/events-pid ]]; do /bin/sleep 0.01; done; }
+# Воркер, который после перезапуска virtax-control числится dead (systemctl ниже).
+lost() {
+    [[ -e $STUB/slow ]] || return
+    read -r from to <"$STUB/slow"
+    (($(<"$STUB/clock") >= from && $(<"$STUB/clock") < to))
+}
+# STUB_DYING — команда, которую кластер отклонит из-за смерти воркера раньше, чем скажет о ней.
+if [[ ${STUB_DYING:-} == "$what" && ! -e $STUB/dying ]]; then
+    subscribed
+    touch "$STUB/dying"
+    cp "$STUB/clock" "$STUB/dead-at"
+    refuse 4 "the machine's worker is dead"
+fi
 case $what in
     "cluster events")
         touch "$STUB/cluster-events"
+        from=$(stat -c %s "$STUB/cluster-events")
         echo $$ >"$STUB/events-pid"
         [[ -z ${STUB_EVENTS_DIE:-} ]] || refuse 7 "поток событий закрыт"
-        exec tail -n 0 -f "$STUB/cluster-events" ;;
+        exec tail -c +$((from + 1)) -f "$STUB/cluster-events" ;;
+    "node list")
+        lost || base "$@"
+        base "$@" | jq '(.members[] | select(.name == "worker-1")).health = "dead"' ;;
+    "machine capture") ! lost || refuse 4 "the machine's worker is dead"; base "$@" ;;
     "machine exec")
         log "$@"
         case ${*: -1} in
@@ -34,7 +54,9 @@ case $what in
         log "$@"
         case $5 in
             */Seal) [[ ! -e $STUB/promoted ]] || tick "${STUB_SEAL_MS:-5000}"; printf '\x08\x01\x12\x01b\x1a\x01r' ;;
-            */Status) [[ ! -e $STUB/from-point ]] || tick 60; printf '\x32\x01b' ;;
+            */Status)
+                [[ ! -e $STUB/from-point ]] || { tick 60; boot=${STUB_BOOT:-}; }
+                printf '\x32\x01%s' "${boot:-b}" ;;
             */Release) ;;
             */Promote)
                 [[ -z ${STUB_REFUSE_PROMOTE:-} ]] || refuse 4 "эпоха не запечатана"
@@ -62,9 +84,11 @@ case $what in
         value=$(sed -n 's/^dead_after *= *\([0-9]*\).*/\1/p' "$STUB/control.toml")
         [[ " ${STUB_FALSE:-} " != *" $value "* || -e $STUB/false-$value ]] || {
             touch "$STUB/false-$value"
+            subscribed
             echo '{"at":1,"node":"worker-0","to":"dead","what":"node-health"}' >>"$STUB/cluster-events"
             /bin/sleep 0.3
         }
+        [[ -z ${STUB_EVENTS_CUT:-} ]] || { subscribed; kill "$(<"$STUB/events-pid")" 2>/dev/null || true; }
         base "$@" ;;
     *) base "$@" ;;
 esac
@@ -107,9 +131,16 @@ STUB_SSH
 mkdir "$copy/stub/control"
 cat >"$copy/stub/control/systemctl" <<'STUB_SYSTEMCTL'
 #!/bin/sh
-# STUB_RESTART_FAIL — не поднимается: always или once.
+# STUB_RESTART_FAIL — не поднимается: always или once. STUB_SLOW — worker-1 не успел переподключиться: сразу alive, через
+# dead_after — dead, ещё через столько секунд снова alive.
 [ "$*" = "restart virtax-control" ] || exit 2
-sed -n 's/^dead_after *= *\([0-9]*\).*/restart \1/p' "$STUB/control.toml" >>"$STUB/log"
+value=$(sed -n 's/^dead_after *= *\([0-9]*\).*/\1/p' "$STUB/control.toml")
+echo "restart $value" >>"$STUB/log"
+if [ -n "${STUB_SLOW:-}" ]; then
+    dead=$(($(cat "$STUB/clock") + value * 1000))
+    echo "$dead" >"$STUB/dead-at"
+    echo "$dead $((dead + STUB_SLOW * 1000))" >"$STUB/slow"
+fi
 case ${STUB_RESTART_FAIL:-} in
     always) exit 1 ;;
     once) [ -e "$STUB/restart-failed" ] || { : >"$STUB/restart-failed"; exit 1; } ;;
@@ -138,7 +169,7 @@ cat >"$copy/stub/lazarus-bench" <<'STUB_BENCH'
 # Нагрузка: три клиента отвечают до отказа и, если их не трогать, после Promote. STUB_CLOSE, STUB_QUIET, STUB_STALE —
 # «нагрузка:клиент»: оборван, молчит, получил после Promote ответ на старый запрос и молчит. Молчащего, как lazarus-bench,
 # ждёт --verify-s настоящих секунд, ssh — дважды: ещё чтение файла vim. STUB_LOSS, STUB_UNREAD — нагрузка с потерей и с
-# непрочитанным; STUB_SAME — same у ssh.
+# непрочитанным; STUB_SAME — same у ssh; STUB_EARLY — нагрузка, у которой соединение оборвано ещё до отказа.
 kind=$1
 shift
 if [[ $kind == check ]]; then
@@ -159,8 +190,13 @@ record() { # КЛИЕНТ ПОСЛАН_МС ОТВЕТ_МС
     printf '{"client":%s,"conn":1,"op":"write","value":"v","key":"k","call_us":%s000,"return_us":%s000,"outcome":"ok"}\n' \
         "$1" "$2" "$3" >>"$history"
 }
+broken() { # КЛИЕНТ
+    echo "{\"client\":$1,\"conn\":1,\"op\":\"closed\",\"value\":\"Connection reset by peer\",\"key\":\"\",\
+\"call_us\":1,\"return_us\":1,\"outcome\":\"ok\"}" >>"$history"
+}
 : >"$history"
 for c in 1 2 3; do record "$c" "$(<"$STUB/clock")" "$(<"$STUB/clock")"; done
+[[ ${STUB_EARLY:-} != "$kind" ]] || broken 1
 finish() {
     local c closed sum=() group=(plain capped no-keepalive) unread=0 same=''
     [[ $kind != ssh ]] || group=(plain plain no-keepalive) same=",\"same\":${STUB_SAME:-true}"
@@ -173,8 +209,7 @@ finish() {
         closed=null
         if [[ ${STUB_CLOSE:-} == "$kind:$c" ]]; then
             closed='{"at_us":1,"why":"Connection reset by peer"}'
-            echo "{\"client\":$c,\"conn\":1,\"op\":\"closed\",\"value\":\"Connection reset by peer\",\"key\":\"\",\
-\"call_us\":1,\"return_us\":1,\"outcome\":\"ok\"}" >>"$history"
+            broken "$c"
         elif [[ ${STUB_STALE:-} == "$kind:$c" && -e $STUB/promoted ]]; then
             record "$c" "$started" $(($(<"$STUB/promoted") + 1500))
         elif [[ ${STUB_QUIET:-} != "$kind:$c" && -e $STUB/promoted ]]; then
@@ -286,6 +321,27 @@ no_events() {
     [[ $report != *A-25* ]] || fail "обрыв потока назван ранним возвращением"
     all_removed
 }
+# before_fault ПРИЧИНА — прервано до отказа, вывода о соединениях нет.
+before_fault() {
+    ((code != 0)) || fail "$name: прогон успешен"
+    has "$1"
+    has "$alive**не доказано**"
+    [[ $log != *reboot* ]] || fail "$name: отказ всё равно устроен"
+    all_removed
+}
+closed_early() { before_fault "соединение оборвалось ещё до отказа"; }
+not_ready() {
+    before_fault "точка эпохи "
+    has " не готова ("
+    [[ ${log##*machine capture} != *Guard/Release* ]] || fail "$name: выпущено без точки"
+}
+other_boot() {
+    ((code != 0)) || fail "$name: прогон успешен"
+    has "машина из точки загрузилась заново: boot_id другой"
+    has "$alive**не доказано**"
+    [[ $log != *Guard/Promote* ]] || fail "$name: Promote машине с другим boot_id"
+    all_removed
+}
 loss() { ok; has "$alive**нет** — попытка 1: история redis-1: нарушений 1, первое — {\"kind\":\"LostWrite\""; }
 bare_closed() {
     ok
@@ -329,6 +385,38 @@ second() {
     grep -qx 'secret = "ключ кластера"' "$copy/state/control.toml" || fail "control.toml испорчен"
     [[ $report != *"ключ кластера"* ]] || fail "control.toml в файле результата"
     grep -qx 'dead_after=12' "$copy/state/control.toml" || fail "строка не та: $(<"$copy/state/control.toml")"
+    all_removed
+}
+# settled — воркер, не успевший за перезапуском, снова alive раньше замера: смерть не ложная.
+settled() {
+    ok
+    has "$deaths**3 с**"
+    toml_is 12
+    all_removed
+}
+not_back() {
+    ((code != 0)) || fail "$name: прогон успешен"
+    # И с новым значением, и с прежним.
+    [[ $(grep -c "ошибка: после перезапуска virtax-control воркер worker-1 не вернулся за 3 с" <<<"$report") == 2 ]] ||
+        fail "$name: не назван воркер"
+    has "$deaths**не доказано**"
+    toml_is 12
+    all_removed
+}
+cut_off() {
+    ((code != 0)) || fail "$name: прогон успешен"
+    has "поток событий кластера оборвался: ложные смерти не видны"
+    has "$deaths**не доказано**"
+    toml_is 12
+    all_removed
+}
+# many — точки удаляются каждые 40 снимков: живых не больше 40 на машину.
+many() {
+    local most
+    ok
+    has "$deaths**3 с**"
+    most=$(sort -n "$copy/state/points-before" | tail -n 1)
+    [[ $most == 79 && $(grep -c '^machine capture' <<<"$log") -gt 80 ]] || fail "$name: точек перед снимком до $most"
     all_removed
 }
 interrupted() {
@@ -383,9 +471,19 @@ try без-keepalive bare_closed "$tcp" STUB_CLOSE=redis:3 & jobs+=($!)
 try раньше-dead early "${one[@]}" STUB_FAST=1 EXP2_DEAD_WAIT_S=5 & jobs+=($!)
 try связь offline "${one[@]}" STUB_OFFLINE=1 & jobs+=($!)
 try promote refused "${one[@]}" STUB_REFUSE_PROMOTE=1 & jobs+=($!)
+try оборвано-до-отказа closed_early "${one[@]}" STUB_EARLY=redis & jobs+=($!)
+try точка-не-готова not_ready "${one[@]}" STUB_STUCK_AT=3 EXP2_READY_TIMEOUT=2 & jobs+=($!)
+try другой-boot_id other_boot "${one[@]}" STUB_BOOT=c & jobs+=($!)
 try чужой-узел unlisted "$tcp" LAZARUS_FAULT_NODES=control & jobs+=($!)
 try без-стоянки plain_no "${one[@]}" EXP2_PARKING=no & jobs+=($!)
 TOML='dead_after=12' try ложная-смерть second "${dead[@]}" & jobs+=($!)
+TOML='dead_after=12' try не-по-порядку second "${dead[@]}" "EXP2_DEAD_AFTER=8 3 5" & jobs+=($!)
+TOML='dead_after=12' try отказ-Capture second "${dead[@]}" STUB_FALSE= "STUB_DYING=machine capture" & jobs+=($!)
+TOML='dead_after=12' try упавшая-точка second "${dead[@]}" STUB_FALSE= "STUB_DYING=point wait" & jobs+=($!)
+try воркер-не-успел settled "${dead[@]}" STUB_FALSE= STUB_SLOW=10 & jobs+=($!)
+try воркер-не-вернулся not_back "${dead[@]}" STUB_FALSE= STUB_SLOW=9999 E2E_WAIT_S=3 & jobs+=($!)
+try события-оборвались cut_off "${dead[@]}" STUB_FALSE= STUB_EVENTS_CUT=1 & jobs+=($!)
+try сорок-снимков many "${dead[@]}" STUB_FALSE= STUB_WAIT=20000 & jobs+=($!)
 try обрыв interrupted "${dead[@]}" "STUB_INT=point wait" & jobs+=($!)
 try перезапуск-раз restart_once "${dead[@]}" STUB_RESTART_FAIL=once & jobs+=($!)
 try перезапуск-никак restart_never "${dead[@]}" STUB_RESTART_FAIL=always & jobs+=($!)

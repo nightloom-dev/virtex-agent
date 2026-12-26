@@ -66,11 +66,17 @@ loads_ready() {
             "$RUN/history-${LOAD[$pid]}.jsonl" >/dev/null 2>&1 || return
     done
 }
-loads_done() {
+# loads_reap — разобрать те, что уже кончили. Звать, пока ждём чего-то долго: pid кончившей достанется другой команде, и
+# bash забудет её код.
+loads_reap() {
     local pid
     for pid in "${!LOAD[@]}"; do
-        ! kill -0 "$pid" 2>/dev/null || return
+        kill -0 "$pid" 2>/dev/null || load_end "$pid"
     done
+}
+loads_done() {
+    loads_reap
+    ((${#LOAD[@]} == 0))
 }
 nothing_closed() { ! grep -qs '"op":"closed"' "$RUN"/history-*.jsonl; }
 
@@ -189,7 +195,10 @@ judge() {
     done
 }
 
-after_over() { (($(now_ms) >= AFTER_END)); }
+after_over() {
+    loads_reap # все соединения оборваны — нагрузка кончила сама
+    (($(now_ms) >= AFTER_END))
+}
 
 attempt_end() {
     load_kill
@@ -242,7 +251,6 @@ attempt() { # N
         # Молчащая сессия ssh ждёт свой --verify-s дважды: ответ и чтение файла vim.
         pump $((EXP2_QUIET_S * 2 + 30)) loads_done || die "нагрузки не кончили за $((EXP2_QUIET_S * 2 + 30)) с"
         ((i <= STALL)) || STALL=$i
-        load_stop
         TIMES+=("$n ${STEPS[*]}")
         judge "$n"
     else
@@ -260,6 +268,7 @@ await_dead() {
         kill -0 "$EVENTS" 2>/dev/null || die "поток событий кластера оборвался: смерть воркера не видна: \
 $(<"$EVENTS_FILE.err")"
         (($(now_ms) < end)) || return 1
+        loads_reap
         sleep 0.1
     done
 }
@@ -331,6 +340,20 @@ dead_after_check() {
         die "control: нужна строка 'dead_after = <целое больше нуля>' без другого текста, а там '$OLD_LINE'"
 }
 
+# control_settled СТРОКА — после перезапуска virtax-control: сразу после него alive ничего не значит, и молчащего назовут
+# dead только через dead_after (docs/architecture/virtax-0.1.18.md, «События и узлы»; проверка — раз в секунду, SPEC §3).
+control_settled() {
+    local lost
+    sleep $((${1//[^0-9]/} + 5))
+    ! try_for "$E2E_WAIT_S" workers_alive || return 0
+    lost=$(vx node list --json |
+        jq -r '[.members[] | select(.kind == "worker" and .health != "alive") | .name] | join(", ")') ||
+        die "после перезапуска virtax-control кластер не отвечает: $(<"$VX_ERROR")"
+    die "после перезапуска virtax-control воркер ${lost:-?} не вернулся за $E2E_WAIT_S с"
+}
+# death_came — воркер умер: его снимки уже падают, а событие, может быть, ещё идёт.
+death_came() { [[ -n $(deaths) ]] || { sleep 2 && [[ -n $(deaths) ]]; }; }
+
 # measure — EXP2_DEAD_MIN минут Capture на обеих машинах разом, пока нет смертей. Задаёт SHOTS.
 measure() {
     local end machine i start
@@ -342,19 +365,18 @@ measure() {
         start=$(now_ms)
         for machine in "${LOADED[@]}"; do
             capture_start "$machine"
-            [[ -n $CAPTURE_ID ]] || [[ -n $(deaths) ]] || die "Capture ($CAPTURE_STATE): $CAPTURE_ERROR"
+            [[ -n $CAPTURE_ID ]] || death_came || die "Capture ($CAPTURE_STATE): $CAPTURE_ERROR"
             [[ -z $CAPTURE_ID ]] || ids+=("$CAPTURE_ID")
         done
         for i in "${ids[@]}"; do
             capture_wait "$i" "$EXP2_READY_TIMEOUT" "$start"
             # Смерть воркера роняет его снимки: это ответ, а не сбой.
-            [[ $CAPTURE_STATE == ready ]] || { sleep 2 && [[ -n $(deaths) ]]; } ||
-                die "точка не готова ($CAPTURE_STATE): $CAPTURE_ERROR"
+            [[ $CAPTURE_STATE == ready ]] || death_came || die "точка не готова ($CAPTURE_STATE): $CAPTURE_ERROR"
             points+=("$i")
         done
         SHOTS=$((SHOTS + 1))
         if ((SHOTS % 40 == 0)); then
-            for i in "${points[@]}"; do point_drop "$i" || [[ -n $(deaths) ]]; done
+            for i in "${points[@]}"; do point_drop "$i" || death_came; done
             points=()
             sleep 2
         fi
@@ -381,8 +403,8 @@ dead_after_part() {
     for value in $(tr ' ' '\n' <<<"$EXP2_DEAD_AFTER" | sort -n); do
         RESTORE=$OLD_LINE # раньше правки: прерванный прогон вернёт
         set_dead_after "dead_after = $value" || die "virtax-control с dead_after = $value не перезапустился"
-        within "$E2E_WAIT_S" "оба воркера alive" workers_alive
-        events_follow "$ALL/events-$value"
+        control_settled "dead_after = $value"
+        events_follow "$ALL/events-$value" # после: смерть, названная раньше, — от перезапуска, а не от нагрузки
         measure
         count=$(deaths | grep -c . || true)
         events_stop
@@ -421,7 +443,7 @@ restore() {
     [[ -n $RESTORE ]] || return 0
     if set_dead_after "$RESTORE"; then
         say "- dead_after возвращён: $RESTORE, virtax-control перезапущен."
-        try_for "$E2E_WAIT_S" workers_alive || say "- После этого не оба воркера alive."
+        control_settled "$RESTORE"
     else
         say "- **dead_after не возвращён.** Сделай на control: sudo sed -i 's/^dead_after *=.*/$RESTORE/' $CONF && sudo \
 systemctl restart virtax-control"
