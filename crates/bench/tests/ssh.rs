@@ -420,3 +420,99 @@ fn refused_key_is_an_error_without_addresses() {
     assert!(said.contains("Permission denied") && !said.contains("127.0.0.1"), "{said}");
     assert!(!said.contains("на экране"), "экрана не было: {said}");
 }
+
+/// `lazarus-bench ssh` с толчком после секунды тишины: сводка, история и всё сказанное в stderr.
+fn nudged(sshd: &Sshd, name: &str, flags: &[&str]) -> (Value, Vec<Record>, String) {
+    let history = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.jsonl", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
+        .args(["ssh", "--to", &sshd.to, "--user", &sshd.user, "--nudge-s", "1", "--key"])
+        .arg(&sshd.key)
+        .arg("--history")
+        .arg(&history)
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let summary = serde_json::from_slice(&out.stdout).unwrap();
+    (summary, records(&history), String::from_utf8(out.stderr).unwrap())
+}
+
+/// Заглушка vim: молчит, пока не получит событие фокуса, — и при открытии, и после каждого принятого слова.
+const SILENT_UNTIL_FOCUS: &str = r#"case $SSH_ORIGINAL_COMMAND in
+*vim*) file=${SSH_ORIGINAL_COMMAND##* }; : >"$file"; stty raw -echo
+  focus() { [ "$(head -c 3)" = "$(printf '\033[I')" ] || exit 9; }
+  focus; printf '~'; head -c 1 >/dev/null; focus; printf INSERT
+  word=
+  while c=$(head -c 1); do
+    case $c in
+      .) echo "$word." >>"$file"; focus; printf %s "$word."; word= ;;
+      "$(printf '\r')") ;;
+      "$(printf '\033')") head -c 4 >/dev/null; exit 0 ;;
+      *) word=$word$c ;;
+    esac
+  done ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+/// Слова, записанные клиенту `vim`, все с ответом, и они же — весь прочитанный в конце файл.
+fn assert_file_is_the_typed_words(summary: &Value, records: &[Record], said: &str) {
+    assert_eq!((closed(summary), &summary["unread"]), (0, &Value::from(0)), "{summary} {said}");
+    let mut words = Vec::new();
+    for record in records {
+        if let Op::Append(word) = &record.op {
+            assert_eq!(record.outcome, Outcome::Ok, "{summary} {said}");
+            words.push(word.clone());
+        }
+    }
+    assert!(!words.is_empty(), "{summary} {said}");
+    let Some(Op::List(file)) = records.last().map(|r| &r.op) else {
+        panic!("последним читается файл vim: {summary} {said}")
+    };
+    assert_eq!(file, &words);
+}
+
+#[test]
+fn a_vim_silent_until_a_focus_event_is_nudged_when_it_opens_and_on_a_step() {
+    let sshd = Sshd::start("asleep", Some(SILENT_UNTIL_FOCUS));
+    let (summary, records, said) = nudged(&sshd, "ssh-asleep", &["--seconds", "3", "--pause-ms", "100"]);
+    assert_file_is_the_typed_words(&summary, &records, &said);
+    assert!(said.contains("клиент 2: vim молчит 1 с, послано событие фокуса"), "{said}");
+}
+
+/// Настоящий `vim`, занятый 2,5 с на каждом слове: толчки приходят ему посреди вставки.
+const SLOW_VIM: &str = r#"case $SSH_ORIGINAL_COMMAND in
+*vim*) rc=$(mktemp)
+  echo 'autocmd InsertCharPre * if v:char == "." | sleep 2500m | endif' >"$rc"
+  eval "$(printf %s "$SSH_ORIGINAL_COMMAND" | sed "s/exec vim/vim/") -S $rc"; code=$?; rm -f "$rc"; exit $code ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+#[test]
+fn focus_events_leave_nothing_in_the_file_of_a_real_vim() {
+    let sshd = Sshd::start("slow-vim", Some(SLOW_VIM));
+    let (summary, records, said) = nudged(&sshd, "ssh-slow-vim", &["--seconds", "4", "--pause-ms", "100"]);
+    assert_file_is_the_typed_words(&summary, &records, &said);
+    assert!(said.matches("послано событие фокуса").count() >= 2, "{said}");
+}
+
+/// `vim` выбрасывает всё, что набирают на третьей строке: третьего слова он не получил.
+const VIM_LOSES_A_WORD: &str = r#"case $SSH_ORIGINAL_COMMAND in
+*vim*) rc=$(mktemp)
+  echo 'autocmd InsertCharPre * if line(".") == 3 | let v:char = "" | endif' >"$rc"
+  eval "$(printf %s "$SSH_ORIGINAL_COMMAND" | sed "s/exec vim/vim/") -S $rc"; code=$?; rm -f "$rc"; exit $code ;;
+*) eval "$SSH_ORIGINAL_COMMAND" ;;
+esac
+"#;
+
+#[test]
+fn a_word_vim_never_got_stays_unanswered_after_the_nudges() {
+    let sshd = Sshd::start("lost-word", Some(VIM_LOSES_A_WORD));
+    let flags = ["--seconds", "1", "--verify-s", "4", "--pause-ms", "100"];
+    let (summary, records, said) = nudged(&sshd, "ssh-lost-word", &flags);
+    assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(1)), "{summary} {said}");
+    let last = records.iter().filter(|r| r.client == 2).next_back().unwrap();
+    assert!(matches!(&last.op, Op::Append(w) if w == "w3.") && last.outcome == Outcome::Unknown, "{last:?}");
+    assert!(said.matches("послано событие фокуса").count() >= 3, "{said}");
+}
