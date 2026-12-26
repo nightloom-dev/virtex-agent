@@ -1415,6 +1415,13 @@ impl Doomed {
         assert!(promotes.iter().all(|(machine, _)| *machine != lost.id.to_string()), "{promotes:?}");
     }
 
+    /// Поднята на своём воркере, резервный прежний.
+    async fn left_home(&mut self) {
+        let new = self.rig.moved(&self.old.clone(), &self.port, 2, self.epoch, WORKERS[0]).await;
+        assert_eq!(self.rig.unit().standby, WORKERS[1], "резервный прежний");
+        assert!(self.rig.fake.written(&new).contains(&"before".to_owned()));
+    }
+
     /// Первый failover остался единственным: выпущенное в памяти новой машины, от старой ничего нет.
     async fn left_alone(&mut self) {
         self.rig.no_second_failover().await;
@@ -1456,9 +1463,7 @@ async fn silent_standby_leaves_the_machine_on_its_own_worker() {
     case.rig.killed(1, |worker| !worker.linked).await;
     case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
     case.rig.failed_over(&case.unit).await;
-    let new = case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[0]).await;
-    assert_eq!(case.rig.unit().standby, WORKERS[1], "резервный прежний");
-    assert!(case.rig.fake.written(&new).contains(&"before".to_owned()));
+    case.left_home().await;
 }
 
 impl Rig {
@@ -1491,9 +1496,7 @@ async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_
     let why = case.rig.failed_over(&case.unit).await;
     assert_eq!(why, "машина перезагрузилась: другой boot_id");
     assert!(case.rig.fleet.workers().iter().all(|worker| !worker.linked), "потоки хостов не возвращались");
-    let new = case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[0]).await;
-    assert_eq!(case.rig.unit().standby, WORKERS[1], "резервный прежний");
-    assert!(case.rig.fake.written(&new).contains(&"before".to_owned()));
+    case.left_home().await;
 }
 
 #[tokio::test]
