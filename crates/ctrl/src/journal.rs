@@ -29,6 +29,8 @@ struct Inner {
     units: BTreeMap<String, Unit>,
     /// Незакрытые окна машин и вид, под которым они открыты: в `Unit` он меняется, когда окно становится полным.
     opened: BTreeMap<String, WindowKind>,
+    /// Поднятые тревоги, в том числе защит, которых в `Status` нет: им отказали до подготовки.
+    alarms: BTreeMap<String, String>,
 }
 
 pub struct Journal {
@@ -105,6 +107,11 @@ impl Journal {
         lock(&self.inner).opened.get(id).copied()
     }
 
+    /// Поднятая тревога этой защиты.
+    pub(crate) fn alarm(&self, id: &str) -> Option<String> {
+        lock(&self.inner).alarms.get(id).cloned()
+    }
+
     /// Защита прошлого запуска видна с первого мига, брошенная — сразу в `FAILED`. Событий о её незакрытом окне здесь не
     /// будет, а закроет его этот запуск.
     pub(crate) fn expect(&self, past: &Past) {
@@ -160,6 +167,8 @@ impl Journal {
         match &event.what {
             Some(What::WindowOpened(window)) => drop(inner.opened.insert(id.to_owned(), window.kind())),
             Some(What::WindowClosed(_)) => drop(inner.opened.remove(id)),
+            Some(What::Alarm(alarm)) if alarm.raised => drop(inner.alarms.insert(id.to_owned(), alarm.text.clone())),
+            Some(What::Alarm(_)) => drop(inner.alarms.remove(id)),
             _ => {}
         }
         if let Some(unit) = inner.units.get_mut(id) {

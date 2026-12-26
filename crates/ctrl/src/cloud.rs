@@ -125,6 +125,35 @@ pub struct Node {
     pub alive: bool,
 }
 
+/// Место в пуле, в байтах; все тома вместе.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pool {
+    pub size: u64,
+    /// Роздано воркерам впрок, занято оно или нет.
+    pub handed: u64,
+    /// Свободного осталось столько — запись на диски стоит.
+    pub reserve: u64,
+    pub shares: Vec<Share>,
+}
+
+/// Сколько одного тома роздано воркеру и сколько из этого занято.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    pub worker: String,
+    pub handed: u64,
+    pub used: u64,
+}
+
+impl Pool {
+    /// Сколько доступно воркеру сверх запаса: остаток розданного ему и не розданное никому. Тот же счёт — `pool_has` в
+    /// `deploy/run/machine.sh`.
+    pub fn room(&self, worker: &str) -> u64 {
+        let own = self.shares.iter().filter(|share| share.worker == worker);
+        let left: u64 = own.map(|share| share.handed.saturating_sub(share.used)).sum();
+        (left + self.size.saturating_sub(self.handed)).saturating_sub(self.reserve)
+    }
+}
+
 /// Всё, по чему новый запуск узнаёт защиты прошлого.
 pub struct Everything {
     pub points: Vec<Point>,
@@ -154,6 +183,7 @@ pub trait Cloud: Inside {
     /// Помечает машину открытым окном этого вида; `None` — окна нет.
     async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure>;
     async fn nodes(&self) -> Result<Vec<Node>, Failure>;
+    async fn pool(&self) -> Result<Pool, Failure>;
     /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
     fn events(&self) -> mpsc::Receiver<CloudEvent>;
     /// Действия failover над тем же кластером.
@@ -313,6 +343,21 @@ impl Cloud for Virtax {
         Ok(workers.collect())
     }
 
+    async fn pool(&self) -> Result<Pool, Failure> {
+        let seen = self.client.pool().await?;
+        let mut pool = Pool { reserve: seen.reserve.get(), ..Pool::default() };
+        for volume in seen.volumes {
+            pool.size += volume.size.get();
+            pool.handed += volume.handed.get();
+            pool.shares.extend(volume.by.into_iter().map(|by| Share {
+                worker: by.node.to_string(),
+                handed: by.handed.get(),
+                used: by.used.get(),
+            }));
+        }
+        Ok(pool)
+    }
+
     fn events(&self) -> mpsc::Receiver<CloudEvent> {
         let (tell, told) = mpsc::channel(QUEUED);
         tokio::spawn(events::follow(self.client.clone(), tell));
@@ -361,6 +406,16 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+
+    /// Два тома: у `a` роздано на обоих.
+    #[test]
+    fn room_is_what_is_left_of_the_workers_own_and_of_nobodys_above_the_reserve() {
+        let share = |worker: &str, handed, used| Share { worker: worker.to_owned(), handed, used };
+        let shares = vec![share("a", 30, 10), share("b", 20, 20), share("a", 5, 1)];
+        let pool = Pool { size: 100, handed: 55, reserve: 10, shares };
+        assert_eq!(["a", "b", "c"].map(|worker| pool.room(worker)), [59, 35, 35]);
+        assert_eq!(Pool { reserve: 46, ..pool }.room("b"), 0);
+    }
 
     #[test]
     fn agent_refusal_keeps_its_code() {

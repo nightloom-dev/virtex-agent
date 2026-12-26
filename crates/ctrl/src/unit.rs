@@ -49,6 +49,8 @@ pub(crate) enum Input {
     Look,
     /// Узлы кластера могли измениться.
     Nodes,
+    /// Прочитано место в пуле.
+    Pool,
     NodeDead {
         worker: String,
     },
@@ -164,8 +166,8 @@ struct Runner {
     old: Vec<Gone>,
     /// Защиту начал прошлый запуск контроллера: у машины его точки, а какие, автомат не знает. До первой уборки.
     resumed: bool,
-    /// Резервный воркер назван прошлым запуском, и среди живых его ещё не видели.
-    unseen: bool,
+    /// Места в пуле этому воркеру было мало, а столько, чтобы снять тревогу, ещё не стало.
+    cramped: bool,
     /// На машине может быть метка открытого окна.
     marked: bool,
     /// Решение, на котором ещё написано окно, кончившееся вместе с failover.
@@ -186,7 +188,7 @@ struct Runner {
     parking: Option<bool>,
     /// Почему защиту пора кончить (ADR-0021).
     ended: Option<&'static str>,
-    /// Почему машину потеряли насовсем и слова тревоги об этом: их покажут, когда они записаны в кластер.
+    /// Почему защита кончается в `FAILED` и слова тревоги об этом: их покажут вместе с ним.
     giving_up: Option<(String, String)>,
 }
 
@@ -222,7 +224,7 @@ pub(crate) async fn run(
         failover: None,
         old: Vec::new(),
         resumed: false,
-        unseen: false,
+        cramped: false,
         marked,
         closing: None,
         anchor: None,
@@ -306,7 +308,7 @@ impl Runner {
         let (settings, window) = (self.common.settings.machine, past.window.and_then(kind));
         self.machine = Machine::inherit(settings, past.term, past.points, past.boot_id, window);
         (self.term, self.worker, self.old) = (past.term, past.worker, past.old);
-        (self.resumed, self.unseen) = (true, true);
+        self.resumed = true;
         self.last_changed(false);
         let (Some(midway), Some((epoch, point))) = (past.midway, self.machine.e_last()) else { return };
         let point = point.0.clone();
@@ -320,8 +322,8 @@ impl Runner {
             self.stand_by();
             return;
         }
-        if matches!(input, Input::Nodes) && !self.failing_over() {
-            self.check_standby();
+        if matches!(input, Input::Nodes | Input::Pool) && !self.failing_over() {
+            self.check_cluster();
         }
         // Неподготовленной машины для событий ещё нет: что случилось за время подготовки, перечитываем после неё.
         if self.boot_id.is_none() {
@@ -341,7 +343,7 @@ impl Runner {
                 let why = format!("узел {worker} мёртв");
                 self.apply(Event::NodeDead, &why);
             }
-            Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } => {}
+            Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } | Input::Pool => {}
             Input::Points => self.read_points(),
             Input::Look => self.look(),
             Input::Nodes => self.park(),
@@ -397,9 +399,8 @@ impl Runner {
                 self.last_changed(false);
                 self.alarms.set(Cause::Agent, None);
                 // Тревога прошлой защиты больше не о чем; у продолженной тревоги свои.
-                let old = self.common.journal.unit(&self.unit).filter(|unit| !self.resumed && !unit.alarm.is_empty());
-                if let Some(old) = old {
-                    self.tell(What::Alarm(proto::Alarm { text: old.alarm, raised: false }));
+                if let Some(text) = self.common.journal.alarm(&self.unit).filter(|_| !self.resumed) {
+                    self.tell(What::Alarm(proto::Alarm { text, raised: false }));
                 }
                 self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
                 self.settle(armed.worker);
@@ -426,9 +427,9 @@ impl Runner {
                     self.waiting.push_front((standby, reply));
                 } else {
                     if fit.is_ok() {
-                        (self.standby, self.unseen) = (standby, false);
+                        self.standby = standby;
                         self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
-                        self.check_standby();
+                        self.check_cluster();
                     }
                     // Отказ мог быть из-за метки: тогда кончаем защиту. Подготовка прочтёт машину и сама.
                     if fit.is_err() && self.boot_id.is_some() {
@@ -517,7 +518,6 @@ impl Runner {
         self.closing = failover.window.is_some().then(|| failover.clone());
         self.anchor = Some(failover.point.clone());
         self.standby.clone_from(&failover.standby);
-        self.unseen = false;
         // Тревоги были о старой машине.
         self.alarms.clear();
         self.settle(failover.to.clone());
@@ -677,19 +677,17 @@ impl Runner {
     fn settle(&mut self, worker: String) {
         lock(&self.place).worker = Some(worker.clone());
         self.common.journal.update(&self.unit, |unit, _| unit.worker.clone_from(&worker));
+        self.cramped &= worker == self.worker;
         self.worker = worker;
-        self.check_standby();
+        self.check_cluster();
     }
 
     /// Защиту не начать: отвечаем всем спросившим. Приём закрыт до записи в журнал, чтобы повтор начал заново.
     fn refuse(&mut self, refusal: &Status) {
         self.inbox.close();
-        self.apply(Event::Rejected, refusal.message());
-        // Машину, уже показанную в `Status`, причина отказа должна быть видна там же.
-        if self.common.journal.unit(&self.unit).is_some() {
-            let text = format!("защита не начата: {}", refusal.message());
-            self.tell(What::Alarm(proto::Alarm { text, raised: true }));
-        }
+        let why = refusal.message();
+        self.giving_up = Some((why.to_owned(), format!("защита не начата: {why}")));
+        self.apply(Event::Rejected, "");
         self.turn_away(refusal);
     }
 
@@ -743,22 +741,38 @@ impl Runner {
         }
     }
 
-    /// Тревога висит, пока резервный воркер — тот же, где машина, или пока названного прошлым запуском нет среди живых.
-    fn check_standby(&mut self) {
+    /// Тревоги о том, что вокруг машины: резервный воркер мёртв или тот же, где она, и её воркеру мало места в пуле.
+    fn check_cluster(&mut self) {
         // До подготовки новой защиты в журнале может не быть.
         if self.boot_id.is_none() && !self.resumed {
             return;
         }
         let standby = &self.standby;
-        self.unseen &= !self.common.alive(standby);
         let text = if *standby == self.worker {
             Some(format!("резервный воркер {standby} — тот же, где машина: защита только от смерти VMM"))
-        } else if self.unseen && self.common.gone(standby) {
-            Some(format!("резервного воркера {standby} нет среди живых: failover ждёт его или Protect с другим"))
         } else {
-            None
+            self.common.gone(standby).then(|| format!("резервный воркер {standby} мёртв: подниматься будет негде"))
         };
         self.alarms.set(Cause::Standby, text);
+
+        let (room, size) = {
+            let pool = lock(&self.common.pool);
+            (pool.room(&self.worker), pool.size)
+        };
+        let settings = &self.common.settings;
+        let (low, enough) = (size / settings.pool_low, size / settings.pool_enough);
+        self.cramped = room < low || self.cramped && room <= enough;
+        // Сколько осталось сейчас, в тексте нет: каждое новое число было бы новой тревогой.
+        let text = self.cramped.then(|| {
+            format!(
+                "место в пуле кончается: у воркера {} было меньше {} ГиБ сверх запаса, тревогу снимут {} ГиБ; на запасе \
+                 запись на диски встанет, и машина с ней",
+                self.worker,
+                low >> 30,
+                enough >> 30
+            )
+        });
+        self.alarms.set(Cause::Pool, text);
     }
 
     /// Агент считает потери с запуска; меньше прежнего — это новый запуск.

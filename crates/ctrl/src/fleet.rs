@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{Cloud, CloudEvent, Failure, Node};
+use crate::cloud::{Cloud, CloudEvent, Failure, Node, Pool};
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
@@ -36,6 +36,12 @@ pub struct Settings {
     pub door: Duration,
     /// Сколько вызовы агента не проходят подряд до тревоги (A-46).
     pub agent_silent: Duration,
+    /// Как часто читать место в пуле.
+    pub pool_every: Duration,
+    /// Тревога, когда воркеру машины доступно меньше такой доли пула сверх запаса: 8 — восьмой (A-37).
+    pub pool_low: u64,
+    /// Тревога снята, когда стало больше такой доли: 4 — четверти.
+    pub pool_enough: u64,
 }
 
 impl Default for Settings {
@@ -49,6 +55,9 @@ impl Default for Settings {
             poll: Duration::from_millis(100),
             door: Duration::from_secs(2),
             agent_silent: Duration::from_secs(10),
+            pool_every: Duration::from_secs(10),
+            pool_low: 8,
+            pool_enough: 4,
         }
     }
 }
@@ -63,6 +72,8 @@ pub(crate) struct Common {
     nodes: Mutex<Vec<Node>>,
     /// Воркеры, чей heartbeat сейчас пропал.
     silent: Mutex<HashSet<String>>,
+    /// Место в пуле, как его прочитали в последний раз; пока не прочли — пустой.
+    pub(crate) pool: Mutex<Pool>,
 }
 
 impl Common {
@@ -129,14 +140,15 @@ impl Fleet {
         table: String,
         settings: Settings,
     ) -> Self {
-        let (journal, nodes, silent) = Default::default();
-        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent });
+        let (journal, nodes, silent, pool) = Default::default();
+        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent, pool });
         let units = Units::default();
         let stale = Arc::new(Notify::new());
         let mut routing = JoinSet::new();
         routing.spawn(route_link(common.clone(), units.clone(), heard));
         routing.spawn(route_cloud(common.clone(), common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
+        routing.spawn(follow_pool(common.clone(), units.clone()));
         let early: Early = Arc::new(Mutex::new(Some(Vec::new())));
         routing.spawn(restore(common.clone(), units.clone(), early.clone()));
         Self { common, units, early, _routing: routing }
@@ -250,6 +262,12 @@ fn tell_machine(units: &Units, machine: &str, input: Input) {
     }
 }
 
+fn tell_all(units: &Units, input: &Input) {
+    for unit in lock(units).values() {
+        let _ = unit.inbox.send(input.clone());
+    }
+}
+
 async fn route_link(common: Arc<Common>, units: Units, mut heard: mpsc::UnboundedReceiver<LinkEvent>) {
     while let Some(event) = heard.recv().await {
         match event {
@@ -280,10 +298,8 @@ async fn route_cloud(common: Arc<Common>, mut events: mpsc::Receiver<CloudEvent>
     while let Some(event) = events.recv().await {
         match event {
             CloudEvent::Reread => {
-                for unit in lock(&units).values() {
-                    let _ = unit.inbox.send(Input::Points);
-                    let _ = unit.inbox.send(Input::Look);
-                }
+                tell_all(&units, &Input::Points);
+                tell_all(&units, &Input::Look);
                 stale.notify_one();
             }
             CloudEvent::PointReady { machine, .. } | CloudEvent::PointFailed { machine, .. } => {
@@ -327,8 +343,20 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
         for node in nodes.iter().filter(|node| !node.alive) {
             tell_worker(&units, &node.name, &Input::NodeDead { worker: node.name.clone() });
         }
-        for unit in lock(&units).values() {
-            let _ = unit.inbox.send(Input::Nodes);
+        tell_all(&units, &Input::Nodes);
+    }
+}
+
+/// Читает место в пуле. Не прочитали — в силе прошлый ответ: ни поднять тревогу, ни снять её не из-за чего.
+async fn follow_pool(common: Arc<Common>, units: Units) {
+    loop {
+        match unit::within(common.settings.cloud_timeout, common.cloud.pool()).await {
+            Ok(pool) => {
+                *lock(&common.pool) = pool;
+                tell_all(&units, &Input::Pool);
+            }
+            Err(why) => tracing::warn!(?why, "место в пуле не прочитано"),
         }
+        tokio::time::sleep(common.settings.pool_every).await;
     }
 }

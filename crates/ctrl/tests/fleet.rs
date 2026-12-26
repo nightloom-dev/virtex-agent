@@ -21,7 +21,7 @@ use contracts::lazarus::{
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
-use lazarus_ctrl::cloud::{Cloud, CloudEvent, Everything, Failure, Mark, Node, Virtax};
+use lazarus_ctrl::cloud::{Cloud, CloudEvent, Everything, Failure, Mark, Node, Pool, Share, Virtax};
 use lazarus_ctrl::failover::{Decision, End, Failover, Raise};
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::journal::Journal;
@@ -110,6 +110,10 @@ struct Wrapped {
     slow_decision: Arc<Mutex<Option<Duration>>>,
     /// Две правки меток машины начинаются разом.
     together: Arc<Mutex<Option<Arc<Barrier>>>>,
+    /// Что вместо подделки отвечают на вопрос о месте в пуле.
+    pool: Arc<Mutex<Option<Result<Pool, Failure>>>>,
+    /// Сколько раз о нём спросили.
+    pool_asked: Arc<AtomicU32>,
 }
 
 /// Действие и который раз оно сделано.
@@ -378,6 +382,15 @@ impl Cloud for Wrapped {
         self.real.nodes().await
     }
 
+    async fn pool(&self) -> Result<Pool, Failure> {
+        self.pool_asked.fetch_add(1, Ordering::SeqCst);
+        let told = self.pool.lock().unwrap().clone();
+        match told {
+            Some(told) => told,
+            None => self.real.pool().await,
+        }
+    }
+
     fn failover(&self) -> &dyn Failover {
         self
     }
@@ -525,6 +538,8 @@ async fn rig(settings: Settings) -> Rig {
         doomed: Arc::default(),
         slow_decision: Arc::default(),
         together: Arc::default(),
+        pool: Arc::default(),
+        pool_asked: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past, mute, dies, promotes) = Default::default();
@@ -1044,6 +1059,30 @@ async fn failed_marked_machine_is_protected_again_with_a_fresh_alarm() {
     assert!(again.alarm.contains("только от смерти VMM"), "{again:?}");
 }
 
+/// SPEC §3.5: `FAILED` — с тревогой и у защиты, которую не начали и в `Status` не показали. Снимает её удачный `Protect`.
+#[tokio::test]
+async fn refused_protection_is_an_alarm_until_a_protect_succeeds() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    let _host = rig.host(0).await;
+    *rig.fault.lock().unwrap() = "правило не встало".into();
+    let mut last = String::new();
+    for (standby, why) in
+        [(WORKERS[1], "агент не держит вывод: правило не встало"), ("worker-9", "резервного воркера worker-9 нет")]
+    {
+        rig.fleet.protect(&machine, standby);
+        last = format!("защита не начата: {why}");
+        assert_eq!(rig.told(alarm).await, Alarm { text: last.clone(), raised: true });
+        assert_eq!(rig.state(&machine, State::Failed).await, why);
+        assert!(rig.fleet.journal().units("").is_empty());
+    }
+    rig.fault.lock().unwrap().clear();
+    rig.fleet.protect(&machine, WORKERS[1]);
+    assert_eq!(rig.told(alarm).await, Alarm { text: last, raised: false });
+    rig.state(&machine, State::Protected).await;
+    assert_eq!(rig.unit().alarm, "");
+}
+
 /// Точка снята уже после перезагрузки, между `Seal` и снимком: её память не той загрузки, что в метке. Эпоху её никто не
 /// выпускал, и поднимать надо из предыдущей.
 #[tokio::test]
@@ -1076,7 +1115,7 @@ async fn standby_that_left_the_cluster_is_an_alarm_and_the_protection_goes_on() 
     rig.dirty(&host, &machine, "after").await;
     rig.released(&machine).await;
     let now = rig.unit();
-    assert!(now.standby == "worker-9" && now.alarm.contains("резервного воркера worker-9 нет"), "{now:?}");
+    assert!(now.standby == "worker-9" && now.alarm == dead_standby("worker-9"), "{now:?}");
     rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
     assert_eq!((rig.unit().standby.as_str(), rig.unit().alarm.as_str()), (WORKERS[1], ""));
     assert_eq!(rig.record(&machine).await.labels["lazarus.standby"], WORKERS[1]);
@@ -1090,10 +1129,58 @@ async fn standby_that_died_without_the_controller_is_an_alarm_until_it_is_back()
     restart(&mut rig).await;
     let _host = rig.host(0).await;
     rig.state(&machine, State::Protected).await;
-    assert!(rig.unit().alarm.contains(&format!("резервного воркера {} нет", WORKERS[1])), "{:?}", rig.unit());
+    assert_eq!(rig.unit().alarm, dead_standby(WORKERS[1]));
     rig.fake.return_worker(WORKERS[1]);
     rig.becomes(|unit| unit.alarm.is_empty()).await;
     assert_eq!(rig.unit().state(), State::Protected);
+}
+
+fn dead_standby(worker: &str) -> String {
+    format!("резервный воркер {worker} мёртв: подниматься будет негде")
+}
+
+impl Rig {
+    /// О мёртвом резервном воркере сказано один раз, и эпохи идут; вернулся — тревога снята. Всё это время `PROTECTED`.
+    async fn standby_dead_then_back(&mut self, host: &Host, machine: &str) {
+        for packet in ["one", "two", "three"] {
+            self.dirty(host, machine, packet).await;
+            self.released(machine).await;
+        }
+        assert_eq!((self.unit().state(), self.unit().alarm), (State::Protected, dead_standby(WORKERS[1])));
+        self.fake.return_worker(WORKERS[1]);
+        self.told(|what| alarm(what).filter(|alarm| !alarm.raised)).await;
+        self.untouched(machine, host).await;
+        let told = [true, false].map(|raised| Alarm { text: dead_standby(WORKERS[1]), raised });
+        assert_eq!(self.alarms(), told);
+    }
+}
+
+/// SPEC §4.6, строка «`worker-2` умер».
+#[tokio::test]
+async fn standby_that_dies_is_one_alarm_until_it_is_back_and_epochs_go_on() {
+    let (mut rig, machine, host) = guarded().await;
+    rig.killed(1, |worker| !worker.alive).await;
+    rig.told(alarm).await;
+    rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    rig.standby_dead_then_back(&host, &machine).await;
+}
+
+#[tokio::test]
+async fn protect_with_a_dead_standby_succeeds_with_an_alarm_that_another_standby_lifts() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.killed(1, |worker| !worker.alive).await;
+    rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    assert_eq!(rig.unit().alarm, dead_standby(WORKERS[1]));
+    rig.state(&machine, State::Protected).await;
+    rig.standby_dead_then_back(&host, &machine).await;
+
+    rig.killed(1, |worker| !worker.alive).await;
+    rig.told(alarm).await;
+    rig.fleet.protect(&machine, WORKERS[0]).recv().await.expect("ответ").expect("Protect");
+    assert!(rig.unit().alarm.contains("только от смерти VMM"), "{:?}", rig.unit());
+    assert!(!rig.unit().alarm.contains("мёртв"), "{:?}", rig.unit());
 }
 
 /// Агент молчит, и подготовка не кончается: резервный меняют и до неё. Прежний назвал — ждёт ответа агента.
@@ -1519,7 +1606,10 @@ impl Rig {
         let unit = self.unit();
         let (old_id, new) = (old.id.to_string(), unit.machine.clone());
         assert_ne!(new, old_id);
-        assert_eq!((unit.worker.as_str(), unit.term, unit.alarm.as_str()), (onto, term, ""));
+        // Погибший воркер теперь резервный: пока он не вернулся, тревога только о нём.
+        let dead = self.fleet.workers().iter().any(|worker| worker.name == unit.standby && !worker.alive);
+        let alarm = if dead { dead_standby(&unit.standby) } else { String::new() };
+        assert_eq!((unit.worker.as_str(), unit.term, unit.alarm), (onto, term, alarm));
         let made = self.record(&new).await;
         let address = |machine: &virtax::Machine| machine.shape.nets().next().expect("карта").address.clone();
         assert_eq!(address(&made), address(old), "прежний адрес");
@@ -1816,9 +1906,9 @@ async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_
     assert_eq!(why, "машина перезагрузилась: другой boot_id");
     assert!(case.rig.fleet.workers().iter().all(|worker| !worker.linked), "потоки хостов не возвращались");
     case.left_home().await;
-    // `moved` видит только тревогу в конце, а подъём её уже снял бы: смотрим, что не было ни одной.
+    // `moved` видит только тревогу в конце, а подъём прочие уже снял бы: смотрим, что была только эта.
     let alarms = case.rig.alarms();
-    assert!(alarms.is_empty(), "{alarms:?}");
+    assert!(alarms.iter().all(|alarm| alarm.text == dead_standby(WORKERS[1])), "{alarms:?}");
 }
 
 #[tokio::test]
@@ -2433,6 +2523,123 @@ async fn closed_pool_costs_no_point_and_the_same_epoch_passes_later() {
     assert_eq!((done.epoch, done.chain), (3, 2));
     assert_eq!(rig.fake.sent(&machine), ["before", "held"]);
     assert_eq!((overdue(&rig.past) - late, rig.unit().alarm), (1, String::new()));
+}
+
+/// SPEC §4.6, строка «пул недоступен»: пока он закрыт, наружу не выходит ничего, а `E_last` остаётся в кластере.
+#[tokio::test]
+async fn pool_closed_under_load_holds_the_output_and_the_same_epoch_ends_without_a_failover() {
+    let (mut rig, machine, host) = guarded().await;
+    let mut packets = rig.load(&host, &machine, |unit| unit.epoch >= 4).await;
+    let before = rig.unit();
+    rig.fake.stop_pool();
+    for n in 0..20 {
+        let packet = format!("held-{n}");
+        rig.dirty(&host, &machine, &packet).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(rig.fake.sent(&machine), packets[..packets.len() - n]);
+        packets.push(packet);
+    }
+    let now = rig.unit();
+    assert_eq!((now.state(), now.term, now.epoch, &now.point), (State::Protected, 1, before.epoch, &before.point));
+    let last = rig.client.point(before.point.as_str()).get().await.expect("точка E_last");
+    assert_eq!(last.state, PointState::Ready);
+
+    rig.fake.start_pool();
+    assert_eq!(rig.released(&machine).await.epoch, before.epoch + 1);
+    tokio::time::timeout(WITHIN, async {
+        while rig.fake.sent(&machine).len() < packets.len() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("вышло всё");
+    assert_eq!(rig.fake.sent(&machine), packets);
+    rig.untouched(&machine, &host).await;
+    let now = rig.unit();
+    assert_eq!((now.machine, now.term, now.counters.expect("счётчики").failovers), (machine, 1, 0));
+}
+
+/// Пул в 1024 ГиБ с запасом 64: из розданного воркерам не занято `own` ГиБ, а сверх запаса не роздано `free`.
+fn pool(own: [u64; 2], free: u64) -> Pool {
+    let (gib, handed) = (|count: u64| count << 30, 960 - free);
+    let share = |n: usize| Share { worker: WORKERS[n].into(), handed: gib(handed / 2), used: gib(handed / 2 - own[n]) };
+    Pool { size: gib(1024), handed: gib(handed), reserve: gib(64), shares: vec![share(0), share(1)] }
+}
+
+impl Rig {
+    /// Теперь о пуле отвечают так, и контроллер это уже разобрал.
+    async fn pool_is(&self, told: Result<Pool, Failure>) {
+        *self.cloud.pool.lock().unwrap() = Some(told);
+        let asked = || self.cloud.pool_asked.load(Ordering::SeqCst);
+        let before = asked();
+        tokio::time::timeout(WITHIN, async {
+            while asked() < before + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("пул читают снова и снова");
+    }
+
+    fn alarm_of(&self, machine: &str) -> String {
+        self.fleet.journal().units(machine).remove(0).alarm
+    }
+}
+
+/// Места в пуле мало (A-37): тревога ниже восьмой доли, снята выше четверти, у каждой машины — по её воркеру.
+#[tokio::test]
+async fn cramped_pool_is_one_alarm_between_its_two_marks_for_the_machines_of_that_worker() {
+    let mut rig = rig(Settings { pool_every: Duration::from_millis(20), ..settings() }).await;
+    let (machines, hosts) = apart(&mut rig).await;
+    let unread = || Err(Failure::Retry("кластер недоступен".into()));
+    for (told, expected) in [
+        (unread(), [false, false]),
+        // Ровно восьмая доля: 128 ГиБ.
+        (Ok(pool([28, 200], 100)), [false, false]),
+        (Ok(pool([27, 200], 100)), [true, false]),
+        (unread(), [true, false]),
+        (Ok(pool([28, 27], 100)), [true, true]),
+        // Ровно четверть и больше.
+        (Ok(pool([156, 157], 100)), [true, false]),
+        (Ok(pool([157, 28], 100)), [false, false]),
+        (Ok(pool([28, 28], 100)), [false, false]),
+        (unread(), [false, false]),
+    ] {
+        rig.pool_is(told.clone()).await;
+        let up = [0, 1].map(|n| rig.alarm_of(&machines[n]).contains("место в пуле кончается"));
+        assert_eq!(up, expected, "{told:?}");
+        for (machine, host) in machines.iter().zip(&hosts) {
+            rig.untouched(machine, host).await;
+        }
+    }
+    let told = |machine: &String| {
+        let own = rig.past.iter().filter(|event| event.unit == *machine);
+        own.filter_map(|event| event.what.clone().and_then(alarm)).map(|alarm| alarm.raised).collect::<Vec<_>>()
+    };
+    assert_eq!([0, 1].map(|n| told(&machines[n])), [[true, false], [true, false]]);
+}
+
+/// Пул больше не читается: о нём судят по последнему ответу и сразу — и у новой защиты, и на новом воркере.
+#[tokio::test]
+async fn alarm_about_the_pool_follows_the_machine_to_its_worker() {
+    let mut rig = rig(Settings { pool_every: Duration::from_millis(20), ..settings() }).await;
+    let hosts = [rig.host(0).await, rig.host(1).await];
+    // У второго воркера — между порогами.
+    for (own, after) in [([27, 28], false), ([28, 27], true)] {
+        let machine = rig.machine().await;
+        rig.pool_is(Ok(pool(own, 100))).await;
+        rig.pool_is(Err(Failure::Retry("кластер недоступен".into()))).await;
+        rig.fleet.protect(&machine, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+        let text = |n: usize| format!("у воркера {} было меньше 128 ГиБ сверх запаса", WORKERS[n]);
+        assert_eq!(rig.alarm_of(&machine).contains(&text(0)), !after);
+        rig.state(&machine, State::Protected).await;
+        rig.dirty(&hosts[0], &machine, "p").await;
+        rig.released(&machine).await;
+        rig.fake.kill_vmm(&machine).expect("VMM убит");
+        rig.failed_over(&machine).await;
+        let now = rig.alarm_of(&machine);
+        assert_eq!((now.contains(&text(1)), now.is_empty()), (after, !after), "{now}");
+    }
 }
 
 #[tokio::test]
