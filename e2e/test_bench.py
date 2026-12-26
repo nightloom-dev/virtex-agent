@@ -7,6 +7,7 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -215,8 +216,10 @@ class BenchRun(Play):
             self.assertIn("vx cluster pool --json", calls[gone:after], "место в пуле — перед каждым раундом")
         agent = ["lazarus-guest" in call for call in calls if call.startswith("vx machine create")]
         self.assertEqual(agent, [True, True, False], "в контроле машина без агента")
-        loads = [(i > nets[-1], "--verify-s" in c) for i, c in enumerate(calls) if "--history" in c]
-        self.assertEqual(set(loads), {(False, False), (True, True)}, "--verify-s — у нагрузок контроля и только у них")
+        waits = [(i > nets[-1], re.findall(r"--verify-s (\d+)", c)) for i, c in enumerate(calls) if "--history" in c]
+        self.assertEqual({len(wait) for _, wait in waits}, {1})
+        series, control = ({int(wait[0]) for late, wait in waits if late is it} for it in (False, True))
+        self.assertLess(max(series), min(control), "контроль ждёт ещё и возвращения узла")
         started = [call for call in calls[nets[-1] :] if call.startswith("vx machine start ")]
         self.assertEqual(len(started), 1, "после vmm машину без агента поднимаем сами")
         self.assertEqual(self.connected(), {6379, 5432, 22}, "до нагрузки контроль дождался портов снаружи")

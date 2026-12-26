@@ -136,16 +136,10 @@ control_round() {
 
 # Всё, что завёл раунд, убирается вместе с ним: место в пуле возвращает только удаление дисков (A-37).
 round_end() {
-    local code=$? rc pid
+    local code=$? rc
     trap '' INT TERM HUP
     set +e
     ((code == 0)) || say "раунд ${RUN##*/} прерван, код $code${WHY:+ — $WHY}"
-    # SIGKILL: по SIGTERM нагрузка ещё долго сверялась бы с машиной, которой уже нет.
-    # Сначала дети: ssh этой нагрузки без неё остался бы жить.
-    for pid in "${!LOAD[@]}"; do
-        pkill -KILL -P "$pid"
-        { kill -KILL "$pid" && wait "$pid"; } 2>/dev/null
-    done
     [[ -z ${CLOCK:-} ]] || clock_stop
     [[ -z ${HEALTH:-} ]] || kill "$HEALTH" 2>/dev/null
     unit_cleanup >>"$RESULT" 2>&1

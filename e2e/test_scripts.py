@@ -4,6 +4,7 @@
 """
 
 import collections
+import contextlib
 import json
 import os
 import pathlib
@@ -28,6 +29,7 @@ REAL = ROOT / "deploy/run/testdata/vx"  # ответы настоящего vx; 
 MACHINE = json.loads((REAL / "machine-create.out").read_text(encoding="utf-8"))
 ADDRESS = next(device["address"] for device in MACHINE["shape"]["devices"] if device["kind"] == "net")
 PERIOD = 250 * MS
+WAIT_S = "40"  # время стенда: по секунде на попытку
 EARLY = 7  # чужих пакетов tcpdump успевает посчитать до установки фильтра
 OFF = "lazarus.protect=off"
 
@@ -83,7 +85,8 @@ class Call(socketserver.StreamRequestHandler):
     def handle(self):
         count = int(self.rfile.readline())
         words = [b"".join(iter(lambda: self.rfile.read(1), b"\0")).decode() for _ in range(count + 1)]
-        self.say("x", self.server.stand.answer(self, words[0], words[1:]) or 0)
+        with contextlib.suppress(BrokenPipeError):  # нагрузку убили: отвечать уже некому
+            self.say("x", self.server.stand.answer(self, words[0], words[1:]) or 0)
 
     def say(self, kind, text):
         self.wfile.write("".join(f"{kind}{line}\n" for line in str(text).splitlines()).encode())
@@ -118,6 +121,8 @@ class Stand:
         "refused": 0,  # столько команд нагрузки отклонил Redis
         "shut": False,  # нагрузка не подключилась
         "lossy": False,  # отчёт по папке прогона красный
+        "unread": 0,  # столько ключей нагрузка не прочитала обратно
+        "absent": 0,  # столько клиентов не подключилось
         "windows": False,  # контроллер умеет окна компактификации
         "pool": None,  # ответ vx cluster pool
         "slow": False,  # кластер успел счесть воркер мёртвым
@@ -216,6 +221,9 @@ class Stand:
                 return self.fault(call, *args)
             if name == "lazarus-bench" and args[0] == "report":
                 pathlib.Path(args[3] + ".md").write_text("отчёт по папке прогона\n", encoding="utf-8")
+                groups = {"redis/capped": {"never_connected": 0}, "redis/plain": {"never_connected": self.absent}}
+                made = {"losses": {"unread": self.unread}, "connections": groups}
+                pathlib.Path(args[3] + ".json").write_text(json.dumps(made), encoding="utf-8")
                 return int(self.lossy)
             if name == "ssh" and "exec tcpdump" not in line:
                 return self.ssh(call, args, line)
@@ -234,6 +242,8 @@ class Stand:
 
     def record(self, args):
         """Первая запись нагрузки: до неё сценарий отказа не устраивает."""
+        if int(args[args.index("--verify-s") + 1]) < int(WAIT_S):
+            self.wrong.append(f"обратное чтение ждёт машину меньше {WAIT_S} с: {args}")
         outcome = "unknown" if args[0] == self.unwritten else "ok"
         path = pathlib.Path(args[args.index("--history") + 1])
         path.write_text(f'{{"op":"write","outcome":"{outcome}"}}\n', encoding="utf-8")
@@ -580,7 +590,7 @@ class Play(unittest.TestCase):
                     "PATH": f"{self.home / 'stub'}:{os.environ['PATH']}",
                     "HOME": str(self.home),
                     "STAND": str(server.server_address[1]),
-                    "E2E_WAIT_S": "40",  # время стенда: по секунде на попытку
+                    "E2E_WAIT_S": WAIT_S,
                     "VIRTAX_API": "https://stand.invalid",
                     "VIRTAX_API_KEY": KEY,
                     "LAZARUS_CTRL": "ctrl.invalid:7600",
@@ -690,6 +700,8 @@ class Scripts(Play):
         for why, want, stand in [
             ("failover: 5 из 5", 0, Stand(late=9)),
             ("отчёт по папке прогона", 1, Stand(lossy=True)),
+            ("НАРУШЕНИЕ: не прочитано ключей: 3", 1, Stand(unread=3)),
+            ("НАРУШЕНИЕ: не подключилось клиентов: 1", 1, Stand(absent=1)),
             ("шаг DISKS вместо FENCED", 1, Stand(third=swapped)),
             ("boot_id сменился: b1 → b2", 1, Stand(cold=True)),
             ("контроллер перезапускался", 1, Stand(on={"events": human})),
