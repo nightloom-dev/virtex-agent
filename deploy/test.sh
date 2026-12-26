@@ -105,7 +105,8 @@ mode=$1
 result_start probe
 tidy() {
     # Записанные ответы настоящего vx: имена узлов в них должны дожить до файла, адреса — нет.
-    cat "$ROOT/deploy/run/testdata/vx/node-list-cluster.out" "$ROOT/deploy/run/testdata/vx/events-failover.out"
+    cat "$ROOT/deploy/run/testdata/vx/node-list-cluster.out" "$ROOT/deploy/run/testdata/vx/events-failover.out" \
+        "$ROOT/deploy/run/testdata/vx/point-pin.out"
     echo "no such identity: /home/stand-operator/.ssh/id_ed25519" >&2
     # Так ssh называет узел и промежуточных, если LAZARUS_*_SSH — псевдоним из ~/.ssh/config.
     echo "ssh: connect to host real-name.example.net port 22: через outer-gate.example.org, jump.example.org, bastion" >&2
@@ -157,7 +158,7 @@ Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <а�
     done
     if [[ -z ${4:-} ]]; then
         for want in "no such identity: /home/<адрес>/.ssh/id_ed25519" '"at": "<адрес>"' '"name": "ctl-0"' \
-            '"name": "worker-0"' '"name": "worker-1"' '"name": "ingress-0"' '"node":"worker-1"'; do
+            '"name": "worker-0"' '"name": "worker-1"' '"name": "ingress-0"' '"node":"worker-1"' '"worker-2"'; do
             [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
         done
     fi
@@ -472,3 +473,4 @@ raft_watch STUB_NO_DESTROY=1
 "$ROOT/deploy/test-faults.sh"
 "$ROOT/deploy/test-exp-1.sh"
 "$ROOT/deploy/test-exp-3.sh"
+"$ROOT/deploy/test-exp-4.sh"

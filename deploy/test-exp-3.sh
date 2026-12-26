@@ -338,7 +338,7 @@ try release-без-связи 1 STUB_DO=release:offline <<EOF &
 - $death$no_proof 0 из 3
 EOF
 try точка-не-готова 1 STUB_STUCK_AT=1 <<EOF &
-ошибка: точка не готова (not-ready): не готова за 2 с: its capture as point pnt_
+ошибка: Capture кончился как not-ready. не готова за 2 с: its capture as point pnt_
 $why
 - $held$no_proof 0 из 3
 EOF
