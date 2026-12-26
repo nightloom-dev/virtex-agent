@@ -84,8 +84,8 @@ fn port_line(p: &PublicPort) -> String {
     format!("{} :{} to={:?} from={:?} name={:?} labels={:?}", p.id, p.port, p.to, p.from, p.name, p.labels)
 }
 
-fn disk_names(disks: &Vec<Disk>) -> String {
-    let mut names: Vec<_> = disks.iter().map(|d| format!("{}:{}", d.name, d.frozen)).collect();
+fn disk_names(disks: &impl AsRef<[Disk]>) -> String {
+    let mut names: Vec<_> = disks.as_ref().iter().map(|d| format!("{}:{}", d.name, d.frozen)).collect();
     names.sort();
     format!("{names:?}")
 }
