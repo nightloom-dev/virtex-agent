@@ -11,15 +11,14 @@ RUN apt-get update \
 COPY --chmod=755 start.sh /start.sh
 
 # Машина не пишет на диск после старта (ADR-0023): /etc, /root и /var/log — ссылки в /run, сами каталоги — рядом.
-# Ссылки делаются отдельной стадией: переименовывать /etc на месте мешают точки монтирования. Относительная ссылка
-# os-release из копии в /run вела бы мимо /usr.
+# /etc ведёт в сам /run: до /start.sh virtax-init кладёт туда hosts и resolv.conf, ссылка на каталог, которого в пустом
+# /run ещё нет, — отказ (File exists). Отдельная стадия: переименовать /etc на месте мешают точки монтирования.
 FROM ubuntu:24.04 AS pack
 COPY --from=base / /rootfs/
 RUN cd /rootfs \
-    && mv etc etc.disk && ln -s /run/etc etc \
+    && mv etc etc.disk && ln -s /run etc \
     && mv root root.disk && ln -s /run/root root \
-    && mv var/log var/log.disk && ln -s /run/log var/log \
-    && ln -sfn /usr/lib/os-release etc.disk/os-release
+    && mv var/log var/log.disk && ln -s /run/log var/log
 
 FROM scratch
 COPY --from=pack /rootfs/ /

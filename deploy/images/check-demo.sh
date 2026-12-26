@@ -22,7 +22,7 @@ while read -r layer; do
     fi
     tar -tvf "$work/image/$layer" >>"$work/listing"
 done <"$work/layers"
-grep -q ' etc -> /run/etc$' "$work/listing" || die "в образе /etc — не ссылка на /run/etc"
+grep -q ' etc -> /run$' "$work/listing" || die "в образе /etc — не ссылка на /run"
 # Без start.sh /etc пуст: читаем копию на диске. Годится только код 1 — файл прочитан, хешей нет.
 rc=0
 # shellcheck disable=SC2016
@@ -32,9 +32,11 @@ docker run --rm "$LAZARUS_DEMO_IMAGE" grep -E '^[^:]*:\$' /etc.disk/shadow || rc
 ssh-keygen -q -t ed25519 -N "" -f "$work/id"
 password=check-$RANDOM$RANDOM
 # docker заменяет ссылку /etc из образа каталогом со своими монтированиями. Возвращаем ссылку, как в образе, и отнимаем
-# CAP_SYS_ADMIN, нужный только для этого: start.sh стартует с пустым /run и без права на remount.
+# CAP_SYS_ADMIN, нужный только для этого: start.sh стартует с пустым /run и без права на remount. mkdir -p до него — как
+# virtax-init: на ссылке в никуда он падает.
 # shellcheck disable=SC2016
-relink='[ -L /etc ] || { umount /etc/hosts /etc/hostname /etc/resolv.conf && rm -rf /etc && ln -s /run/etc /etc; } || exit 1
+relink='[ -L /etc ] || { umount /etc/hosts /etc/hostname /etc/resolv.conf && rm -rf /etc && ln -s /run /etc; } || exit 1
+mkdir -p /etc || exit 1
 exec setpriv --bounding-set=-sys_admin /start.sh'
 docker run -d --name "$box" --cap-add SYS_ADMIN --security-opt apparmor=unconfined --tmpfs /run --tmpfs /tmp \
     -e LAZARUS_DEMO_PASSWORD="$password" -e LAZARUS_SSH_KEY="$(<"$work/id.pub")" \
@@ -53,7 +55,8 @@ check() { # когда
     ((i < 60)) || { docker logs "$box" >&2; die "$1: ssh с ключом не пускает"; }
 
     for i in /etc /root /var/log; do
-        [[ $(docker exec "$box" sh -c "test -L $i && readlink -f $i") == /run/* ]] || die "$1: $i — не ссылка в /run"
+        [[ $(docker exec "$box" sh -c "test -L $i && readlink -f $i") =~ ^/run(/|$) ]] ||
+            die "$1: $i — не ссылка в /run"
     done
     [[ $(docker exec "$box" cat /root/.ssh/authorized_keys) == "$(<"$work/id.pub")" ]] ||
         die "$1: authorized_keys не на месте"
