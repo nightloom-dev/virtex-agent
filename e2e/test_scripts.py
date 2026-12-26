@@ -671,6 +671,19 @@ class Scripts(Play):
         self.assertEqual((code, "не подключились: timed out. The public port" in out), (1, True), out)
         self.assertEqual(stand.back, 0, "агента уже незачем трогать")
 
+    def test_load_that_died_before_its_first_write(self):
+        script = """. "$(dirname "$0")/lib.sh"
+            MACHINE=mch_1 RUN=$(mktemp -d)
+            load_start ssh && loads_written"""
+        (self.home / "e2e/try.sh").write_text(script, encoding="utf-8")
+        for why, stand in [
+            ("load ssh-1: lazarus-bench: не подключились: timed out", Stand(shut=True)),
+            ("load ssh-1 ended before its first write", Stand(unwritten="ssh", on={"": Stand.disconnect})),  # первой же паузой
+        ]:
+            with self.subTest(why):
+                code, out = self.play("try.sh", stand)
+                self.assertEqual((code, why in out, "timed out waiting" in out), (1, True, False), out)
+
     def test_more_epochs_asked_inside_a_window(self):
         """Номер эпохи в открытом окне отступает к базовой: считай мы по нему, хватило бы конца окна."""
         script = """. "$(dirname "$0")/lib.sh"

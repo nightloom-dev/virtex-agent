@@ -104,6 +104,11 @@ strike() {
         tell "Press Enter to kill $NODE."
         read -r || die "--wait: no Enter on stdin"
     fi
+    # Окно могло открыться, пока шла подготовка. Это показ: в сериях отказов (failover в unit.sh) окна не обходим.
+    if [[ -n $PROTECT ]] && unit_is '.window != null'; then
+        tell "A compaction window is open: a failure now could lose the memory. Waiting for it to close."
+        within "$E2E_WAIT_S" "the end of the compaction window" standby_ready
+    fi
     if [[ $KIND == cut ]]; then tell "Cutting $NODE off the network now."; else tell "Rebooting $NODE now."; fi
     watch_start
     if [[ $KIND == cut ]]; then fault_cut "$NODE" "$CUT_S"; else fault_reboot "$NODE"; fi
@@ -150,9 +155,10 @@ keep() {
     machine_cleanup() { rm -rf "$OWNED"; }
     tell ""
     tell "Kept the machine $now. SSH key: $SECRETS/demo/key-${RUN_LABEL#*=}"
-    tell "To unprotect and remove it:"
-    tell "  vx machine update $now --label lazarus.protect=off && vx machine stop $now --force &&"
-    tell "      vx machine wait $now stopped && vx machine remove $now"
+    tell "To unprotect and remove it (after a failover its id is new):"
+    tell "  m=\$(vx machine list --label $RUN_LABEL --json | jq -r '.machines[0].id')"
+    tell "  vx machine update \$m --label lazarus.protect=off && vx machine stop \$m --force &&"
+    tell "      vx machine wait \$m stopped && vx machine remove \$m"
     tell "Then what it used (vx port release ID; vx point|disk|network remove ID):"
     for kind in port point disk network; do tell "  vx $kind list --label $RUN_LABEL"; done
 }

@@ -136,7 +136,7 @@ failover_steps() {
 # judge N — по сводкам и историям: кто жив. Жив — не оборван и получил ответ на запрос, посланный после Promote.
 judge() {
     local file name history client group state first why report count rc
-    local -a bad=() unsure=()
+    local -a bad=() unsure=() checks=()
     local -A alive=() total=()
     local counted=''
     head_row "нагрузка" "клиент" "группа" "соединение" "первый ответ от отказа, мс" "почему"
@@ -166,12 +166,13 @@ judge() {
         report=$(lazarus-bench check "$history") || rc=$?
         ((rc < 2)) || die "история $name не разобрана"
         count=$(jq '.violations | length' <<<"$report")
-        say ""
-        say "lazarus-bench check, $name: нарушений $count"
+        checks+=("lazarus-bench check, $name: нарушений $count")
         ((count == 0)) || bad+=("история $name: нарушений $count, первое — $(jq -c '.violations[0]' <<<"$report")")
         jq -e '.same != false' "$file" >/dev/null || bad+=("$name: память оболочки не та (PID, boot_id или uptime)")
         jq -e '.unread == 0' "$file" >/dev/null || unsure+=("$name: не всё прочитано после прогона, потери не видны")
     done
+    say ""
+    for why in "${checks[@]}"; do say "- $why"; done
     say ""
     if ((STALL > EXP2_STALL_S * 1000)); then
         say "Попытка не засчитана: после Promote выпуск стоял $STALL мс — сбой вокруг."
@@ -483,7 +484,8 @@ fi
 PLACE=${NODE/worker/worker-}
 if part dead-after && [[ -n ${LAZARUS_CTRL:-} ]]; then
     need_cmd lazarus
-    units=$(lazarus status --json | jq -er '.units | length') || die "контроллер не отвечает, а LAZARUS_CTRL задан"
+    # Машину в FAILED ложная смерть уже не пересадит.
+    units=$(lazarus status --json | jq -er '[.units[] | select(.state != "FAILED")] | length') || die "контроллер не отвечает, а LAZARUS_CTRL задан"
     ((units == 0)) || die "на стенде защищённые машины ($units): ложная смерть их пересадит, сначала сними защиту"
 fi
 

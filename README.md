@@ -129,8 +129,8 @@ is protected again. `just chaos cut --keep-ssh` leaves ssh to the cut-off worker
 Both need a cluster with the controller and the services in it (step 5), `lazarus` and `lazarus-bench` built with
 `cargo build --release`, and three more values in `.env`: `LAZARUS_CTRL` (address and port 7600 of the controller),
 `LAZARUS_TOKEN` (from `.lazarus-state/operator-token`) and `LAZARUS_FAULT_NODES`, the list of servers they may bring
-down, for example `"worker1 worker2"`. Neither has run on a cluster
-yet: they were checked against a fake stand, and the network rules of the cut on a Linux kernel in network namespaces.
+down, for example `"worker1 worker2"`. So far both have run only on an emulated cluster: the real virtax 0.1.18 on
+virtual machines without hardware virtualization. That is a rehearsal, not a result.
 
 ### Settings on the client
 
@@ -144,7 +144,7 @@ A connection survives only if the client is patient and keeps knocking:
   frequent, so the pause does not grow longer than the failover itself. On its own it makes the connection die sooner.
   The second is how long the client waits for an answer before it gives the connection up.
 - For SSH: `ServerAliveInterval 1` and `ServerAliveCountMax 120`. With the default count `ssh` gives up after about four
-  seconds.
+  seconds. `ssh` has no option for the retry limit, so its pauses still double: 120 covers an outage of about a minute.
 
 The agent sets the same retry limits inside the machine. A program that opened its listening socket before the agent
 started keeps the old limits until it is restarted.
