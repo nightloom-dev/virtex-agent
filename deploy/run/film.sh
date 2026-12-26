@@ -30,8 +30,10 @@ for _ in {1..25}; do # прежний сервер выходит не сраз�
 done
 [[ -n $vim ]] || { echo "error: tmux did not start" >&2 && exit 1; }
 tm set-option -g status off
-# Стереть окно под курсором: just demo печатает публичный адрес. Ctrl-L перерисует экран vim, если нажат Esc.
-tm bind-key -n F12 send-keys -R '\;' clear-history '\;' send-keys C-l
+# Стереть окно под курсором: just demo печатает публичный адрес. Окну с ssh — ещё Ctrl-L: vim, если нажат Esc, перерисует
+# экран. Окну показа его слать нельзя: bash прочтёт его после показа и сотрёт итог.
+tm bind-key -n F12 send-keys -R '\;' clear-history '\;' \
+    if-shell -F '#{==:#{pane_current_command},ssh}' 'send-keys C-l'
 tm set-option -g pane-border-status top
 tm set-option -g pane-border-format ' #{@title} '
 log=$(tm split-window -dP -F '#{pane_id}' -v -l 9 -t "$vim" "${shell[@]}")

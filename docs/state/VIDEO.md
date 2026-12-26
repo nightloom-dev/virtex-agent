@@ -54,7 +54,7 @@
 
 ### 2. 0:25–0:55 — без Lazarus
 
-- `just demo --unprotected --fill 500`: та же нагрузка, та же смерть воркера, защиты нет.
+- `just demo --unprotected --fill 500 --wait`: та же нагрузка, та же смерть воркера, защиты нет.
 - В кадре: `vim` замер, потом в его окне снова `$` (команда `ssh` — с `2>/dev/null`, иначе она напечатает адрес).
   В итоге другой `boot_id`, другой `uptime`, данных в Redis 0 МиБ, потерянные записи по счёту верификатора.
 - Подпись: *Without Lazarus: the machine starts again from its disk. Memory, sessions and acknowledged writes are gone.*
