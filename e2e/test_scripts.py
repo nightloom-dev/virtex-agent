@@ -135,7 +135,7 @@ class Stand:
         "open_pool": False,  # пул на деле не закрылся
         "dies": False,  # контроллер упадёт посреди failover, а не после него
         "key": None,  # где лежит ключ Control API: guest или файл воркера
-        "late": 0,  # sshd in the machine открывает порт на столько секунд позже Redis
+        "late": 0,  # sshd в машине открывает порт на столько секунд позже Redis
         "bare": False,  # на узлах нет tcpdump
         "unwritten": "",  # команда lazarus-bench, у которой так и не появится подтверждённой записи
     }
@@ -146,7 +146,7 @@ class Stand:
         self.run, self.lock = Run(), threading.RLock()
         self.live, self.count, self.labels = {}, collections.Counter(), []
         self.loaded = self.paused = False
-        self.shell_at = None  # когда sshd in the machine откроет порт
+        self.shell_at = None  # когда sshd в машине откроет порт
         self.left = 0  # сколько эпох ещё снять без нагрузки
         self.due = self.back = 0  # когда готова следующая точка; когда агент снова ответит
         self.dropped = 0  # сколько выбросила очередь

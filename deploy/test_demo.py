@@ -32,7 +32,7 @@ class DemoStand(e2e.Stand):
         self.port, self.units, self.real_clock = port, units, real_clock
         self.losses = {**WHOLE["losses"], **(losses or {})}
         self.connections = KEPT if connections is None else connections
-        self.history, self.filled, self.cuts, self.protects = None, 0, [], 0
+        self.history, self.filled, self.cuts, self.protects, self.pauses = None, 0, [], 0, 2
 
     def record(self, args):
         super().record(args)
@@ -72,6 +72,10 @@ class DemoStand(e2e.Stand):
             self.filled += 1
             return call.out("1")
         if "--scan" in script:
+            if self.pauses:  # слова настоящего vx: машина стоит на паузе ради снимка, команда не начиналась
+                self.pauses -= 1
+                call.say("2", "error: the machine cannot do this in the phase it is in\n  phase: paused\n")
+                return 125
             return call.out("1600")
         return super().guest(call, script)
 
