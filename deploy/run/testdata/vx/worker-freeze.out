@@ -1,1 +1,1 @@
-2026-12-25T03:15:01.000000Z  INFO virtax_storage: ordered order=Freeze disk=dsk_166e1fc09cdb203d4c42
+2026-12-26T14:39:33.294999Z  INFO virtax.machine.capture{otel.name="virtax.machine.capture" virtax.machine.id=mch_f493ae81f9409079c214 virtax.point.id=pnt_169e75a19cd9f6310499 virtax.raft.position=39294}: virtax_worker::link: ordering the storage server order=Freeze { volume: VolumeName("dsk_166e1fc09cdb203d4c42"), live: LayerName("lyr_01ac481daf7abb089d60") }
