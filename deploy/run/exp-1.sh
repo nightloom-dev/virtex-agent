@@ -49,18 +49,47 @@ plain() { sed 's/\x1b\[[0-9;]*m//g'; }                                    # ст
 # worker_now — часы воркера: журнал режем по ним, а не по своим. Не ответил — пусто, и журнала за это время нет.
 worker_now() { on_worker 'date +%s.%N' || true; }
 
-# worker_journal С_МОМЕНТА — строки о слоях из журнала воркера в JOURNAL. Не прочитался — там «?», а причина в файле.
+# worker_journal С_МОМЕНТА — строки о слоях и снимках из журнала воркера в JOURNAL. Не прочитался — там «?», а причина в файле.
 worker_journal() {
     local out
     JOURNAL='?'
     if [[ -n $1 ]] && out=$(on_worker "sudo -n journalctl -u virtax-worker -o cat --since @$1"); then
-        JOURNAL=$(plain <<<"$out" | grep -iE 'layer|forget|merg|segment' || true)
+        JOURNAL=$(plain <<<"$out" | grep -iE 'layer|forget|merg|segment|order=Freeze' || true)
     elif [[ -z $JOURNAL_ERROR ]]; then
         JOURNAL_ERROR="Журнал воркера не читается: $(<"$OWNED/ssh-err")"
         say "$JOURNAL_ERROR"
     fi
 }
-forgets() { if [[ $JOURNAL == '?' ]]; then echo '?'; else grep -c Forget <<<"$JOURNAL" || true; fi; }
+
+# Время из строк virtax и событий кластера — в мс.
+JQ_MS='def ms: capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$") |
+    ((.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber)) * 1000;'
+
+# merge_of_window С_МОМЕНТА — слияния слоёв этой машины в JOURNAL: MERGED — сколько слоёв слито, MERGE_CELL — через
+# сколько мс по часам воркера первое. Строка о слиянии — virtax 0.1.18. Где в строке order=Freeze id диска — догадка;
+# такой строки не нашлось — так и пишем, а не «раньше снимка».
+merge_of_window() {
+    local first last frozen late
+    MERGED='?' MERGE_CELL='?'
+    [[ $JOURNAL != '?' ]] || return 0
+    read -r MERGED first last < <(awk -v id="id=$MACHINE " '
+        index($0, "memory are merged into one") && index($0, id) && match($0, /layers=[0-9]+/) {
+            sum += substr($0, RSTART + 7, RLENGTH - 7); if (first == "") first = $1; last = $1 }
+        END { print sum + 0, first, last }' <<<"$JOURNAL")
+    MERGE_READ=$((MERGE_READ + 1))
+    MERGE_CELL=-
+    [[ -n $first ]] || return 0
+    frozen=$(awk -v disk="$DISK([^[:alnum:]_]|$)" '/order=Freeze/ && $0 ~ disk { print $1; exit }' <<<"$JOURNAL")
+    read -r MERGE_CELL late < <(jq -rn --arg since "$1" --arg first "$first" --arg last "$last" --arg frozen "$frozen" \
+        "$JQ_MS"' "\(($first | ms) - ($since | tonumber) * 1000 | round) \(
+            if $frozen == "" then "?" else ($last | ms) > ($frozen | ms) end)"')
+    MERGE_TIMES+=("$MERGE_CELL")
+    case $late in
+        true) MERGE_CELL+=", после снимка" ;;
+        false) MERGE_EARLY=$((MERGE_EARLY + 1)) ;;
+        *) MERGE_CELL+=", снимка не видно" ;;
+    esac
+}
 
 # Строка сводки по числам на входе, по одному в строке.
 stats_row() {
@@ -72,8 +101,7 @@ stats_row() {
 
 # ready_by_events — «точка мс» от снимка до готовности по событиям кластера: в них нет дороги до машины оператора.
 ready_by_events() {
-    jq -Rrn 'def ms: capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$") |
-            ((.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber)) * 1000;
+    jq -Rrn "$JQ_MS"'
         reduce (inputs | fromjson? | select(.what == "point-captured" or .what == "point-ready")) as $e
             ({}; .[$e.point][$e.what] = $e.time) |
         to_entries[] | select(.value | length == 2) |
@@ -273,6 +301,8 @@ generations() {
     local wait=$1 g e base prev old kind window_start removed_ms slept_ms epoch_start spent since total permille share
     local full=0 done_gens=0 failure='' lost='' sum=0
     local -a epochs=() # точки эпох вне окон
+    WINDOW_WAIT=$wait MERGE_READ=0 MERGE_EARLY=0 MERGE_TIMES=()
+    FIRST_CALLS=() FIRST_READY=() LAST_CALLS=() LAST_READY=() LAST_GENERATION=1
     say ""
     say "### Поколения: $EXP1_GENERATIONS по $EXP1_EPOCHS эпох, полная компактификация каждое $EXP1_FULL_EVERY-е, \
 выдержка $wait с"
@@ -294,6 +324,7 @@ generations() {
             [[ -z $prev ]] || point_drop "$prev"
             prev=$CAPTURE_ID
             epochs+=("$CAPTURE_ID")
+            epoch_cost "$g"
             spent=$(($(now_ms) - epoch_start))
             ((spent >= EXP1_EPOCH_MS)) || sleep "$(awk -v ms=$((EXP1_EPOCH_MS - spent)) 'BEGIN { print ms / 1000 }')"
             if ((e % 10)); then USED=- HANDED=- LAYERS=- && note "$g" "$e"; else measure "$g" "$e"; fi
@@ -312,18 +343,20 @@ generations() {
         sum=$((sum + total))
         base=$CAPTURE_ID
         measure "$g" "окно, $kind"
+        worker_journal "$since"
+        merge_of_window "$since"
         if [[ $CAPTURE_STATE != ready ]]; then
-            WINDOWS+=("| $g | $kind | $removed_ms | $slept_ms | не закрылось | $total | - |")
+            WINDOWS+=("| $g | $kind | $removed_ms | $slept_ms | не закрылось | $total | $MERGED | $MERGE_CELL |")
             failure="поколение $g, ВНУТРИ окна ($kind): $CAPTURE_ERROR"
             break
         fi
-        worker_journal "$since"
-        WINDOWS+=("| $g | $kind | $removed_ms | $slept_ms | $READY_MS | $total | $(forgets) |")
+        WINDOWS+=("| $g | $kind | $removed_ms | $slept_ms | $READY_MS | $total | $MERGED | $MERGE_CELL |")
         if [[ $kind == полная ]]; then full=$((full + 1)); else point_drop "$old"; fi
         done_gens=$g
     done
 
     windows_table
+    disk_cost
     say ""
     [[ $CAPTURE_STATE != lost ]] || lost='Не доказано'
     [[ -z $failure ]] || say "**${lost:-Отказ}**: $failure"
@@ -361,9 +394,50 @@ generations() {
 
 windows_table() {
     ((${#WINDOWS[@]})) || return 0
-    head_row поколение окно "удаление, мс" "выдержка, мс" "готовность, мс" "всего, мс" "строк Forget в журнале"
+    head_row поколение окно "удаление, мс" "выдержка, мс" "готовность, мс" "всего, мс" "слито слоёв" "слияние, мс"
     printf '%s\n' "${WINDOWS[@]}" >>"$RESULT"
+    merge_line
     WINDOWS=()
+}
+
+merge_line() {
+    local times seen="не видно" unread=$((${#WINDOWS[@]} - MERGE_READ))
+    say ""
+    if ((!MERGE_READ)); then
+        say "Выдержка $WINDOW_WAIT с: о слиянии ничего не известно — журнал воркера не прочитан."
+        return
+    fi
+    if ((${#MERGE_TIMES[@]})); then
+        times=$(printf '%s\n' "${MERGE_TIMES[@]}" | sort -n)
+        seen="через ${times%%$'\n'*}…${times##*$'\n'} мс"
+    fi
+    ((!unread)) || unread="; журнал не прочитан ещё в $unread"
+    say "Выдержка $WINDOW_WAIT с: слияние $seen, раньше снимка в $MERGE_EARLY окнах из $MERGE_READ${unread#0}."
+}
+
+# epoch_cost ПОКОЛЕНИЕ — «вызов» и «до готовности» эпохи первого и последнего поколения; базовые точки окон сюда не идут.
+epoch_cost() {
+    if (($1 == 1)); then
+        FIRST_CALLS+=("$CALL_MS") FIRST_READY+=("$READY_MS")
+        return
+    fi
+    (($1 == LAST_GENERATION)) || LAST_CALLS=() LAST_READY=()
+    LAST_GENERATION=$1
+    LAST_CALLS+=("$CALL_MS") LAST_READY+=("$READY_MS")
+}
+median() { printf '%s\n' "$@" | sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
+
+# Дорожает ли эпоха с цепочкой диска (ADR-0023). Каждый Capture — слой диска, а в поколении их EXP1_EPOCHS.
+disk_cost() {
+    local layers=$(((LAST_GENERATION - 1) * EXP1_EPOCHS)) call ready call_last ready_last
+    ((${#LAST_CALLS[@]})) || return 0
+    call=$(median "${FIRST_CALLS[@]}") call_last=$(median "${LAST_CALLS[@]}")
+    ready=$(median "${FIRST_READY[@]}") ready_last=$(median "${LAST_READY[@]}")
+    say ""
+    say "Эпоха с цепочкой диска, выдержка $WINDOW_WAIT с, медианы поколений 1 и $LAST_GENERATION: вызов $call и \
+$call_last мс, до готовности $ready и $ready_last мс. Прибавка на 100 слоёв диска: вызов \
+$((100 * (call_last - call) / layers)) мс, до готовности $((100 * (ready_last - ready) / layers)) мс."
+    LAST_CALLS=()
 }
 
 verdict() { # [ПРИПИСКА]
@@ -381,6 +455,7 @@ verdict() { # [ПРИПИСКА]
 unfinished() {
     events_stop
     windows_table
+    disk_cost
     verdict " (прогон прерван: здесь только законченное)"
 }
 events_stop() { [[ -z $EVENTS_PID ]] || kill "$EVENTS_PID" 2>/dev/null || true; }
@@ -447,7 +522,7 @@ need_cmd awk
 for memory in $EXP1_MEMORY; do mib "$memory" >/dev/null; done
 read -ra WAITS <<<"$EXP1_MERGE_WAIT"
 CHAIN_EPOCHS=$((EXP1_CHAIN_LIMIT + EXP1_CONCURRENT + 2)) WAIT_EPOCHS=$((1 + EXP1_GENERATIONS * EXP1_EPOCHS))
-LAYERS_ERROR='' JOURNAL_ERROR='' WINDOWS=() VERDICT=() EVENTS_PID=''
+LAYERS_ERROR='' JOURNAL_ERROR='' WINDOWS=() VERDICT=() EVENTS_PID='' LAST_CALLS=() LAST_GENERATION=1
 result_start exp-1
 result_cleanup unfinished
 machine_init
