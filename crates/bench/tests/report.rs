@@ -764,6 +764,35 @@ fn a_connection_that_met_only_the_loss_is_not_judged() {
     assert_eq!((&report["lost_machines"], &report["connections"]["redis/plain"]["judged"]), (&json!(1), &json!(0)));
 }
 
+/// Машину отнимает слово контроллера, а не часы: окно, открывшееся внутри интервала отказа или после него, и начатый,
+/// но не дошедший до PROMOTED failover дела не меняют. Класс отказа по-прежнему по часам. Без FAILED потери нет.
+#[test]
+fn the_controller_decides_that_the_machine_is_lost() {
+    let dir = Dir::new("edge");
+    let failed = || state(52_000_000, "FAILED");
+    let cut = json!({"kind": "reboot", "node": "worker1", "from_us": 40_000_000, "to_us": 41_000_000});
+    let cases = [
+        ("окно внутри отказа", vec![full_opened(40_500_000), failed()], 1, "unclear"),
+        ("окно после отказа", vec![full_opened(42_000_000), failed()], 1, "outside"),
+        ("failover начат", vec![full_opened(30_000_000), step(2, "VERDICT", 43_000_000), failed()], 1, "inside"),
+        ("FAILED нет", vec![full_opened(40_500_000)], 0, "unclear"),
+    ];
+    for (i, (name, events, lost, class)) in cases.into_iter().enumerate() {
+        let history = [write(1, "a", 35_000_000, 35_100_000)];
+        let files = machine(&events, std::slice::from_ref(&cut), &history, load(&[(1, "plain", None)], 3));
+        let (code, written) = dir.report(&[dir.folder(&i.to_string(), &files)]);
+        let (report, text) = written.unwrap();
+        assert_eq!(code, 0, "{name}: {text}");
+        let (losses, fault) = (&report["losses"], &report["faults"][0]);
+        assert_eq!(
+            (&report["lost_machines"], &fault["lost"], &losses["in_window"], &losses["unread"]),
+            (&json!(lost), &json!(lost == 1), &json!(3 * lost), &json!(3 - 3 * lost)),
+            "{name}"
+        );
+        assert_eq!(fault["class"].as_str().map(str::to_lowercase).as_deref(), Some(class), "{name}");
+    }
+}
+
 #[test]
 fn a_failure_without_an_open_full_window_excuses_nothing() {
     let dir = Dir::new("not-lost");
@@ -778,10 +807,9 @@ fn a_failure_without_an_open_full_window_excuses_nothing() {
         ),
         ("FAILED не последнее", vec![full_opened(30_000_000), failed(), state(45_000_000, "PROTECTED")]),
         ("FAILED нет", vec![full_opened(30_000_000), state(42_000_000, "COMPACTING")]),
-        ("окно позже отказа", vec![full_opened(40_500_000), failed()]),
         ("пропуск журнала", vec![full_opened(30_000_000), event("r1", 35_000_000, "missed", json!({})), failed()]),
         ("новый запуск", vec![full_opened(30_000_000), event("r2", 42_000_000, "state", json!({"to": "FAILED"}))]),
-        ("failover начат", vec![full_opened(30_000_000), step(2, "VERDICT", 41_000_000), failed()]),
+        ("failover вернул машину", vec![full_opened(30_000_000), step(2, "PROMOTED", 41_000_000), failed()]),
     ];
     for (i, (name, events)) in cases.iter().enumerate() {
         let history = [write(1, "a", 1_000_000, 1_100_000), closed(1, 41_000_000)];
