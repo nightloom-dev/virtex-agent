@@ -268,6 +268,14 @@ struct Host {
     _tasks: JoinSet<()>,
 }
 
+impl Host {
+    /// Только `OutputDirty`: пакет и `boot_id` — забота теста.
+    fn says_dirty(&self, machine: &str, boot_id: String) {
+        let dirty = OutputDirty { machine: machine.into(), held: 1, boot_id };
+        self.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    }
+}
+
 struct Rig {
     fake: Arc<Fake>,
     client: Client,
@@ -445,8 +453,7 @@ impl Rig {
     async fn dirty(&self, host: &Host, machine: &str, packet: &str) {
         let status = self.status(machine).await;
         self.fake.packet(machine, packet).expect("пакет");
-        let dirty = OutputDirty { machine: machine.into(), held: 1, boot_id: status.boot_id };
-        host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+        host.says_dirty(machine, status.boot_id);
     }
 
     async fn status(&self, machine: &str) -> StatusAnswer {
@@ -2668,17 +2675,9 @@ async fn late_answer_to_the_door_question_is_not_news_after_a_dirty() {
     // Вопрос уйдёт уже с этим пакетом в очереди, а ответ придёт после `Dirty` и посреди эпохи.
     let boot_id = rig.status(&machine).await.boot_id;
     rig.fake.packet(&machine, "p").expect("пакет");
-    let asked = rig.asked();
-    tokio::time::timeout(WITHIN, async {
-        while rig.asked() == asked {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("вопрос");
+    asked_more(&rig, 1).await;
     rig.fake.set_delays(Delays { ready: Duration::from_secs(1), ..Delays::default() });
-    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
-    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    host.says_dirty(&machine, boot_id);
     rig.released(&machine).await;
     assert_eq!(rig.raised("Door молчит"), 0, "{:?}", rig.alarms());
 }
@@ -2799,8 +2798,7 @@ async fn answer_to_the_door_question_after_the_epoch_is_over_is_not_news() {
     rig.fake.packet(&machine, "p").expect("пакет");
     asked_more(&rig, 1).await;
     let asked = tokio::time::Instant::now();
-    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
-    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    host.says_dirty(&machine, boot_id);
     rig.released(&machine).await;
     assert!(asked.elapsed() < lag, "эпоха кончилась раньше ответа");
     tokio::time::sleep_until(asked + lag + Duration::from_millis(500)).await;
@@ -2814,8 +2812,7 @@ async fn hung_agent_is_an_alarm_in_an_epoch_and_its_answer_ends_both() {
     let boot_id = rig.status(&machine).await.boot_id;
     rig.cloud.agent.mute.store(true, Ordering::SeqCst);
     rig.fake.packet(&machine, "held").expect("пакет");
-    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
-    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    host.says_dirty(&machine, boot_id);
     rig.agent_alarm(State::Protected).await;
     assert!(rig.fake.sent(&machine).is_empty());
 
