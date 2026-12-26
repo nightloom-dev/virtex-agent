@@ -131,17 +131,21 @@ load_wait() {
     local name=${LOAD[$1]}
     wait "$1" || die "load $name: $(<"$RUN/load-$name.err"). The public port lets in LAZARUS_CLIENTS only"
 }
-# load_stop — остановить все. Отказы Redis (кончилась память) — провал: такая нагрузка не нагрузка.
+# load_end PID — дождаться нагрузки и разобрать её конец. Отказы Redis (кончилась память) — провал: такая нагрузка не
+# нагрузка.
+load_end() {
+    local refused
+    load_wait "$1"
+    refused=$(jq -r '.refused | select((.count // 0) != 0) | "\(.count), first: \(.first)"' \
+        "$RUN/load-${LOAD[$1]}.json") || die "load ${LOAD[$1]}: its summary cannot be parsed"
+    [[ -z $refused ]] || die "Redis refused commands of the load: $refused"
+    unset "LOAD[$1]"
+}
+# load_stop — остановить все.
 load_stop() {
-    local pid refused
+    local pid
     kill -TERM "${!LOAD[@]}" 2>/dev/null || true
-    for pid in "${!LOAD[@]}"; do
-        load_wait "$pid"
-        refused=$(jq -r '.refused | select((.count // 0) != 0) | "\(.count), first: \(.first)"' \
-            "$RUN/load-${LOAD[$pid]}.json")
-        [[ -z $refused ]] || die "Redis refused commands of the load: $refused"
-        unset "LOAD[$pid]"
-    done
+    for pid in "${!LOAD[@]}"; do load_end "$pid"; done
 }
 # load_alive — у каждой нагрузки цело хоть одно соединение.
 load_alive() {
