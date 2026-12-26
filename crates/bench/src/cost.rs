@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::Offset;
 use crate::plot;
-use crate::report::{self, Event, Folder, Found, Header, outside, render};
+use crate::report::{self, Event, Folder, Found, Header, Text};
 use crate::summary::percentile;
 
 const MINUTE_US: i64 = 60_000_000;
@@ -288,7 +288,11 @@ fn head(out: &mut String, title: &str, h: &Header) -> std::fmt::Result {
 }
 
 fn tail(out: &mut String, violations: &[Found], unread: usize, notes: &[String]) -> std::fmt::Result {
-    writeln!(out, "\n- violations outside windows: {}, unread keys: {unread}", outside(violations))?;
+    writeln!(
+        out,
+        "\n- violations outside windows: {}, unread keys: {unread}",
+        violations.iter().filter(|f| !f.violation.in_window).count()
+    )?;
     for note in notes {
         writeln!(out, "- note: {note}")?;
     }
@@ -304,13 +308,9 @@ fn ms(us: Option<i64>) -> Option<f64> {
     us.map(|us| us as f64 / 1e3)
 }
 
-impl Soak {
-    pub fn broken(&self) -> bool {
-        outside(&self.violations) > 0
-    }
-
-    pub fn markdown(&self) -> String {
-        render(|out| self.write(out))
+impl Text for Soak {
+    fn found(&self) -> &[Found] {
+        &self.violations
     }
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
@@ -350,7 +350,9 @@ impl Soak {
         }
         tail(out, &self.violations, self.unread, &self.notes)
     }
+}
 
+impl Soak {
     pub fn svg(&self) -> String {
         let epochs: Vec<(f64, f64)> = self.epoch_ms.iter().map(|m| (m.minute as f64 + 0.5, m.p50)).collect();
         plot::soak(self.seconds / 60.0, &self.used, &epochs, &self.closed)

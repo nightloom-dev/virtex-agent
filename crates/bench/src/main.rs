@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use lazarus_bench::check::{FailuresFile, check};
 use lazarus_bench::cost;
 use lazarus_bench::history::parse;
-use lazarus_bench::report::{self, Folder};
+use lazarus_bench::report::{self, Folder, Text as _};
 
 #[derive(Parser)]
 #[command(name = "lazarus-bench")]
