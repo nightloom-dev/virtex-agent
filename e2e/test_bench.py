@@ -83,6 +83,7 @@ class Bench(Stand):
             self.machine, now = f"mch_{self.count['machine']}", self.run.now
             self.run = Run(unit=self.machine)
             self.run.now, self.worker, self.seen, self.labels, self.guarded = now, "worker-1", 0, [], False
+            self.dead = None
         return answer
 
     def lazarus(self, call, args):
@@ -134,10 +135,12 @@ class Bench(Stand):
         value = None if self.lost_at > max(start, lost) else path.stem
         read = {"client": 2, "conn": 2, "op": "read", "value": value, "key": path.stem, "call_us": end - MS}
         read |= {"return_us": end, "outcome": "ok"}
-        with path.open("a", encoding="utf-8") as f:
-            f.write(line(read))
+        unread = int(self.dead is not None)  # машины нет: читать не из чего
+        if not unread:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(line(read))
         client = {"client": 1, "group": "plain", "acked": 1, "closed": None, "longest_us": MS}
-        summary = {"clients": [client], "acked": 1, "seconds": (end - start) / SECOND, "rps": 1.0, "unread": 0}
+        summary = {"clients": [client], "acked": 1, "seconds": (end - start) / SECOND, "rps": 1.0, "unread": unread}
         call.out(json.dumps({**summary, "refused": {"count": 0, "first": None}}))
 
 
@@ -259,6 +262,41 @@ class BenchRun(Play):
         self.assertEqual([name for name, row in folders.items() if row[2]], ["control", "series-002", "series-003"])
         self.assertIn("series-001", folders, "папка проваленного раунда остаётся")
         self.assertEqual(len(self.reports()["bench"]["faults"]), 6)
+
+    def test_machine_lost_in_the_full_window(self):
+        code, out = self.bench(stand := Bench(failed={2: "FULL"}))
+        self.assertEqual((code, "итог: успех" in out), (0, True), out)
+        self.assertIn("машин потеряно в полном окне: 1\n", out)
+        self.assertIn("машина потеряна в полном окне (SPEC §4.4): окно нечем закрыть", out)
+        # Отказ, отнявший машину, в счёт не идёт: его вид повторяет следующая, и отказов добирают до шести.
+        rounds = {name: (row[0], row[2]) for name, row in self.folders().items() if name != "control"}
+        expected = {
+            "series-001": (["reboot", "vmm"], True),
+            "series-002": (["vmm", "cut", "reboot"], True),
+            "series-003": (["vmm", "cut"], True),
+        }
+        self.assertEqual(rounds, expected)
+        report = self.reports()["bench"]
+        self.assertEqual((report["lost_machines"], report["losses"]["unread"]), (1, 0), out)
+        fault = next(i for i, call in enumerate(stand.calls) if call.startswith("fault vmm"))
+        journal = stand.calls.index("lazarus events", fault)
+        self.assertLessEqual(stand.calls[fault:journal].count("sleep 1"), 2, "FAILED ждать нечего")
+
+    def test_failed_outside_the_full_window_fails_the_round(self):
+        for window in (None, "GENERATION"):
+            with self.subTest(window=window):
+                shutil.rmtree(self.home / ".lazarus-state/runs", ignore_errors=True)
+                code, out = self.bench(Bench(failed={2: window}), failures=3)
+                self.assertEqual((code, "раунд series-001 провален" in out), (1, True), out)
+                self.assertIn("защита FAILED: окно нечем закрыть", out)
+                self.assertNotIn("не дождались", out)
+                self.assertFalse(self.folders()["series-001"][2], out)
+                self.assertIn("машин потеряно в полном окне: 0\n", out)
+
+    def test_machines_lost_before_any_failover_stop_the_series(self):
+        code, out = self.bench(Bench(failed=dict.fromkeys((1, 2, 3), "FULL")))
+        self.assertEqual((code, "потеряли машину до первого failover — стоп" in out), (1, True), out)
+        self.assertEqual([row[2] for row in self.folders().values()], [True, True, True], out)
 
     def test_three_failed_rounds_stop_the_series(self):
         code, out = self.bench(stand := Bench(shut=True))
