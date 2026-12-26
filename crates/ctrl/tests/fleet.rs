@@ -17,7 +17,7 @@ use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
     Alarm, Answered, CtrlSaid, EpochDone, Event, EventsRequest, FailoverStep, Heartbeat, HostSaid, OutputDirty,
     PromoteRequest, ProtectRequest, ReleaseRequest, State, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
-    UnitsRequest, WindowKind, WindowOpened, WindowReason,
+    UnitsRequest, WindowKind, WindowOpened, WindowReason, Worker,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
@@ -1453,14 +1453,7 @@ async fn new_machine_whose_vmm_is_killed_before_the_agent_answers_is_raised_agai
 async fn silent_standby_leaves_the_machine_on_its_own_worker() {
     let mut case = doomed(settings()).await;
     case.hosts[1] = None;
-    case.rig.fake.kill_worker(WORKERS[1]);
-    tokio::time::timeout(WITHIN, async {
-        while case.rig.fleet.workers().iter().any(|worker| worker.name == WORKERS[1] && worker.linked) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("хост резервного не слышен");
+    case.rig.killed(1, |worker| !worker.linked).await;
     case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
     case.rig.failed_over(&case.unit).await;
     let new = case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[0]).await;
@@ -1469,25 +1462,29 @@ async fn silent_standby_leaves_the_machine_on_its_own_worker() {
 }
 
 impl Rig {
-    /// Хоста у воркера нет, а кластер уже считает его мёртвым.
-    async fn buried(&self, n: usize) {
+    /// Убивает воркер `n` и ждёт, пока контроллер не увидит `seen`.
+    async fn killed(&self, n: usize, seen: fn(&Worker) -> bool) {
         self.fake.kill_worker(WORKERS[n]);
         tokio::time::timeout(WITHIN, async {
-            while self.fleet.workers().iter().any(|worker| worker.name == WORKERS[n] && (worker.alive || worker.linked))
-            {
+            while !self.fleet.workers().iter().any(|worker| worker.name == WORKERS[n] && seen(worker)) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("воркер мёртв");
+        .expect("воркер убит");
     }
+}
+
+/// Хоста у воркера нет, а кластер уже считает его мёртвым.
+fn buried(worker: &Worker) -> bool {
+    !worker.alive && !worker.linked
 }
 
 #[tokio::test]
 async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_host_returns() {
     let mut case = doomed(settings()).await;
     case.hosts[1] = None;
-    case.rig.buried(1).await;
+    case.rig.killed(1, buried).await;
     // Хост воркера машины пропал вместе с перезагрузкой и не вернулся: агент отвечает запасным путём.
     case.hosts[0] = None;
     case.rig.reboot(WORKERS[0]);
@@ -1503,7 +1500,7 @@ async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_
 async fn with_both_workers_dead_the_standby_is_awaited_and_status_still_shows_the_old_machine() {
     let mut case = doomed(settings()).await;
     case.hosts = [None, None];
-    case.rig.buried(1).await;
+    case.rig.killed(1, buried).await;
     case.rig.fake.kill_worker(WORKERS[0]);
     case.rig.state(&case.unit, State::Fencing).await;
     let expected = format!("ждём резервный {}", WORKERS[1]);
