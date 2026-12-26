@@ -15,6 +15,10 @@ use crate::journal::Journal;
 /// Причина тревоги; порядок — порядок текстов.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cause {
+    /// Новую машину теряем раз за разом.
+    Attempts,
+    /// Оба воркера мертвы: ждём резервный.
+    Workers,
     /// Резервный воркер там же, где машина.
     Standby,
     /// Стоянки нет или порты на неё не переведены.
@@ -85,11 +89,11 @@ impl Alarms {
         });
     }
 
-    /// Снимает все: они были о машине, которой больше нет.
+    /// Снимает все, что были о машине, которой больше нет. Счёт потерянных машин — о защите: его тревога остаётся.
     pub(crate) fn clear(&self) {
         let mut silence = lock(&self.silence);
         *silence = Silence { since: None, cleared: Instant::now() };
-        self.change(BTreeMap::clear);
+        self.change(|raised| raised.retain(|cause, _| *cause == Cause::Attempts));
     }
 
     fn change(&self, change: impl FnOnce(&mut BTreeMap<Cause, String>)) {

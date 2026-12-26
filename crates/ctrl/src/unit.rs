@@ -386,23 +386,22 @@ impl Runner {
                 self.points(vec![*point]);
             }
             Done::Points(points) => self.points(points),
-            // Во время failover это решает его первый шаг: после решения защиту уже не кончить (ADR-0021).
-            Done::Machine(_, now) if !self.failing_over() && cloud::unprotected(now.as_deref()).is_some() => {
-                self.ended = cloud::unprotected(now.as_deref());
-            }
-            // Пропажа во время failover — наших рук дело.
-            Done::Machine(_, None) => {}
+            // Во время failover читается старая машина, а пропажа — наших рук дело. Конец защиты решает первый шаг:
+            // после решения её уже не кончить (ADR-0021). Показанный воркер назначает шаг CREATED, не это чтение.
+            Done::Machine(..) if self.failing_over() => {}
             // Мы машину не останавливали: остановленная потеряна.
-            Done::Machine(_, Some(now)) if now.phase == Phase::Stopped => {
+            Done::Machine(_, Some(now)) if cloud::unprotected(Some(&now)).is_none() && now.phase == Phase::Stopped => {
                 let why = format!("машина остановилась на {}", self.worker);
                 self.apply(Event::NodeDead, &why);
             }
-            Done::Machine(_, Some(now)) => {
+            Done::Machine(_, Some(now)) if cloud::unprotected(Some(&now)).is_none() => {
                 self.waiting(now.waiting.as_deref());
                 if let Some(worker) = now.on {
                     self.settle(worker.to_string());
                 }
             }
+            // Метка `off` или записи нет.
+            Done::Machine(_, now) => self.ended = cloud::unprotected(now.as_deref()),
             Done::Late(point, read, agent) => self.late(point, read, agent),
             Done::Polled(answer) => {
                 self.polling = false;
@@ -451,7 +450,6 @@ impl Runner {
         self.standby.clone_from(&failover.standby);
         // Тревоги были о старой машине.
         self.alarms.clear();
-        self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
         self.settle(failover.to.clone());
         match status {
             Some(status) => {
@@ -481,10 +479,7 @@ impl Runner {
         self.alarms.clear();
         self.missed = 0;
         self.common.journal.update(&self.unit, |unit, _| unit.term = term);
-        // Неслышному резервному машину не отдать: тогда поднимаем там же, если слышен её воркер.
-        let heard = |worker: &str| self.common.link.heard(worker).0 && !self.common.silent(worker);
-        let here = !heard(&self.standby) && heard(&self.worker);
-        let to = if here { self.worker.clone() } else { self.standby.clone() };
+        let to = self.choose();
         let standby = if to == self.worker { self.standby.clone() } else { self.worker.clone() };
         let failover = Arc::new(Recovery {
             unit: self.unit.clone(),
@@ -500,6 +495,35 @@ impl Runner {
             memo: Default::default(),
         });
         self.failover = Some(failover);
+    }
+
+    /// Где поднимать (ADR-0006): слышный резервный, иначе слышный воркер машины; не слышен ни один — живой по словам
+    /// кластера, в том же порядке: перезагрузившийся воркер жив раньше, чем вернулся поток его хоста.
+    fn choose(&self) -> String {
+        let heard = |worker: &&String| self.common.link.heard(worker).0 && !self.common.silent(worker);
+        let both = [&self.standby, &self.worker];
+        let found = both.into_iter().find(heard).or_else(|| both.into_iter().find(|w| self.common.alive(w)));
+        if found.is_none() {
+            let (standby, worker) = (&self.standby, &self.worker);
+            let text = format!("воркеры {standby} и {worker} мертвы: ждём резервный {standby}");
+            self.alarms.set(Cause::Workers, Some(text));
+        }
+        found.unwrap_or(&self.standby).clone()
+    }
+
+    /// Потери новых машин подряд: со второй — тревога до подтверждённой базовой точки, на пределе — что делать человеку.
+    fn attempts(&self) {
+        let lost = self.machine.lost();
+        let repeated = (lost >= 2).then(|| format!("новую машину теряем раз за разом: {lost}"));
+        let text = match self.machine.e_last() {
+            Some((epoch, point)) if self.machine.state() == State::Failed && lost > 0 => Some(format!(
+                "новую машину теряем раз за разом: {lost}; больше не поднимаем: поднимайте руками из точки {} \
+                 (эпоха {epoch})",
+                point.0
+            )),
+            _ => repeated,
+        };
+        self.alarms.set(Cause::Attempts, text);
     }
 
     /// Удаляет все точки и диски старых машин: новая базовая подтверждена, поднимать из них больше нечего.
@@ -530,6 +554,7 @@ impl Runner {
             let base_epoch = self.machine.e_last().map_or(0, |(epoch, _)| epoch);
             self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
         }
+        self.alarms.set(Cause::Attempts, None);
         self.alarms.clear();
         let (from, to) = (self.state(), proto::State::Unspecified);
         tracing::info!(unit = self.unit, machine = self.id, ?from, why, "защита окончена");
@@ -574,13 +599,15 @@ impl Runner {
     fn stand_by(&mut self) {
         while self.boot_id.is_some() && self.checking.is_none() {
             let Some((standby, reply)) = self.waiting.pop_front() else { return };
-            let same = standby == self.standby;
-            // Прошлому поколению выпускать нечего, а поднимают уже на выбранном (ADR-0006).
+            // Прошлому поколению выпускать нечего, а поднимают уже на выбранном (ADR-0006). Сверяем с показанным в
+            // `Status`: с шага CREATED это уже будущий резервный.
             if self.failing_over() {
+                let same = self.common.journal.unit(&self.unit).is_some_and(|unit| unit.standby == standby);
                 let refusal = Status::failed_precondition("идёт failover: резервный воркер уже не сменить");
                 let _ = reply.try_send(if same { Ok(()) } else { Err(refusal) });
                 continue;
             }
+            let same = standby == self.standby;
             self.checking = Some((standby.clone(), reply));
             let (common, id) = (self.common.clone(), self.id.clone());
             self.spawn(async move {
@@ -665,6 +692,7 @@ impl Runner {
             self.clean();
         }
         self.windows(window);
+        self.attempts();
         if self.state() != state {
             let why = match why {
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.

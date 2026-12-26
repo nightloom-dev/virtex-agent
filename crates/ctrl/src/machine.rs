@@ -28,6 +28,8 @@ pub struct Settings {
     pub merge: Duration,
     /// Срок готовности точки (A-36). Значение — догадка.
     pub ready: Duration,
+    /// Столько новых машин подряд потеряно до их базовой точки — и следующую не поднимаем (ADR-0006).
+    pub attempts: u32,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             idle_from: 20,
             merge: Duration::from_secs(2),
             ready: Duration::from_secs(10),
+            attempts: 5,
         }
     }
 }
@@ -263,6 +266,10 @@ pub struct Machine {
     generations: u32,
     /// Точек подряд не стали готовыми за срок из-за слоёв.
     stuck: u32,
+    /// Машина поднята из точки (или поднимается), а своей подтверждённой базовой точки у неё ещё нет.
+    raised: bool,
+    /// Сколько таких машин потеряно подряд.
+    lost: u32,
     /// Когда простой кончит поколение.
     idle_at: Option<Duration>,
     /// Первый OutputDirty за время эпохи: этот вывод она могла не захватить.
@@ -294,6 +301,8 @@ impl Machine {
             chain: 0,
             generations: 0,
             stuck: 0,
+            raised: false,
+            lost: 0,
             idle_at: None,
             dirty: None,
             silent: None,
@@ -359,6 +368,11 @@ impl Machine {
     /// Открытое окно без гарантии. Отказ его не закрывает: гарантия вернётся с поднятой машиной.
     pub fn compaction(&self) -> Option<Compaction> {
         self.compaction
+    }
+
+    /// Сколько новых машин подряд потеряно до подтверждения их базовой точки.
+    pub fn lost(&self) -> u32 {
+        self.lost
     }
 
     /// Подтверждённых точек после базовой.
@@ -586,12 +600,20 @@ impl Machine {
     }
 
     /// Памяти машины больше нет. Поднимать есть из чего — FENCING с новым поколением; нет готовой точки — FAILED:
-    /// FENCING удалил бы единственную машину.
+    /// FENCING удалил бы единственную машину. FAILED и когда вышли попытки: эту машину, её диски и E_last не трогаем.
     fn lose_machine(&mut self) -> Vec<Action> {
         if self.last.is_none() {
             self.failed = true;
             return Vec::new();
         }
+        if self.raised {
+            self.lost += 1;
+            if self.lost >= self.settings.attempts {
+                self.failed = true;
+                return Vec::new();
+            }
+        }
+        self.raised = true;
         self.term += 1;
         // Молчал воркер старой машины. Окно остаётся открытым, пока не поднята новая.
         (self.silent, self.chain, self.stuck) = (None, 0, 0);
@@ -601,7 +623,7 @@ impl Machine {
     /// Точка этой эпохи готова, и машина та же: она E_last. Первая без базовой — базовая, в окне она закрывает его.
     fn confirm(&mut self, epoch: u64, point: PointId) -> Vec<Action> {
         self.depth = self.depth.saturating_add(1);
-        self.stuck = 0;
+        (self.stuck, self.lost, self.raised) = (0, 0, false);
         let kept = Kept { epoch, point, depth: self.depth };
         let closing = self.compaction.take();
         let mut actions = Vec::new();

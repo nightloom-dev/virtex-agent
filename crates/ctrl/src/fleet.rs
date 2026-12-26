@@ -68,6 +68,11 @@ impl Common {
     pub(crate) fn silent(&self, worker: &str) -> bool {
         lock(&self.silent).contains(worker)
     }
+
+    /// Жив ли воркер по последним словам кластера.
+    pub(crate) fn alive(&self, worker: &str) -> bool {
+        lock(&self.nodes).iter().any(|node| node.name == worker && node.alive)
+    }
 }
 
 /// Где защита сейчас: по этому ей отдают события. Пишет исполнитель.
@@ -113,7 +118,7 @@ impl Fleet {
         let stale = Arc::new(Notify::new());
         let mut routing = JoinSet::new();
         routing.spawn(route_link(common.clone(), units.clone(), heard));
-        routing.spawn(route_cloud(common.cloud.events(), units.clone(), stale.clone()));
+        routing.spawn(route_cloud(common.clone(), common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
         routing.spawn(restore(common.clone(), units.clone()));
         Self { common, units, _routing: routing }
@@ -121,8 +126,8 @@ impl Fleet {
 
     /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
     /// готовится дальше, конец виден в журнале. `machine` — id защиты или текущей машины. Повтор для защищаемой машины
-    /// меняет резервный воркер, после `FAILED` начинает заново под прежним id защиты. Во время failover тому же
-    /// резервному — успех, другому — отказ (ADR-0006).
+    /// меняет резервный воркер, после `FAILED` начинает заново под прежним id защиты. Во время failover резервному,
+    /// который показан в `Status`, — успех, другому — отказ (ADR-0006).
     pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
         let mut units = lock(&self.units);
@@ -261,7 +266,7 @@ async fn route_link(common: Arc<Common>, units: Units, mut heard: mpsc::Unbounde
     }
 }
 
-async fn route_cloud(mut events: mpsc::Receiver<CloudEvent>, units: Units, stale: Arc<Notify>) {
+async fn route_cloud(common: Arc<Common>, mut events: mpsc::Receiver<CloudEvent>, units: Units, stale: Arc<Notify>) {
     while let Some(event) = events.recv().await {
         match event {
             CloudEvent::Reread => {
@@ -277,6 +282,11 @@ async fn route_cloud(mut events: mpsc::Receiver<CloudEvent>, units: Units, stale
             CloudEvent::Machine { machine } => tell_machine(&units, &machine, Input::Look),
             CloudEvent::NodeHealth { node, alive } => {
                 if !alive {
+                    // Узлы перечитают позже, а воркер исполнитель выбирает уже сейчас.
+                    lock(&common.nodes)
+                        .iter_mut()
+                        .filter(|known| known.name == node)
+                        .for_each(|known| known.alive = false);
                     tell_worker(&units, &node, &Input::NodeDead { worker: node.clone() });
                 }
                 stale.notify_one();
@@ -302,10 +312,11 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
             Ok(workers) => common.link.set_workers(workers),
             Err(why) => tracing::error!(why, "список воркеров не принят"),
         }
+        // Раньше вестей о смерти: по этому списку исполнитель выбирает воркер.
+        lock(&common.nodes).clone_from(&nodes);
         for node in nodes.iter().filter(|node| !node.alive) {
             tell_worker(&units, &node.name, &Input::NodeDead { worker: node.name.clone() });
         }
-        *lock(&common.nodes) = nodes;
         for unit in lock(&units).values() {
             let _ = unit.inbox.send(Input::Nodes);
         }

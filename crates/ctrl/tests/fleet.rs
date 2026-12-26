@@ -1353,8 +1353,10 @@ async fn new_machine_that_does_not_start_is_an_alarm_and_the_standby_stays() {
     let now = rig.unit();
     assert_eq!((now.state(), now.unit.as_str()), (State::Restoring, unit.as_str()));
     assert_ne!(now.machine, unit);
-    // Резервный воркер посреди failover уже не сменить, тому же — успех.
-    for (standby, expected) in [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition))] {
+    // С шага CREATED `Status` — о новой машине: её воркер и будущий резервный.
+    assert_eq!((now.worker.as_str(), now.standby.as_str()), (WORKERS[1], WORKERS[0]));
+    // Резервный воркер посреди failover уже не сменить, показанному — успех.
+    for (standby, expected) in [(WORKERS[0], Ok(())), (WORKERS[1], Err(Code::FailedPrecondition))] {
         let answer = rig.fleet.protect(&now.machine, standby).recv().await.expect("ответ");
         assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
     }
@@ -1464,6 +1466,129 @@ async fn silent_standby_leaves_the_machine_on_its_own_worker() {
     let new = case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[0]).await;
     assert_eq!(case.rig.unit().standby, WORKERS[1], "резервный прежний");
     assert!(case.rig.fake.written(&new).contains(&"before".to_owned()));
+}
+
+impl Rig {
+    /// Хоста у воркера нет, а кластер уже считает его мёртвым.
+    async fn buried(&self, n: usize) {
+        self.fake.kill_worker(WORKERS[n]);
+        tokio::time::timeout(WITHIN, async {
+            while self.fleet.workers().iter().any(|worker| worker.name == WORKERS[n] && (worker.alive || worker.linked))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("воркер мёртв");
+    }
+}
+
+#[tokio::test]
+async fn rebooted_worker_of_the_machine_is_taken_over_a_dead_standby_before_its_host_returns() {
+    let mut case = doomed(settings()).await;
+    case.hosts[1] = None;
+    case.rig.buried(1).await;
+    // Хост воркера машины пропал вместе с перезагрузкой и не вернулся: агент отвечает запасным путём.
+    case.hosts[0] = None;
+    case.rig.reboot(WORKERS[0]);
+    let why = case.rig.failed_over(&case.unit).await;
+    assert_eq!(why, "машина перезагрузилась: другой boot_id");
+    assert!(case.rig.fleet.workers().iter().all(|worker| !worker.linked), "потоки хостов не возвращались");
+    let new = case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[0]).await;
+    assert_eq!(case.rig.unit().standby, WORKERS[1], "резервный прежний");
+    assert!(case.rig.fake.written(&new).contains(&"before".to_owned()));
+}
+
+#[tokio::test]
+async fn with_both_workers_dead_the_standby_is_awaited_and_status_still_shows_the_old_machine() {
+    let mut case = doomed(settings()).await;
+    case.hosts = [None, None];
+    case.rig.buried(1).await;
+    case.rig.fake.kill_worker(WORKERS[0]);
+    case.rig.state(&case.unit, State::Fencing).await;
+    let expected = format!("ждём резервный {}", WORKERS[1]);
+    tokio::time::timeout(WITHIN, async {
+        while !case.rig.unit().alarm.contains(&expected) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{:?}", case.rig.unit()));
+    // До шага CREATED всё о старой машине.
+    let now = case.rig.unit();
+    let shown = (now.machine.as_str(), now.worker.as_str(), now.standby.as_str());
+    assert_eq!(shown, (case.unit.as_str(), WORKERS[0], WORKERS[1]));
+    for (standby, expected) in [(WORKERS[1], Ok(())), (WORKERS[0], Err(Code::FailedPrecondition))] {
+        let answer = case.rig.fleet.protect(&case.unit, standby).recv().await.expect("ответ");
+        assert_eq!(answer.map_err(|e| e.code()), expected, "{standby}");
+    }
+    case.rig.fake.return_worker(WORKERS[1]);
+    case.rig.state(&case.unit, State::Protected).await;
+    case.rig.moved(&case.old.clone(), &case.port, 2, case.epoch, WORKERS[1]).await;
+}
+
+/// Новая машина поднята, а её базовая точка не будет готова: убиваем `times` таких машин подряд.
+async fn lose_new_machines(case: &mut Doomed, times: u32) {
+    case.rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    for lost in 1..=times {
+        case.rig.state(&case.unit, State::Arming).await;
+        // Тревога — со второй потери и переживает следующий failover.
+        let alarm = case.rig.unit().alarm;
+        let expected = format!("новую машину теряем раз за разом: {}", lost - 1);
+        assert_eq!(alarm, if lost > 2 { expected } else { String::new() }, "перед потерей {lost}");
+        if lost == times {
+            // Решает вызывающий, будет ли точка у следующей машины.
+            return;
+        }
+        case.rig.fake.kill_vmm(&case.rig.unit().machine).expect("VMM новой убит");
+    }
+}
+
+#[tokio::test]
+async fn fifth_new_machine_lost_in_a_row_leaves_the_point_to_the_operator() {
+    let mut case = doomed(settings()).await;
+    lose_new_machines(&mut case, 5).await;
+    let last = case.rig.unit();
+    case.rig.fake.kill_vmm(&last.machine).expect("VMM пятой убит");
+    case.rig.state(&case.unit, State::Failed).await;
+    let now = case.rig.unit();
+    let expected = format!("раз за разом: 5; больше не поднимаем: поднимайте руками из точки {}", now.point);
+    assert!(now.alarm.contains(&expected), "{}", now.alarm);
+    assert_eq!((now.state(), now.term, now.machine.as_str()), (State::Failed, 6, last.machine.as_str()));
+    assert_eq!(now.epoch, case.epoch);
+    // Раз поднявшись, тревога висит: следующие failover её не снимают и на время.
+    let alarms = case.rig.alarms();
+    assert!(alarms.iter().all(|alarm| alarm.raised || !alarm.text.contains("раз за разом")), "{alarms:?}");
+    // Ничего не удаляется: ни точка E_last, ни машина последней попытки с дисками.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let points = case.rig.cloud.points(&case.unit).await.expect("точки");
+    let kept = points.iter().find(|point| point.id.to_string() == now.point).expect("точка E_last");
+    assert_eq!(kept.state, PointState::Ready);
+    let machine = case.rig.record(&now.machine).await;
+    for block in machine.shape.blocks() {
+        case.rig.client.disk(&block.disk).get().await.expect("диск последней попытки");
+    }
+}
+
+#[tokio::test]
+async fn confirmed_base_point_lifts_the_alarm_about_lost_machines() {
+    let mut case = doomed(settings()).await;
+    lose_new_machines(&mut case, 3).await;
+    // Третья машина поднята при прежней задержке: теряем и её, а четвёртой даём точку.
+    let third = case.rig.unit().machine;
+    case.rig.fake.set_delays(Delays::default());
+    case.rig.fake.kill_vmm(&third).expect("VMM третьей убит");
+    case.rig.state(&case.unit, State::Protected).await;
+    let now = case.rig.unit();
+    assert_eq!((now.term, now.alarm.as_str()), (5, ""));
+    // Счёт с нуля: потерять эту машину и первую поднятую за ней — ещё не тревога.
+    case.rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    case.rig.fake.kill_vmm(&now.machine).expect("VMM убит");
+    case.rig.state(&case.unit, State::Arming).await;
+    case.rig.fake.kill_vmm(&case.rig.unit().machine).expect("VMM новой убит");
+    case.rig.state(&case.unit, State::Arming).await;
+    assert_eq!((case.rig.unit().term, case.rig.unit().alarm.as_str()), (7, ""));
 }
 
 #[tokio::test]
