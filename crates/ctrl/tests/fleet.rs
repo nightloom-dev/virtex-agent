@@ -120,14 +120,15 @@ impl Inside for Wrapped {
         let status = method == StatusRequest::METHOD;
         self.agent.asked.fetch_add(u32::from(status), Ordering::SeqCst);
         self.agent.calls.fetch_add(1, Ordering::SeqCst);
-        if self.agent.mute.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
+        // Отказы раньше молчания: так тест задаёт «столько-то отказов, дальше тишина» одним махом.
         if let Some((code, left)) = self.agent.refusal.lock().unwrap().as_mut()
             && *left > 0
         {
             *left -= 1;
             return Err(Status::new(*code, "отказ теста"));
+        }
+        if self.agent.mute.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         let answer = self.real.call(machine, method, request).await;
         let lag = self.agent.lag.lock().unwrap().take_if(|_| status);
@@ -2735,6 +2736,73 @@ async fn three_unanswered_polls_on_the_fallback_path_suspect_until_the_agent_ans
     rig.fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
     rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
     rig.state(&machine, State::Fencing).await;
+}
+
+/// Ждёт, пока `Status` позовут ещё столько раз.
+async fn asked_more(rig: &Rig, times: u32) {
+    let asked = rig.asked();
+    tokio::time::timeout(WITHIN, async {
+        while rig.asked() < asked + times {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("вопросы идут");
+}
+
+/// Так после рестарта контроллера и после подъёма на воркер, чей хост ещё не подключался: пропажи `Link` не видел.
+#[tokio::test]
+async fn first_stream_of_a_worker_ends_the_suspicion_raised_by_the_polls() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    rig.protected(&machine).await;
+    rig.cloud.agent.mute.store(true, Ordering::SeqCst);
+    rig.state(&machine, State::Suspect).await;
+    let _host = rig.host(0).await;
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    assert_eq!(rig.state(&machine, State::Protected).await, "поток хоста появился");
+    rig.fake.packet(&machine, "back").expect("пакет");
+    rig.released(&machine).await;
+    assert_eq!(rig.fake.sent(&machine), ["back"]);
+}
+
+#[tokio::test]
+async fn poll_that_fails_after_the_stream_is_back_does_not_suspect() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    rig.protected(&machine).await;
+    // Два опроса без ответа, третий висит до срока.
+    *rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, 2));
+    rig.cloud.agent.mute.store(true, Ordering::SeqCst);
+    asked_more(&rig, 3).await;
+    let _host = rig.host(0).await;
+    tokio::time::sleep(settings().agent_timeout + Duration::from_millis(500)).await;
+    let suspected = rig
+        .fleet
+        .journal()
+        .read(0)
+        .iter()
+        .any(|event| matches!(&event.what, Some(What::State(change)) if change.to() == State::Suspect));
+    assert!(!suspected);
+    assert_eq!(rig.unit().state(), State::Protected);
+}
+
+#[tokio::test]
+async fn answer_to_the_door_question_after_the_epoch_is_over_is_not_news() {
+    let lag = Duration::from_secs(3);
+    let settings = Settings { agent_timeout: lag * 2, ..hushed(Duration::from_millis(300)) };
+    let (mut rig, machine, host) = guarded_with(settings).await;
+    *rig.cloud.agent.lag.lock().unwrap() = Some(lag);
+    let boot_id = rig.status(&machine).await.boot_id;
+    rig.fake.packet(&machine, "p").expect("пакет");
+    asked_more(&rig, 1).await;
+    let asked = tokio::time::Instant::now();
+    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
+    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    rig.released(&machine).await;
+    assert!(asked.elapsed() < lag, "эпоха кончилась раньше ответа");
+    tokio::time::sleep_until(asked + lag + Duration::from_millis(500)).await;
+    assert_eq!(rig.raised("Door молчит"), 0, "{:?}", rig.alarms());
 }
 
 #[tokio::test]

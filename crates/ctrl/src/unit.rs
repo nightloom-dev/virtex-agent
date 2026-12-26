@@ -926,6 +926,10 @@ impl Runner {
         let around = self.common.link.around(&self.worker);
         if !around {
             self.missed = 0;
+            // Пропажу, найденную опросом, `Link` не видел и возврата не пришлёт: первый поток воркера пропажи не знал.
+            if self.machine.silent() && !self.common.silent(&self.worker) {
+                self.apply(Event::HeartbeatBack, "поток хоста появился");
+            }
         }
         let due = around || self.machine.resting() && self.quiet_since.elapsed() >= self.common.settings.door;
         if self.polling || !due {

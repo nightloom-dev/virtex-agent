@@ -325,6 +325,11 @@ impl Machine {
         }
     }
 
+    /// Пропал ли heartbeat; состояние это показывает не всегда: в `ARMING` молчание не видно.
+    pub fn silent(&self) -> bool {
+        self.silent.is_some()
+    }
+
     /// `PROTECTED`, и ни эпоха, ни окно не идут.
     pub fn resting(&self) -> bool {
         matches!(self.step, Step::Idle) && self.state() == State::Protected
