@@ -9,30 +9,35 @@ const ATTEMPTS: usize = 8;
 /// дал двух одинаковых чтений подряд: счёта сейчас нет, но ничего не сломано. `Err` — счёт неизвестен из-за поломки.
 pub fn writes(sys_block: &Path) -> Result<Option<u64>, String> {
     let failed = |path: &Path, why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
-    let (mut disks, mut total) = (0, Some(0));
+    let mut disks = Vec::new();
     for entry in std::fs::read_dir(sys_block).map_err(|e| failed(sys_block, &e))? {
         let entry = entry.map_err(|e| failed(sys_block, &e))?;
-        if !entry.file_name().as_encoded_bytes().starts_with(b"vd") {
-            continue;
+        if entry.file_name().as_encoded_bytes().starts_with(b"vd") {
+            disks.push(entry.path());
         }
-        // Остальные диски читаются и после несошедшегося: поломка на них не должна остаться без причины.
-        let count = settled(&entry.path())?;
-        total = total.zip(count).map(|(total, count)| total + count);
-        disks += 1;
     }
     // Ноль без единого диска читался бы как «диски не менялись».
-    if disks == 0 {
+    if disks.is_empty() {
         return Err(failed(sys_block, &"нет ни одного диска vd*"));
+    }
+    sum(disks.iter().map(|disk| settled(|| counters(disk))))
+}
+
+/// Счёт всех дисков. Остальные читаются и после несошедшегося: поломка на них не должна остаться без причины.
+fn sum(disks: impl Iterator<Item = Result<Option<u64>, String>>) -> Result<Option<u64>, String> {
+    let mut total = Some(0);
+    for count in disks {
+        total = total.zip(count?).map(|(total, count)| total + count);
     }
     Ok(total)
 }
 
-/// Счёт одного диска. Запрос, завершившийся между чтениями `inflight` и `stat`, посчитан дважды, и следующая запись
+/// Счёт одного диска по чтениям его счётчиков. Запрос, завершившийся между чтениями `inflight` и `stat`, посчитан дважды, и следующая запись
 /// вернула бы то же число. Два одинаковых чтения подряд значат, что между ними ничего не завершилось и сумма точная.
-fn settled(disk: &Path) -> Result<Option<u64>, String> {
-    let mut last = counters(disk)?;
+fn settled(mut read: impl FnMut() -> Result<[u64; 3], String>) -> Result<Option<u64>, String> {
+    let mut last = read()?;
     for _ in 1..ATTEMPTS {
-        let next = counters(disk)?;
+        let next = read()?;
         if next == last {
             return Ok(Some(next.iter().sum()));
         }
@@ -62,10 +67,6 @@ fn counters(disk: &Path) -> Result<[u64; 3], String> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::process::Command;
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
 
     use super::*;
 
@@ -124,41 +125,36 @@ mod tests {
         assert!(writes(&sys.0.join("none")).unwrap_err().contains("none"));
     }
 
-    /// Счёт диска, файлы которого — каналы: каждое следующее чтение получает следующую тройку «в полёте, записи,
-    /// discard». Прочитано троек больше, чем дано, — тест не дождётся ответа.
-    fn read_in_turn(name: &str, reads: Vec<[u64; 3]>) -> Result<Option<u64>, String> {
-        let sys = Sys::new(name);
-        let dir = sys.0.join("vda");
-        fs::create_dir(&dir).unwrap();
-        let (stat, inflight) = (dir.join("stat"), dir.join("inflight"));
-        let made = Command::new("mkfifo").args([&stat, &inflight]).status().expect("тесту нужна программа mkfifo");
-        assert!(made.success());
-        thread::spawn(move || {
-            for [flying, writes, discards] in reads {
-                fs::write(&inflight, format!("0 {flying}")).unwrap();
-                fs::write(&stat, format!("0 0 0 0 {writes} 0 0 0 0 0 0 {discards}")).unwrap();
-            }
-        });
-        let (said, heard) = mpsc::channel();
-        let at = sys.0.clone();
-        thread::spawn(move || said.send(writes(&at)));
-        heard.recv_timeout(Duration::from_secs(5)).expect("счётчики читаются не так, как их отдают")
+    /// Счёт диска, счётчики которого при каждом чтении дают следующую тройку «в полёте, записи, discard», и сколько троек
+    /// осталось непрочитано. Прочитано больше, чем дано, — провал.
+    fn read_in_turn(reads: &[[u64; 3]]) -> (Option<u64>, usize) {
+        let mut reads = reads.iter();
+        let count = settled(|| Ok(*reads.next().expect("чтений больше, чем нужно"))).unwrap();
+        (count, reads.len())
     }
 
     #[test]
     fn a_request_completed_between_reads_is_counted_once() {
         // Запрос в полёте при первом чтении `inflight` и уже завершён при чтении `stat`.
-        assert_eq!(read_in_turn("write", vec![[1, 3, 4], [0, 3, 4], [0, 3, 4]]), Ok(Some(7)));
-        // Изменились только завершённые записи или только discard — чтения тоже разные.
-        assert_eq!(read_in_turn("stat", vec![[0, 3, 4], [0, 5, 4], [0, 5, 4]]), Ok(Some(9)));
-        assert_eq!(read_in_turn("discard", vec![[0, 3, 4], [0, 3, 6], [0, 3, 6]]), Ok(Some(9)));
+        assert_eq!(read_in_turn(&[[1, 3, 4], [0, 3, 4], [0, 3, 4]]), (Some(7), 0));
+        // Один запрос завершился между чтениями, другой — нет: суммы первых двух троек равны, а тройки — нет.
+        assert_eq!(read_in_turn(&[[2, 2, 4], [1, 3, 4], [0, 3, 4], [0, 3, 4]]), (Some(7), 0));
+        // Изменилось только одно из трёх чисел — чтения разные.
+        assert_eq!(read_in_turn(&[[0, 3, 4], [0, 5, 4], [0, 6, 4], [0, 6, 4]]), (Some(10), 0));
+        assert_eq!(read_in_turn(&[[0, 3, 4], [0, 3, 6], [0, 3, 7], [0, 3, 7]]), (Some(10), 0));
     }
 
     #[test]
     fn counters_that_never_settle_leave_the_count_unknown_after_eight_reads() {
-        let mut reads: Vec<[u64; 3]> = (1..=8).map(|writes| [0, writes, 0]).collect();
-        assert_eq!(read_in_turn("busy", reads.clone()), Ok(None));
+        let mut reads: Vec<[u64; 3]> = (1..=9).map(|writes| [0, writes, 0]).collect();
+        assert_eq!(read_in_turn(&reads), (None, 1));
         reads[7] = reads[6];
-        assert_eq!(read_in_turn("eighth", reads), Ok(Some(7)));
+        assert_eq!(read_in_turn(&reads), (Some(7), 1));
+    }
+
+    #[test]
+    fn a_disk_that_never_settles_hides_neither_the_others_nor_their_failures() {
+        assert_eq!(sum([Ok(Some(1)), Ok(None), Ok(Some(2))].into_iter()), Ok(None));
+        assert_eq!(sum([Ok(None), Err("vdb".to_owned())].into_iter()), Err("vdb".to_owned()));
     }
 }
