@@ -34,6 +34,26 @@ event() {
         .time = ($ms / 1000 | todateiso8601[:-1]) + "." + ($ms % 1000 + 1000 | tostring[1:]) + "Z"' \
         "$data/events-failover.out" >>"$(<"$STUB/events-to")"
 }
+# worker_line МС ФАЙЛ ЗАМЕНЫ — строка журнала воркера из testdata; время в ней — часы воркера в этот миг.
+worker_line() {
+    local at
+    at=$(jq -rn --argjson ms $(($1 + ${STUB_SKEW:-0} * 1000)) '($ms / 1000 | floor | todateiso8601[:-1]) + "." +
+        (($ms % 1000 + 1000) % 1000 + 1000 | tostring[1:]) + "000Z"')
+    echo "$1 $(sed "s/^[^ ]*/$at/; $3" "$data/$2.out")" >>"$STUB/worker-log"
+}
+# merge — в окне (воркера спросили, который час, а снимка ещё не было) удаление точки кончается слиянием: через
+# STUB_MERGE мс, none — никогда. STUB_NEIGHBOUR — на том же воркере чужая машина слила слои и сняла диск раньше нашей.
+merge() {
+    local now machine
+    [[ -e $STUB/window ]] || return 0
+    now=$(<"$STUB/clock") machine=$(basename "$(live mch | head -n 1)")
+    if [[ -n ${STUB_NEIGHBOUR:-} ]]; then
+        worker_line "$now" worker-merge 's/layers=13/layers=63/'
+        worker_line "$now" worker-freeze ''
+    fi
+    [[ ${STUB_MERGE:-100} == none ]] || worker_line $((now + ${STUB_MERGE:-100})) worker-merge \
+        "s/mch_f493ae81f9409079c214/$machine/g"
+}
 # list ВИД КЛЮЧ — в ответе только живые объекты этого вида с названными метками.
 list() {
     local id label ids=()
@@ -101,7 +121,11 @@ answer() {
             n=$(count capture)
             listed "${STUB_REFUSE_AT:-}" "$n" && refuse 4 $'the machine cannot do this in the phase it is in\n  phase: stopped'
             listed "${STUB_LOST_AT:-}" "$n" && refuse 7 "no control node is leading right now"
-            tick "${STUB_ORDER:-0}"
+            [[ -n ${STUB_NO_FREEZE:-} ]] ||
+                worker_line "$(<"$STUB/clock")" worker-freeze "s/dsk_166e1fc09cdb203d4c42/$(sed -n "s/^$3 //p" \
+                    "$STUB/disk-of")/"
+            rm -f "$STUB/window"
+            tick $((${STUB_ORDER:-0} + n * ${STUB_GROW:-0})) # STUB_GROW — на столько мс дороже каждый следующий снимок
             out=$(new pnt machine-capture)
             id=$(jq -r .id <<<"$out")
             echo "$id $3" >>"$STUB/point-of"
@@ -131,7 +155,7 @@ answer() {
             ! is gone "$3" || refuse 7 "failed to lookup the API name"
             ! { is stuck "$3" || is silent "$3" || is cut "$3" || is missed "$3" || is denied "$3"; } || exec /bin/sleep 20
             [[ -z ${STUB_READY:-} ]] || event point-ready "$3" "$(<"$STUB/ready-$3")"
-            tick "${STUB_WAIT:-200}"
+            tick $((${STUB_WAIT:-200} + $(cat "$STUB/n-capture") * ${STUB_GROW:-0}))
             cat "$data/point-wait.out" ;;
         "point get")
             ! is silent "$3" || exec /bin/sleep 20
@@ -145,7 +169,8 @@ answer() {
                 pinned='.pinned |= (.on = ["worker-0"] | del(.waiting))'
             jq "$pinned" "$data/point-pin.out" ;;
         "point remove")
-            echo "$(<"$STUB/clock") Forget([Memory(…)])" >>"$STUB/journal"
+            echo "$(<"$STUB/clock")" >>"$STUB/journal" # когда удалена: held
+            merge
             tick 100
             [[ $(count point-remove) != "${STUB_BREAK_AT:-}" ]] || refuse 4 "broken here"
             gone "$3" ;;
