@@ -168,8 +168,15 @@ redis_from_point() {
 # (видели в эмуляции).
 : "${GUEST_LIMIT:=60}"
 guest() {
-    local rc=0
-    timeout --foreground "$GUEST_LIMIT" vx machine exec "$1" --no-terminal -- sh -c "$2" 2>"$VX_ERROR" || rc=$?
+    local rc end=$((SECONDS + 30))
+    while :; do
+        rc=0
+        timeout --foreground "$GUEST_LIMIT" vx machine exec "$1" --no-terminal -- sh -c "$2" 2>"$VX_ERROR" || rc=$?
+        # Машина на паузе своего снимка: virtax отказал сразу, команда не начиналась (увидено в эмуляции) — повторить можно.
+        ((rc != 0 && SECONDS < end)) || break
+        grep -q 'phase: paused' "$VX_ERROR" || break
+        sleep 0.2
+    done
     ((rc != 124)) || echo "the machine did not answer in $GUEST_LIMIT s" >"$VX_ERROR"
     cat "$VX_ERROR" >&2
     return "$rc"
