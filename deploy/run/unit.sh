@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # TARGET, SHELL_AT, KEY читают те, кто подключает
-# Всё, что ведёт защищённую машину, — для e2e/ и deploy/run/bench.sh: машина из образа и открытые порты, protect,
+# Всё, что ведёт защищённую машину, — для e2e/ и deploy/run/{bench,demo,chaos}.sh: машина из образа и открытые порты, protect,
 # состояние и ожидания, нагрузки, отказ с возвращением под защиту, журнал. Машина с агентом — agent.sh, метка прогона и
 # уборка — machine.sh, файл результата — lib.sh. Нужны lazarus и lazarus-bench, файлы прогона кладёт в папку $RUN.
 # shellcheck source=deploy/run/agent.sh
@@ -11,6 +11,7 @@ PATH=$PATH:$ROOT/target/release # lazarus и lazarus-bench: cargo build --releas
 declare -A LOAD=()     # живые нагрузки: pid → имя
 FULL_LOSS_COUNTS=''    # задаёт bench.sh: машина, потерянная отказом в полном окне, — не провал (SPEC §4.4)
 LOST=''                # failover: машина потеряна именно так
+FAILED_NEXT=''         # задают demo и chaos: что делать человеку после FAILED; тогда текст тревоги — по-английски
 
 # machine_up [ФЛАГИ vx machine create…] — машина с агентом в своей сети (agent_create). Задаёт MACHINE, ADDRESS, NODE
 # (узел ssh её воркера) и TARGET (куда подключаться клиенту Redis).
@@ -47,6 +48,18 @@ public() {
     local port
     port=$(port_open "$MACHINE" "$1" | jq -er .port)
     echo "${LAZARUS_PUBLIC_AT:-$LAZARUS_PUBLIC_ADDRESS}:$port"
+}
+# Свежему порту ingress первое время отвечает RST, а Postgres пробует подключиться один раз (agent.sh, client).
+# shellcheck disable=SC2016 # $0 и $1 подставляет вложенная оболочка
+answers() { timeout 5 bash -c ': <>"/dev/tcp/$0/$1"' "${1%:*}" "${1##*:}" 2>/dev/null; }
+# fill_redis МИБ — положить в Redis машины столько данных: значения, занимающие по 64 КиБ, порциями по 64 МиБ.
+fill_redis() {
+    local from to last=$(($1 * 16))
+    for ((from = 1; from <= last; from += 1024)); do
+        to=$((from + 1023 < last ? from + 1023 : last))
+        [[ $(guest "$MACHINE" "redis-cli eval \"local v = string.rep('x', 65500) for i = $from, $to do \
+redis.call('set', 'fill:' .. i, v) end return 1\" 0") == 1 ]] || die "Redis не принял данные --fill"
+    done
 }
 # Журнал машины — в сырые файлы: остановленная его уже не отдаст.
 machine_log() {
@@ -173,18 +186,27 @@ failover() {
     fi
 }
 # not_failed — из FAILED машина сама не выйдет: ждать дальше нечего.
-not_failed() { ! unit_is '.state == "FAILED"' || die "защита FAILED: $(unit .alarm)"; }
+not_failed() {
+    ! unit_is '.state == "FAILED"' || {
+        [[ -n $FAILED_NEXT ]] || die "защита FAILED: $(unit .alarm)"
+        local what='protection FAILED'
+        ! unit_is '.window.kind == "FULL"' || what='the machine was lost in a full compaction window'
+        printf '%s: %s\n%s\n' "$what" "$(unit .alarm)" "$FAILED_NEXT" >&2
+        exit 1
+    }
+}
 # Вернувшийся воркер годится, когда его видит virtax (alive) и к контроллеру подключился его lazarus-host (linked).
 standby_ready() {
     not_failed
     lazarus status --json "$MACHINE" | jq -e '.units[0] as $u |
         $u.state == "PROTECTED" and any(.workers[]; .name == $u.standby and .alive and .linked)' >/dev/null
 }
-# identity — кто сейчас под защитой, строкой в $RUN/machine.jsonl. Загрузка, процесс Redis и uptime — изнутри: их отказ
+# identity [МАШИНА] — кто сейчас под защитой (или эта машина), строкой в $RUN/machine.jsonl. Загрузка, процесс Redis и uptime — изнутри: их отказ
 # менять не должен. exec идёт мимо сети машины, эпох от него не прибавляется.
+# shellcheck disable=SC2120 # МАШИНУ называет только demo без защиты
 identity() {
-    local at inside
-    at=$(unit .machine) || return
+    local at=${1:-} inside
+    [[ -n $at ]] || at=$(unit .machine) || return
     # shellcheck disable=SC2016 # подставляет оболочка машины
     inside=$(guest "$at" 'p=$(pidof redis-server) && read -r up rest </proc/uptime &&
 read -r boot </proc/sys/kernel/random/boot_id && echo "$boot $up $p $(cut -d" " -f22 /proc/$p/stat)"') || return

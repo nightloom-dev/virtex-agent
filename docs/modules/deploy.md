@@ -13,6 +13,8 @@
 
 - `just demo`, `just bench`, `just chaos` — точки входа из README.
 - `just bench` — `deploy/run/bench.sh`: серия отказов и контроль без Lazarus; порядок — `deploy/run/README.md`.
+- `just demo`, `just chaos` — `deploy/run/{demo,chaos}.sh`: показ, в `results/` не пишет; на стенде не запускались
+  (`deploy/README.md`).
 - `deploy/run/exp-<n>.sh` — эксперименты Go/No-Go.
 - `just install` без `--dry-run` после `up` ставит на control-узел `lazarus-raft-watch` (`deploy/raft-watch.sh`):
   соединения к 7402, где 20 с нет ответа на посылку, закрываются; 7403 не трогает. Права — только `CAP_NET_ADMIN`.

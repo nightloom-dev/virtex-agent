@@ -110,9 +110,6 @@ revived() {
     [[ $1 != vmm ]] || vx machine start "$MACHINE" --json >/dev/null 2>&1 || true
     redis_answers
 }
-# Свежему порту ingress первое время отвечает RST, а Postgres пробует подключиться один раз (agent.sh, client).
-# shellcheck disable=SC2016 # $0 и $1 подставляет вложенная оболочка
-answers() { timeout 5 bash -c ': <>"/dev/tcp/$0/$1"' "${1%:*}" "${1##*:}" 2>/dev/null; }
 # control_round — та же машина без агента и защиты, по отказу каждого вида, на каждый — своя нагрузка.
 control_round() {
     local kind node at

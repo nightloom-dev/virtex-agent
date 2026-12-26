@@ -45,11 +45,13 @@ fault_reboot() {
     fault reboot "$1" 255 reboot
 }
 
-# fault_cut УЗЕЛ СЕКУНД — отрезать узел от control, ingress, другого воркера и этой машины. Сеть вернёт он сам по таймеру,
+# fault_cut УЗЕЛ СЕКУНД [keep-ssh] — отрезать узел от control, ingress, другого воркера и этой машины. Сеть вернёт он сам по таймеру,
 # раньше срока — никак. СЕКУНД — больше FAULT_SILENCE_S: не длиннее его обрыв ssh переживёт, и отказа будто не было.
+# С keep-ssh до узла доходят только ssh и ARP — для показа (chaos.sh), не для измерений.
 fault_cut() {
-    local mark node name
+    local mark node name verb=cut want=255
     local -a at=()
+    [[ ${3:-} != keep-ssh ]] || verb=cut-keep-ssh want=0 # ssh переживает такой обрыв
     [[ $LAZARUS_LAYOUT == cluster ]] || die "отрезать от сети можно только воркер кластера"
     if [[ ! $2 =~ ^[1-9][0-9]*$ ]] || (($2 <= FAULT_SILENCE_S)); then
         die "на сколько секунд отрезать: '$2', а нужно больше $FAULT_SILENCE_S (FAULT_SILENCE_S)"
@@ -65,7 +67,7 @@ fault_cut() {
     mark=$(now_us)
     fault_expect "$1" "$mark"
     # shellcheck disable=SC2016 # откуда пришёл ssh, знает узел: эта карта может быть не той, что ведёт к control
-    fault cut "$1" 255 cut "$2" "$mark" "${at[@]}" '${SSH_CONNECTION%% *}'
+    fault cut "$1" "$want" "$verb" "$2" "$mark" "${at[@]}" '${SSH_CONNECTION%% *}'
 }
 
 # fault_vmm МАШИНА — SIGKILL её процессу virtax-vmm; узел и остальные машины живы.

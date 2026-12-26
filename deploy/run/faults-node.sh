@@ -50,20 +50,28 @@ case $1 in
         wait
         fail "узел пережил echo b"
         ;;
-    cut) # СЕКУНД МЕТКА АДРЕС… — отрезать карты, через которые узел видит эти адреса
+    cut | cut-keep-ssh) # СЕКУНД МЕТКА АДРЕС… — отрезать карты, через которые узел видит эти адреса
+        keep_in='' keep_out=''
+        [[ $1 == cut ]] || keep_in='ether type arp accept; tcp dport 22 accept;' \
+            keep_out='ether type arp accept; tcp sport 22 accept;'
         devices=$(for address in "${@:4}"; do ip -o route get "$address"; done |
             sed -n 's/.* dev \([^ ]*\).*/"\1"/p' | sort -u | paste -sd,)
         [[ -n $devices && $devices != *'"lo"'* ]] || fail "какие карты отрезать, не понять: ${devices:-ни одной}"
         cat >/run/lazarus-cut.nft <<RULES
 table netdev lazarus-cut {
-    chain in { type filter hook ingress devices = { $devices } priority -500; policy drop; }
-    chain out { type filter hook egress devices = { $devices } priority -500; policy drop; }
+    chain in { type filter hook ingress devices = { $devices } priority -500; policy drop; $keep_in }
+    chain out { type filter hook egress devices = { $devices } priority -500; policy drop; $keep_out }
 }
 RULES
         nft -c -f /run/lazarus-cut.nft
         # Возврат заводится раньше обрыва: дальше до узла не достучаться.
         systemd-run --quiet --collect --unit=lazarus-heal --on-active="$2" --timer-property=AccuracySec=100ms \
             sh -c "nft delete table netdev lazarus-cut && echo $3 >/run/lazarus-healed"
+        if [[ $1 == cut-keep-ssh ]]; then # ssh цел: момент отказа — эта строка, и кончать надо успехом
+            echo
+            nft -f /run/lazarus-cut.nft
+            exit 0
+        fi
         beat &
         sleep 2
         nft -f /run/lazarus-cut.nft

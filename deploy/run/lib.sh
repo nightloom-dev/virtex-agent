@@ -24,7 +24,7 @@ VX_ERROR=''                 # файл с последней ошибкой vx; 
 
 # Причина нужна и в файле результата, даже если die случился внутри $(…). У уборки stderr — уже этот файл.
 die() {
-    printf 'ошибка: %s\n' "$*" >&2
+    printf '%s: %s\n' "${DIE_PREFIX:-ошибка}" "$*" >&2
     [[ -z $RESULT || /dev/stderr -ef $RESULT ]] || printf '\nошибка: %s\n' "$*" >>"$RESULT"
     exit 1
 }
@@ -99,10 +99,10 @@ hardware() {
     done
 }
 
-# result_start ИМЯ — results/<время>-<имя>.md с шапкой; путь — в $RESULT. Итог (и провал, и прерывание)
+# result_start ИМЯ [ПАПКА] — ПАПКА/<время>-<имя>.md (без неё results/) с шапкой; путь — в $RESULT. Итог (и провал, и прерывание)
 # дописывается при выходе, адреса и имена серверов из файла вычищаются (ADR-0010). Не собралась шапка — файла нет.
 result_start() {
-    local name=$1 version commit hw now changes list node own
+    local name=$1 dir=${2:-$ROOT/results} version commit hw now changes list node own
     version=$(cluster_version)
     commit=$(git -C "$ROOT" rev-parse --short HEAD)
     changes=$(git -C "$ROOT" status --porcelain -- . ':(exclude)results')
@@ -116,8 +116,8 @@ result_start() {
     now=$(date -u +%Y-%m-%dT%H%M%SZ)
     RUN_META=$(jq -n --arg date "$now" --arg commit "$commit" --arg virtax "$version" --arg layout "$LAZARUS_LAYOUT" \
         --arg hw "$hw" '{$date, $commit, $virtax, $layout, hardware: ($hw | split("\n") | map(ltrimstr("- железо ")))}')
-    mkdir -p "$ROOT/results"
-    RESULT=$ROOT/results/$now-$name.md
+    mkdir -p "$dir"
+    RESULT=$dir/$now-$name.md
     printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
         "$name" "$now" "$commit" "$version" "$hw" "${0#"$ROOT"/}${RUN_ARGS[*]:+ ${RUN_ARGS[*]}}" >"$RESULT"
     trap result_finish EXIT
@@ -185,12 +185,19 @@ result_finish() {
 
 now_us() { date +%s%6N; }
 
-# run_meta ПАПКА true|false — meta.json: шапка результата, dead_after и была ли защита. Звать после result_start.
-run_meta() {
+# dead_after — сколько секунд кластер ждёт воркер, прежде чем счесть мёртвым.
+dead_after() {
     local dead
     # Только этот ключ: рядом в файле ключи кластера. Нет его — virtax берёт 30 (документация 0.1.18).
     dead=$(ssh_node control "sudo -n sed -n 's/^dead_after *= *//p' /etc/virtax/control.toml")
     [[ ${dead:=30} =~ ^[0-9]+$ ]] || die "control: не понять dead_after: '$dead'"
+    echo "$dead"
+}
+
+# run_meta ПАПКА true|false — meta.json: шапка результата, dead_after и была ли защита. Звать после result_start.
+run_meta() {
+    local dead
+    dead=$(dead_after)
     jq --argjson dead "$dead" --argjson protected "$2" '. + {dead_after_s: $dead, $protected}' \
         <<<"$RUN_META" >"$1/meta.json"
 }

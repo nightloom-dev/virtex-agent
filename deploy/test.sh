@@ -476,3 +476,4 @@ raft_watch STUB_NO_DESTROY=1
 "$ROOT/deploy/test-exp-1.sh"
 "$ROOT/deploy/test-exp-3.sh"
 "$ROOT/deploy/test-exp-4.sh"
+python3 -B "$ROOT/deploy/test_demo.py"
