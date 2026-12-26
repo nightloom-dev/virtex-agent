@@ -1054,9 +1054,9 @@ async fn an_unplugged_net_frees_its_address_and_hears_nothing() {
 #[tokio::test]
 async fn a_copy_of_a_disk_in_use_adds_a_layer_to_it() {
     let (_fake, client) = start().await;
-    let used = async || client.pool().await.expect("пул").volumes[0].used;
     let running = machine(&client).await;
     let boot = boot_disk(&running);
+    let used = async || client.pool().await.expect("пул").volumes[0].used;
     let copied_and_removed = async || {
         let copy = client.disk(&boot).copy().await.expect("копия");
         client.disk(&copy.id).remove().await.expect("удаление копии");
