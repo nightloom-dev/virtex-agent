@@ -24,9 +24,9 @@ The hard parts:
 - Ports. A public port with no machine behind it answers with a reset, which kills the connections we want to save. A port that points at a stopped machine is silent, and clients simply retry.
 - The 64-layer limit. A live point keeps its memory layers from being merged, so long runs need short compaction windows. We measure them and report them.
 
-Results on [hardware]: [N] worker failures under load, [0] acknowledged writes lost outside compaction windows, [N] lost inside them, [N of N] TCP connections with keepalive survived. Recovery p50 [X] s, p95 [X] s with dead_after = [X] s. Time under protection, under load: [X]%. Added latency per reply: p50 [X] ms, p99 [X] ms.
+Results on [hardware]: [N] worker failures under load, [0] acknowledged writes lost outside compaction windows, [N] lost inside them, [N] machines lost in a full compaction, [N of N] TCP connections with keepalive survived. Recovery p50 [X] s, p95 [X] s with dead_after = [X] s. Time under protection, under load: [X]%. Added latency per reply: p50 [X] ms, p99 [X] ms.
 
-Limits: oci machines only; a failure inside a compaction window loses the writes of the current generation; outbound connections opened by the machine do not survive; one controller and one ingress node.
+Limits: oci machines only; a failure inside a compaction window loses the writes of the current generation, and inside a full compaction, about one window in twelve, the machine itself; outbound connections opened by the machine do not survive; one controller and one ingress node.
 
 Everything was built during the hackathon. The repository has the setup, the verifier and the raw results.
 <!-- description:end -->
@@ -38,7 +38,7 @@ sed -n '/^<!-- description:start/,/^<!-- description:end/p' docs/state/SUBMISSIO
 | Место в тексте | Откуда |
 | --- | --- |
 | hardware | `hardware` в шапке отчёта того же прогона |
-| worker failures, writes lost, connections, recovery, `dead_after` | отчёт серии `just bench` (AC-7, 8, 10): `faults`, `losses.outside` и `losses.in_window`, `connections`, `rto`. Потери вне окон — вместе с невыясненными, как считает сам отчёт |
+| worker failures, writes lost, machines lost, connections, recovery, `dead_after` | отчёт серии `just bench` (AC-7, 8, 10): `faults`, `losses.outside` и `losses.in_window`, `lost_machines` (A-48), `connections`, `rto`. Потери вне окон — вместе с невыясненными, как считает сам отчёт |
 | time under protection | soak (AC-13); в отчёте серии — `protected_share` |
 | added latency | кривая (AC-14): разница с прогоном без защиты при рабочем окне коалесцинга |
 
