@@ -652,7 +652,7 @@ class Scripts(Play):
         code, out = self.play("ac-1.sh", Stand(spoil=early))
         self.assertEqual((code, "утечка: не меньше 1" in out), (1, True), out)
         code, out = self.play("ac-1.sh", Stand(refused=5))
-        self.assertEqual((code, "отклонил команды нагрузки: 5, первый — OOM" in out), (1, True), out)
+        self.assertEqual((code, "Redis refused commands of the load: 5, first: OOM" in out), (1, True), out)
 
     def test_ac2(self):
         for why, want, stand in [
@@ -723,8 +723,8 @@ class Scripts(Play):
             ("шаг DISKS вместо FENCED", 1, Stand(third=swapped)),
             ("boot_id сменился: b1 → b2", 1, Stand(cold=True)),
             ("контроллер перезапускался", 1, Stand(on={"events": human})),
-            ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect})),
-            ("закрылись все её соединения", 1, Stand(on={"reboot worker1": late})),
+            ("all its connections closed", 1, Stand(on={"back worker1": Stand.disconnect})),
+            ("all its connections closed", 1, Stand(on={"reboot worker1": late})),
         ]:
             with self.subTest(why):
                 code, out = self.play("ac-4.sh", stand, **demo)
@@ -780,7 +780,7 @@ class Scripts(Play):
             ("timed out waiting for: worker1 завершил старую машину", 1, Stand(immortal=True), {}),
             ("failover кончился не за то время", 1, Stand(), {"AC9_CUT_S": "13"}),
             ("timed out waiting for: protection with a term above", 1, Stand(), {"AC9_CUT_S": "5"}),
-            ("закрылись все её соединения", 1, Stand(on={"back worker1": Stand.disconnect}), {}),
+            ("all its connections closed", 1, Stand(on={"back worker1": Stand.disconnect}), {}),
             ("boot_id сменился", 1, Stand(cold=True), {}),
             ("отчёт по папке прогона", 1, Stand(lossy=True), {}),
         ]:
