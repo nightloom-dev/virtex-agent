@@ -7,14 +7,15 @@ use std::time::Duration;
 use contracts::lazarus::Worker;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tonic::Status;
 
 use crate::access::Workers;
-use crate::cloud::{self, Cloud, CloudEvent, Mark, Node, STANDBY};
-use crate::failover;
+use crate::cloud::{Cloud, CloudEvent, Failure, Node};
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
+use crate::past::{self, Past};
 use crate::unit::{self, Input, Reply};
 
 /// Сроки исполнителя. Значения по умолчанию — догадки, не замеры.
@@ -73,6 +74,12 @@ impl Common {
     pub(crate) fn alive(&self, worker: &str) -> bool {
         lock(&self.nodes).iter().any(|node| node.name == worker && node.alive)
     }
+
+    pub(crate) async fn read_nodes(&self) -> Result<Vec<Node>, Failure> {
+        let nodes = self.cloud.nodes().await?;
+        lock(&self.nodes).clone_from(&nodes);
+        Ok(nodes)
+    }
 }
 
 /// Где защита сейчас: по этому ей отдают события. Пишет исполнитель.
@@ -90,6 +97,10 @@ struct Unit {
 
 type Units = Arc<Mutex<HashMap<String, Unit>>>;
 
+/// `Protect`, пришедшие раньше, чем прочитаны защиты прошлого запуска: такой начал бы заново то, что надо продолжить.
+/// `None` — уже прочитаны.
+type Early = Arc<Mutex<Option<Vec<(String, String, Reply)>>>>;
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -98,13 +109,14 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Fleet {
     common: Arc<Common>,
     units: Units,
+    early: Early,
     /// Разводка; гаснет вместе с ручкой.
     _routing: JoinSet<()>,
 }
 
 impl Fleet {
-    /// `heard` — канал того же `link`; `table` — `LAZARUS_WORKER_ADDRS` для [`Workers::new`]. Машины, защищённые прошлым
-    /// запуском, берутся под защиту снова и видны в журнале при любом исходе; перезагрузившиеся без контроллера — `FAILED`.
+    /// `heard` — канал того же `link`; `table` — `LAZARUS_WORKER_ADDRS` для [`Workers::new`]. Защиты прошлого запуска
+    /// продолжаются с того места, где он их оставил, и видны в журнале при любом исходе.
     pub fn start(
         cloud: Arc<dyn Cloud>,
         link: Link,
@@ -120,8 +132,9 @@ impl Fleet {
         routing.spawn(route_link(common.clone(), units.clone(), heard));
         routing.spawn(route_cloud(common.clone(), common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
-        routing.spawn(restore(common.clone(), units.clone()));
-        Self { common, units, _routing: routing }
+        let early: Early = Arc::new(Mutex::new(Some(Vec::new())));
+        routing.spawn(restore(common.clone(), units.clone(), early.clone()));
+        Self { common, units, early, _routing: routing }
     }
 
     /// Начать защиту. В канал придёт ответ, когда агент в машине ответил и держит вывод, или отказ; базовая точка
@@ -130,17 +143,9 @@ impl Fleet {
     /// который показан в `Status`, — успех, другому — отказ (ADR-0006).
     pub fn protect(&self, machine: &str, standby: &str) -> mpsc::Receiver<Result<(), Status>> {
         let (reply, answered): (Reply, _) = mpsc::channel(1);
-        let mut units = lock(&self.units);
-        let standby = standby.to_owned();
-        let found = units.iter().find(|(id, unit)| *id == machine || lock(&unit.place).machine == machine);
-        if let Some((_, unit)) = found.filter(|(_, unit)| !unit.inbox.is_closed()) {
-            // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
-            let _ = unit.inbox.send(Input::Protect { standby, reply });
-        } else {
-            // Окно, в котором машину потеряли, закроет только та же защита. На пустой id журнал отдал бы всех.
-            let known = self.common.journal.units(machine).into_iter().find(|_| !machine.is_empty());
-            let (unit, machine) = known.map_or((machine.to_owned(), machine.to_owned()), |u| (u.unit, u.machine));
-            begin(&self.common, &mut units, unit, machine, standby, Some(reply));
+        match lock(&self.early).as_mut() {
+            Some(early) => early.push((machine.to_owned(), standby.to_owned(), reply)),
+            None => protect(&self.common, &self.units, machine, standby.to_owned(), reply),
         }
         answered
     }
@@ -162,66 +167,62 @@ impl Fleet {
     }
 }
 
+fn protect(common: &Arc<Common>, units: &Units, machine: &str, standby: String, reply: Reply) {
+    let mut units = lock(units);
+    let found = units.iter().find(|(id, unit)| *id == machine || lock(&unit.place).machine == machine);
+    if let Some((_, unit)) = found.filter(|(_, unit)| !unit.inbox.is_closed()) {
+        // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
+        let _ = unit.inbox.send(Input::Protect { standby, reply });
+    } else {
+        // Окно, в котором машину потеряли, закроет только та же защита. На пустой id журнал отдал бы всех.
+        let known = common.journal.units(machine).into_iter().find(|_| !machine.is_empty());
+        let (unit, machine) = known.map_or((machine.to_owned(), machine.to_owned()), |u| (u.unit, u.machine));
+        begin(common, &mut units, unit, machine, (standby, Some(reply)), None);
+    }
+}
+
 /// Заводит исполнителя машины на место прежнего. `id` — защиты.
 fn begin(
     common: &Arc<Common>,
     units: &mut HashMap<String, Unit>,
     id: String,
     machine: String,
-    standby: String,
-    reply: Option<Reply>,
+    asked: (String, Option<Reply>),
+    past: Option<Past>,
 ) {
     // Закончившая запись держит id своей последней машины и перехватила бы события новой.
     units.retain(|_, unit| !unit.inbox.is_closed());
     let (inbox, received) = mpsc::unbounded_channel();
     let place = Arc::new(Mutex::new(Place { machine, worker: None }));
     units.insert(id.clone(), Unit { inbox, place: place.clone() });
-    tokio::spawn(unit::run(common.clone(), id, (standby, reply), place, received));
+    tokio::spawn(unit::run(common.clone(), id, asked, past, place, received));
 }
 
-/// Защищает помеченные машины. Успевший раньше `protect` оператора главнее метки.
-async fn restore(common: Arc<Common>, units: Units) {
-    let machines = loop {
-        match tokio::time::timeout(common.settings.cloud_timeout, common.cloud.protected()).await {
-            Ok(Ok(machines)) => break machines,
-            failed => tracing::warn!(?failed, "защищаемые машины не прочитаны"),
+/// Продолжает защиты прошлого запуска (ADR-0007), потом разбирает `Protect`, пришедшие раньше.
+async fn restore(common: Arc<Common>, units: Units, early: Early) {
+    let began = Instant::now();
+    let all = loop {
+        match unit::within(common.settings.cloud_timeout, common.cloud.everything()).await {
+            Ok(all) => break all,
+            Err(why) => tracing::warn!(?why, "защиты прошлого запуска не прочитаны"),
+        }
+        if began.elapsed() >= common.settings.arm_within {
+            for (_, _, reply) in lock(&early).iter_mut().flat_map(|early| early.drain(..)) {
+                let _ = reply.try_send(Err(Status::unavailable("кластер не отвечает")));
+            }
         }
         tokio::time::sleep(common.settings.machine.retry).await;
     };
-    let mut ended = JoinSet::new();
-    for machine in machines {
-        let id = machine.id.to_string();
-        // Защиту кончили без нас или не доделали: остались только точки. Метка `lazarus.standby` могла уже пропасть.
-        if cloud::unprotected(Some(&machine)).is_some() {
-            ended.spawn(discard_undecided(common.clone(), id));
-            continue;
-        }
-        let Some(standby) = machine.labels.get(STANDBY).cloned() else { continue };
-        // Сначала журнал, потом приём: помеченная видна в `Status`, чем бы ни кончилась уже идущая подготовка. Знакомую
-        // журналу подготовил `protect` оператора.
-        let new = common.journal.expect(&id, &machine.name, cloud::term(&machine.labels), &standby);
-        let mut units = lock(&units);
-        if new && units.get(&id).is_none_or(|unit| unit.inbox.is_closed()) {
-            begin(&common, &mut units, id.clone(), id, standby, None);
-        }
+    let (pasts, ended) = past::read(&all);
+    for past in pasts {
+        common.journal.expect(&past);
+        let (id, machine, standby) = (past.unit.clone(), past.machine.clone(), past.standby.clone());
+        begin(&common, &mut lock(&units), id, machine, (standby, None), Some(past));
     }
-    while ended.join_next().await.is_some() {}
-}
-
-async fn discard_undecided(common: Arc<Common>, id: String) {
-    let points = loop {
-        match unit::within(common.settings.cloud_timeout, common.cloud.points(&id)).await {
-            Ok(points) => break points,
-            Err(why) => tracing::warn!(machine = id, ?why, "точки не прочитаны"),
-        }
-        tokio::time::sleep(common.settings.machine.retry).await;
-    };
-    // Метку могли поставить и на машину, которую мы не защищали: там наших точек нет, чужие не трогаем. С решением на
-    // точке failover не окончен.
-    let ours = points.iter().any(|point| Mark::read(&point.labels).is_some());
-    if ours && points.iter().all(|point| failover::decided(&point.labels).is_none()) {
-        unit::discard(&common, &[(id, Vec::new())]).await;
+    for (machine, standby, reply) in lock(&early).take().into_iter().flatten() {
+        protect(&common, &units, &machine, standby, reply);
     }
+    unit::discard(&common, &ended).await;
 }
 
 /// Всем машинам этого воркера.

@@ -10,6 +10,7 @@ use contracts::lazarus::{Counters, Event, Missed, State, Unit, Window, WindowKin
 use tokio::sync::watch;
 
 use crate::fleet::lock;
+use crate::past::Past;
 
 /// Сколько последних событий помнится (ADR-0014).
 const KEPT: usize = 65_536;
@@ -100,16 +101,19 @@ impl Journal {
         lock(&self.inner).opened.get(id).copied()
     }
 
-    /// Помеченная машина видна ещё до подготовки. `false` — журнал её уже знает и остаётся как был.
-    pub(crate) fn expect(&self, id: &str, name: &str, term: u64, standby: &str) -> bool {
+    /// Защита прошлого запуска видна с первого мига. Событий о её незакрытом окне здесь не будет, а закроет его этот запуск.
+    pub(crate) fn expect(&self, past: &Past) {
+        let Past { unit, machine, name, worker, standby, term, window, .. } = past;
+        let (machine, name, worker, standby) = (machine.clone(), name.clone(), worker.clone(), standby.clone());
+        let mut shown = Unit { machine, name, worker, standby, term: *term, ..unknown(unit) };
+        shown.set_state(State::Arming);
         let mut inner = lock(&self.inner);
-        if inner.units.contains_key(id) {
-            return false;
+        if let Some(kind) = *window {
+            inner.opened.insert(unit.clone(), kind);
+            shown.window = Some(Window { kind: kind.into(), since_us: now_us(), ..Window::default() });
+            shown.counters.get_or_insert_default().windows = 1;
         }
-        let mut unit = Unit { name: name.to_owned(), term, standby: standby.to_owned(), ..unknown(id) };
-        unit.set_state(State::Arming);
-        inner.units.insert(id.to_owned(), unit);
-        true
+        inner.units.insert(unit.clone(), shown);
     }
 
     /// Машина подготовлена. Счётчики идут с начала запуска и новую подготовку переживают.
