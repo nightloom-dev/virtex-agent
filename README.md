@@ -144,7 +144,7 @@ A connection survives only if the client is patient and keeps knocking:
   frequent, so the pause does not grow longer than the failover itself. On its own it makes the connection die sooner.
   The second is how long the client waits for an answer before it gives the connection up.
 - For SSH: `ServerAliveInterval 1` and `ServerAliveCountMax 120`. With the default count `ssh` gives up after about four
-  seconds.
+  seconds. `ssh` has no option for the retry limit, so its pauses still double: 120 covers an outage of about a minute.
 
 The agent sets the same retry limits inside the machine. A program that opened its listening socket before the agent
 started keeps the old limits until it is restarted.
