@@ -519,3 +519,74 @@ async fn a_stranded_machine_is_replaced_once_its_net_is_unplugged() {
     let gone = inside_call(&client, &id, StatusRequest::METHOD, Vec::new()).await;
     assert!(matches!(gone, Err(Error::Missing(Missing::NoSuchMachine { .. }))), "{gone:?}");
 }
+
+#[tokio::test]
+async fn a_machine_from_a_point_goes_on_counting_its_disk_writes() {
+    let (fake, client) = start().await;
+    let (id, address) = guarded(&client).await;
+    assert_eq!(status(&client, &id).await.disk_writes, Some(0));
+    fake.write_disk(id.as_ref()).expect("запись");
+    fake.write_disk(id.as_ref()).expect("запись");
+    let point = client.machine(&id).capture().wait().await.expect("точка").id;
+    fake.write_disk(id.as_ref()).expect("запись");
+    assert_eq!(status(&client, &id).await.disk_writes, Some(3));
+
+    let restored = restore(&client, &point, &id, &address).await;
+    listening(&client, &restored).await;
+    assert_eq!(status(&client, &restored).await.disk_writes, Some(2));
+    assert!(!fake.wrong_disk(restored.as_ref()), "диск — копия диска точки");
+    fake.write_disk(restored.as_ref()).expect("запись");
+    assert_eq!(status(&client, &restored).await.disk_writes, Some(3));
+}
+
+/// Поднимает из точки на копии этого диска и говорит, пометила ли подделка машину. Машину убирает.
+async fn wrong_on_a_copy_of(fake: &Fake, client: &Client, point: &PointId, disk: &virtax::DiskId) -> bool {
+    let copy = client.disk(disk).copy().wait().await.expect("копия");
+    let net = Net::new("net0", NETWORK);
+    let arriving = client.machines().create_from_point(point, &copy.id).net(net).wait();
+    let Arrival::Arrived(machine) = arriving.await.expect("машина") else {
+        panic!("машина не дошла")
+    };
+    let wrong = fake.wrong_disk(machine.id.as_ref());
+    client.machine(&machine.id).stop().force().wait().await.expect("остановка");
+    client.machine(&machine.id).remove().await.expect("удаление");
+    wrong
+}
+
+#[tokio::test]
+async fn a_machine_raised_on_a_disk_with_other_contents_is_marked() {
+    let (fake, client) = start().await;
+    let (id, _) = machine(&client).await;
+    let capture = async || client.machine(&id).capture().wait().await.expect("точка").id;
+    let disk_of = async |point: &PointId| {
+        let point = client.point(point).get().await.expect("точка");
+        point.disk("boot").expect("диск точки").clone()
+    };
+    let first = capture().await;
+    let unchanged = capture().await;
+    fake.write_disk(id.as_ref()).expect("запись");
+    let changed = capture().await;
+
+    let same = disk_of(&unchanged).await;
+    assert!(!wrong_on_a_copy_of(&fake, &client, &first, &same).await, "между точками не писали");
+    let other = disk_of(&changed).await;
+    assert!(wrong_on_a_copy_of(&fake, &client, &first, &other).await, "диск новее точки");
+    let old = disk_of(&first).await;
+    assert!(wrong_on_a_copy_of(&fake, &client, &changed, &old).await, "диск старее точки");
+}
+
+#[tokio::test]
+async fn a_write_before_the_snapshot_is_taken_is_on_the_points_disk() {
+    let (fake, client) = start().await;
+    let (id, _) = machine(&client).await;
+    let earlier = client.machine(&id).capture().wait().await.expect("точка").id;
+    fake.set_delays(Delays { taken: HOUR, ..Delays::default() });
+    let later = client.machine(&id).capture().await.expect("точка").id;
+    fake.write_disk(id.as_ref()).expect("запись");
+    pass(HOUR * 2).await;
+    client.point(&later).ready().await.expect("готова");
+    fake.set_delays(Delays::default());
+
+    let old = client.point(&earlier).get().await.expect("точка").disk("boot").expect("диск точки").clone();
+    assert!(wrong_on_a_copy_of(&fake, &client, &later, &old).await);
+}

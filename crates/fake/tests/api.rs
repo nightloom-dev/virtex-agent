@@ -913,9 +913,9 @@ async fn every_capture_holds_pool_until_the_disk_is_removed() {
         virtax::Device::Block(block) => Some(block.disk.clone()),
         virtax::Device::Net(_) => None,
     });
-    let copy = client.disk(boot.expect("загрузочный диск")).copy().await.expect("копия");
     client.machine(&running.id).stop().await.expect("остановка");
     a_second_later().await;
+    let copy = client.disk(boot.expect("загрузочный диск")).copy().await.expect("копия");
     let removed = client.machine(&running.id).remove().await.expect("удаление");
     for disk in removed.left {
         client.disk(&disk).remove().await.expect("диск");
@@ -1044,4 +1044,29 @@ async fn an_unplugged_net_frees_its_address_and_hears_nothing() {
     assert_eq!((bare.phase, bare.shape.nets().count()), (Phase::Running, 0));
     assert_eq!(fake.reach(&at), Some(Reach::Silent));
     assert_eq!(address(&machine(&client).await), address(&running));
+}
+
+#[tokio::test]
+async fn a_copy_of_a_disk_in_use_adds_a_layer_to_it() {
+    let (_fake, client) = start().await;
+    let used = async || client.pool().await.expect("пул").volumes[0].used;
+    let running = machine(&client).await;
+    let boot = running.shape.devices.iter().find_map(|device| match device {
+        virtax::Device::Block(block) => Some(block.disk.clone()),
+        virtax::Device::Net(_) => None,
+    });
+    let boot = boot.expect("загрузочный диск");
+    let copied_and_removed = async || {
+        let copy = client.disk(&boot).copy().await.expect("копия");
+        client.disk(&copy.id).remove().await.expect("удаление копии");
+    };
+    copied_and_removed().await;
+    // Копии уже нет: слой держит сам источник.
+    assert_eq!(used().await, virtax::Bytes::mib(64));
+    copied_and_removed().await;
+    assert_eq!(used().await, virtax::Bytes::mib(128));
+    client.machine(&running.id).stop().await.expect("остановка");
+    a_second_later().await;
+    copied_and_removed().await;
+    assert_eq!(used().await, virtax::Bytes::mib(128), "копия закрытого диска слоя не добавляет");
 }

@@ -100,7 +100,15 @@ impl State {
         if self.faults.stuck.contains(point) || self.faults.merging.contains(&of) || self.cut_off(&of) {
             return false;
         }
-        let Some(memory) = self.memory.get(&of) else { return false };
+        let Some(memory) = self.memory.get(&of).cloned() else { return false };
+        // Содержимое дисков точки — того же момента, что и память: записи до снимка в ней и на них.
+        let held = self.points.get(point).into_iter().flat_map(|p| &p.disks);
+        let carried: Vec<(String, String)> = held
+            .filter_map(|held| {
+                let (_, disk) = self.blocks(&of).find(|(name, _)| *name == held.name)?;
+                Some((disk.to_owned(), held.disk.clone()))
+            })
+            .collect();
         let chain = self.faults.chains.entry(of).or_default();
         // Замороженные и живой: цепочка уже в предельной длине.
         if chain.frozen + 1 >= MOST_LAYERS {
@@ -110,7 +118,10 @@ impl State {
         chain.frozen += 1;
         chain.points.insert(point.to_owned(), chain.frozen);
         self.faults.kept.insert(point.to_owned(), chain.clone());
-        self.snapshots.insert(point.to_owned(), memory.clone());
+        self.snapshots.insert(point.to_owned(), memory);
+        for (from, to) in carried {
+            self.carry(&from, &to);
+        }
         true
     }
 

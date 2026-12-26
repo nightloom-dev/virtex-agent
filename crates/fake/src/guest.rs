@@ -29,6 +29,8 @@ const INIT_WAITS: Duration = Duration::from_secs(5);
 pub(crate) struct Memory {
     /// Всё, что приложение выдавало наружу, выпущено оно или ещё удержано.
     pub(crate) written: Vec<String>,
+    /// Счётчик ядра: записи на диски с начала жизни этой памяти.
+    pub(crate) disk_writes: u64,
     /// Ядро создаёт его при первом чтении; живёт, пока жива память машины.
     boot_id: Option<String>,
     agent: Option<Agent>,
@@ -113,7 +115,7 @@ impl Agent {
         Ok(guard::PromoteAnswer { released })
     }
 
-    fn status(&self) -> guard::StatusAnswer {
+    fn status(&self, disk_writes: u64) -> guard::StatusAnswer {
         let held = count(self.held.len());
         guard::StatusAnswer {
             term: self.term,
@@ -122,11 +124,18 @@ impl Agent {
             held_packets: held,
             unsealed_packets: held - self.sealed_count(),
             boot_id: self.boot_id.clone(),
+            disk_writes: Some(disk_writes),
             ..guard::StatusAnswer::default()
         }
     }
 
-    fn answer(&mut self, method: &str, said: &[u8], out: &mut Vec<String>) -> Result<Vec<u8>, Status> {
+    fn answer(
+        &mut self,
+        method: &str,
+        said: &[u8],
+        disk_writes: u64,
+        out: &mut Vec<String>,
+    ) -> Result<Vec<u8>, Status> {
         fn read<M: Message + Default>(said: &[u8]) -> Result<M, Status> {
             M::decode(said).map_err(|error| Status::internal(error.to_string()))
         }
@@ -134,7 +143,7 @@ impl Agent {
             calls::SEAL => self.seal(read(said)?)?.encode_to_vec(),
             calls::RELEASE => self.release(read(said)?, out)?.encode_to_vec(),
             calls::PROMOTE => self.promote(read(said)?, out)?.encode_to_vec(),
-            calls::STATUS => self.status().encode_to_vec(),
+            calls::STATUS => self.status(disk_writes).encode_to_vec(),
             CONFIGURE => init::ConfigureAnswer { configured: true }.encode_to_vec(),
             HOOK => init::HookAnswer { done: true }.encode_to_vec(),
             _ => return Err(Status::unimplemented(format!("агент не знает вызова {method}"))),
@@ -251,11 +260,11 @@ impl World {
                 None => {
                     let cut = state.cut_off(id);
                     let State { memory, sent, .. } = &mut *state;
-                    let agent = memory.get_mut(id).and_then(|memory| memory.agent.as_mut());
-                    let agent = agent.ok_or_else(refusal::nothing_listens)?;
+                    let memory = memory.get_mut(id).ok_or_else(refusal::nothing_listens)?;
+                    let agent = memory.agent.as_mut().ok_or_else(refusal::nothing_listens)?;
                     let mut lost = Vec::new();
                     let out = if cut { &mut lost } else { sent.entry(id.to_owned()).or_default() };
-                    return agent.answer(method, &said, out);
+                    return agent.answer(method, &said, memory.disk_writes, out);
                 }
             }
         };
