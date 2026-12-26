@@ -92,12 +92,49 @@ struct Wrapped {
     sharp: Arc<Mutex<HashSet<String>>>,
     /// Что о heartbeat отдано разводке: воркер и пропал ли он.
     beats: Arc<Mutex<Vec<(String, bool)>>>,
+    agent: Arc<Agent>,
+}
+
+/// Что тест делает с вызовами агента — и через хост, и запасным путём.
+#[derive(Default)]
+struct Agent {
+    /// Вызовы не получают ответа.
+    mute: AtomicBool,
+    /// Столько следующих вызовов получат отказ с этим кодом.
+    refusal: Mutex<Option<(Code, u32)>>,
+    /// Следующий ответ на `Status` столько идёт.
+    lag: Mutex<Option<Duration>>,
+    /// Сколько раз звали `Status`.
+    asked: AtomicU32,
+    /// Все вызовы агента.
+    calls: AtomicU32,
+    /// Замолчать с первым вызовом в открытом окне.
+    mute_in_window: AtomicBool,
+    /// Замолчать с первым `Promote`.
+    mute_at_promote: AtomicBool,
 }
 
 #[tonic::async_trait]
 impl Inside for Wrapped {
     async fn call(&self, machine: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, Status> {
-        self.real.call(machine, method, request).await
+        let status = method == StatusRequest::METHOD;
+        self.agent.asked.fetch_add(u32::from(status), Ordering::SeqCst);
+        self.agent.calls.fetch_add(1, Ordering::SeqCst);
+        if self.agent.mute.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if let Some((code, left)) = self.agent.refusal.lock().unwrap().as_mut()
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(Status::new(*code, "отказ теста"));
+        }
+        let answer = self.real.call(machine, method, request).await;
+        let lag = self.agent.lag.lock().unwrap().take_if(|_| status);
+        if let Some(lag) = lag {
+            tokio::time::sleep(lag).await;
+        }
+        answer
     }
 }
 
@@ -323,6 +360,7 @@ async fn rig(settings: Settings) -> Rig {
         failed: Arc::default(),
         sharp: Arc::default(),
         beats: Arc::default(),
+        agent: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past, mute, dies, promotes) = Default::default();
@@ -413,7 +451,7 @@ impl Rig {
     async fn status(&self, machine: &str) -> StatusAnswer {
         let answer = tokio::time::timeout(WITHIN, async {
             loop {
-                let asked = self.cloud.call(machine, guard::STATUS, StatusRequest {}.encode_to_vec()).await;
+                let asked = self.cloud.real.call(machine, guard::STATUS, StatusRequest {}.encode_to_vec()).await;
                 if let Ok(answer) = asked {
                     return answer;
                 }
@@ -531,6 +569,12 @@ impl Relay {
         if method == PromoteRequest::METHOD {
             let sent = self.fake.sent(&machine);
             self.promotes.lock().unwrap().push((machine.clone(), sent));
+        }
+        let agent = &self.cloud.agent;
+        let window = || self.journal.units(&machine).iter().any(|unit| unit.window.is_some());
+        let at_promote = method == PromoteRequest::METHOD && agent.mute_at_promote.load(Ordering::SeqCst);
+        if at_promote || agent.mute_in_window.load(Ordering::SeqCst) && window() {
+            agent.mute.store(true, Ordering::SeqCst);
         }
         let mut answered = Answered { call, ..Default::default() };
         let held = (released.is_some() || method == PromoteRequest::METHOD) && self.mute.load(Ordering::SeqCst);
@@ -2505,4 +2549,249 @@ async fn node_event_during_the_parking_attempt_is_not_forgotten() {
     assert!(alarm.raised && alarm.text.contains("стоянки нет"), "{alarm:?}");
     rig.parked().await;
     rig.becomes(|unit| unit.alarm.is_empty()).await;
+}
+
+/// Сроки тестов про молчание: `Door` спрашиваем через `door`, тревога о молчащем агенте — через `agent_silent`.
+fn hushed(door: Duration) -> Settings {
+    Settings { door, agent_silent: Duration::from_millis(1500), ..settings() }
+}
+
+async fn guarded_with(settings: Settings) -> (Rig, String, Host) {
+    let mut rig = rig(settings).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.protected(&machine).await;
+    (rig, machine, host)
+}
+
+impl Rig {
+    fn asked(&self) -> u32 {
+        self.cloud.agent.asked.load(Ordering::SeqCst)
+    }
+
+    /// Ждёт следующую поднятую или снятую тревогу.
+    async fn alarm(&mut self) -> Alarm {
+        self.told(alarm).await
+    }
+
+    /// Сколько раз тревога с этими словами появлялась в тексте после того, как её там не было.
+    fn raised(&self, words: &str) -> usize {
+        let mut up = false;
+        let mut times = 0;
+        for alarm in self.alarms() {
+            let now = alarm.raised && alarm.text.contains(words);
+            times += usize::from(now && !up);
+            up = now;
+        }
+        times
+    }
+
+    /// Тревога о молчащем агенте поднята один раз, а защита стоит в том же состоянии без failover.
+    async fn agent_alarm(&mut self, state: State) {
+        let alarm = self.alarm().await;
+        assert!(
+            alarm.raised && alarm.text.starts_with("агент не отвечает ") && alarm.text.contains(" с: "),
+            "{alarm:?}"
+        );
+        let called = || self.cloud.agent.calls.load(Ordering::SeqCst);
+        let before = called();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(called() > before, "вызовы повторяются");
+        let unit = self.unit();
+        assert_eq!((unit.state(), unit.term, unit.alarm), (state, 1, alarm.text));
+    }
+}
+
+#[tokio::test]
+async fn silent_door_is_asked_for_output_and_raises_one_alarm_until_a_dirty() {
+    let (mut rig, machine, host) = guarded_with(hushed(Duration::from_millis(300))).await;
+    for packet in ["a", "b"] {
+        rig.fake.packet(&machine, packet).expect("пакет");
+        rig.released(&machine).await;
+    }
+    assert_eq!(rig.fake.sent(&machine), ["a", "b"]);
+    assert_eq!(rig.raised("Door молчит"), 1, "{:?}", rig.alarms());
+    assert!(rig.unit().alarm.contains("Door молчит"));
+    rig.dirty(&host, &machine, "c").await;
+    rig.released(&machine).await;
+    assert_eq!(rig.unit().alarm, "");
+    assert_eq!(rig.raised("Door молчит"), 1);
+}
+
+#[tokio::test]
+async fn working_door_is_asked_at_most_once_in_two_seconds() {
+    let (rig, _, _host) = guarded().await;
+    let asked = rig.asked();
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let probes = rig.asked() - asked;
+    assert!((1..=2).contains(&probes), "{probes}");
+}
+
+#[tokio::test]
+async fn door_is_not_asked_during_an_epoch_or_a_window() {
+    let door = Duration::from_millis(500);
+    let (mut rig, machine, host) = guarded_with(hushed(door)).await;
+    rig.fake.set_delays(Delays { ready: Duration::from_millis(1500), ..Delays::default() });
+    rig.dirty(&host, &machine, "slow").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = rig.asked();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(rig.asked(), asked, "эпоха идёт");
+    rig.released(&machine).await;
+    // Тишина считается с конца эпохи, а не с её `Dirty`.
+    let asked = rig.asked();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.asked(), asked, "эпоха только что кончилась");
+
+    let rig = rig_in_window(Settings { door, ..brisk(two()) }).await;
+    let asked = rig.asked();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(rig.unit().window.is_some(), "выдержка ещё идёт");
+    assert_eq!(rig.asked(), asked, "окно открыто");
+}
+
+/// Машина в открытом окне поколения, уже на выдержке.
+async fn rig_in_window(settings: Settings) -> Rig {
+    let (mut rig, machine, host) = guarded_with(settings).await;
+    let base = window_of_two(&mut rig, &host, &machine).await.base_epoch;
+    rig.points_settle(&machine, 1).await;
+    assert_eq!(rig.unit().epoch, base);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig
+}
+
+#[tokio::test]
+async fn late_answer_to_the_door_question_is_not_news_after_a_dirty() {
+    let (mut rig, machine, host) = guarded_with(hushed(Duration::from_millis(300))).await;
+    *rig.cloud.agent.lag.lock().unwrap() = Some(Duration::from_millis(600));
+    // Вопрос уйдёт уже с этим пакетом в очереди, а ответ придёт после `Dirty` и посреди эпохи.
+    let boot_id = rig.status(&machine).await.boot_id;
+    rig.fake.packet(&machine, "p").expect("пакет");
+    let asked = rig.asked();
+    tokio::time::timeout(WITHIN, async {
+        while rig.asked() == asked {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("вопрос");
+    rig.fake.set_delays(Delays { ready: Duration::from_secs(1), ..Delays::default() });
+    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
+    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    rig.released(&machine).await;
+    assert_eq!(rig.raised("Door молчит"), 0, "{:?}", rig.alarms());
+}
+
+#[tokio::test]
+async fn silent_door_shows_the_reboot_of_the_machine() {
+    let mut rig = rig(hushed(Duration::from_millis(300))).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.reboot(WORKERS[0]);
+    assert_eq!(rig.state(&unit, State::Fencing).await, "машина перезагрузилась: другой boot_id");
+    assert_eq!(rig.raised("Door молчит"), 0);
+}
+
+#[tokio::test]
+async fn three_unanswered_polls_on_the_fallback_path_suspect_until_the_agent_answers() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    let host = rig.host(0).await;
+    rig.protected(&machine).await;
+    rig.sharp(0);
+    drop(host);
+    rig.state(&machine, State::Suspect).await;
+    rig.state(&machine, State::Protected).await;
+
+    // Два молчания и отказ самого агента сколько угодно раз состояния не меняют.
+    for refusal in [(Code::Unavailable, 2), (Code::FailedPrecondition, 20), (Code::NotFound, 2)] {
+        *rig.cloud.agent.refusal.lock().unwrap() = Some(refusal);
+        let asked = rig.asked();
+        tokio::time::timeout(WITHIN, async {
+            while rig.asked() < asked + refusal.1 + 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("опросы идут");
+        rig.quiet().await;
+    }
+    for code in [Code::Unavailable, Code::NotFound] {
+        *rig.cloud.agent.refusal.lock().unwrap() = Some((code, 3));
+        assert_eq!(rig.state(&machine, State::Suspect).await, format!("heartbeat {} пропал", WORKERS[0]));
+        rig.state(&machine, State::Protected).await;
+    }
+    // Срок вызова — тоже молчание; в `SUSPECT` остаётся, пока агент не ответит.
+    rig.cloud.agent.mute.store(true, Ordering::SeqCst);
+    rig.state(&machine, State::Suspect).await;
+    rig.quiet().await;
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    rig.state(&machine, State::Protected).await;
+    rig.fake.packet(&machine, "back").expect("пакет");
+    rig.released(&machine).await;
+    assert_eq!(rig.fake.sent(&machine), ["back"]);
+
+    rig.cloud.agent.mute.store(true, Ordering::SeqCst);
+    rig.state(&machine, State::Suspect).await;
+    rig.fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+    rig.state(&machine, State::Fencing).await;
+}
+
+#[tokio::test]
+async fn hung_agent_is_an_alarm_in_an_epoch_and_its_answer_ends_both() {
+    let (mut rig, machine, host) = guarded_with(hushed(HOUR)).await;
+    let boot_id = rig.status(&machine).await.boot_id;
+    rig.cloud.agent.mute.store(true, Ordering::SeqCst);
+    rig.fake.packet(&machine, "held").expect("пакет");
+    let dirty = OutputDirty { machine: machine.clone(), held: 1, boot_id };
+    host.say.send(Ok(HostSaid { said: Some(Said::Dirty(dirty)) })).unwrap();
+    rig.agent_alarm(State::Protected).await;
+    assert!(rig.fake.sent(&machine).is_empty());
+
+    // Отказ самого агента — тоже ответ: тревога снята, хотя эпоха ещё не прошла.
+    *rig.cloud.agent.refusal.lock().unwrap() = Some((Code::FailedPrecondition, u32::MAX));
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    assert!(!rig.alarm().await.raised);
+    *rig.cloud.agent.refusal.lock().unwrap() = None;
+    rig.released(&machine).await;
+    assert_eq!(rig.fake.sent(&machine), ["held"]);
+    assert_eq!(rig.raised("агент не отвечает"), 1);
+}
+
+#[tokio::test]
+async fn hung_agent_is_an_alarm_in_a_window() {
+    let (mut rig, machine, host) = guarded_with(Settings { door: HOUR, ..brisk_hushed() }).await;
+    rig.cloud.agent.mute_in_window.store(true, Ordering::SeqCst);
+    window_of_two(&mut rig, &host, &machine).await;
+    rig.agent_alarm(State::Compacting).await;
+    rig.cloud.agent.mute_in_window.store(false, Ordering::SeqCst);
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    assert!(!rig.alarm().await.raised);
+    rig.becomes(|unit| unit.window.is_none()).await;
+}
+
+fn brisk_hushed() -> Settings {
+    let machine = brisk(pairs(12)).machine;
+    Settings { machine, ..hushed(HOUR) }
+}
+
+#[tokio::test]
+async fn hung_agent_is_an_alarm_at_promote_and_the_failover_waits() {
+    let mut rig = rig(Settings { arm_within: Duration::from_secs(2), ..hushed(HOUR) }).await;
+    let (unit, _hosts, _port) = served(&mut rig).await;
+    rig.cloud.agent.mute_at_promote.store(true, Ordering::SeqCst);
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    let alarm = loop {
+        let alarm = rig.alarm().await;
+        if alarm.raised && alarm.text.contains("агент не отвечает") {
+            break alarm;
+        }
+    };
+    let now = rig.unit();
+    assert_eq!((now.state(), now.term), (State::Restoring, 2), "{alarm:?}");
+    rig.cloud.agent.mute_at_promote.store(false, Ordering::SeqCst);
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    rig.state(&unit, State::Protected).await;
+    assert_eq!((rig.unit().term, rig.unit().alarm), (2, String::new()));
+    assert_eq!(rig.raised("агент не отвечает"), 1);
 }

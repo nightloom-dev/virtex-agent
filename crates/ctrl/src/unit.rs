@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use contracts::GuardCall;
 use contracts::lazarus::event::What;
 use contracts::lazarus::{self as proto, ReleaseRequest, SealRequest, StatusAnswer, StatusRequest};
 use tokio::sync::mpsc;
@@ -14,11 +15,14 @@ use tokio::time::Instant;
 use tonic::{Code, Status};
 use virtax::{DiskId, Phase, Point, PointState};
 
-use crate::alarms::{Alarms, Cause};
+use crate::alarms::{self, Alarms, Cause};
 use crate::cloud::{self, Cloud, Failure, Mark};
 use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State};
 use crate::recover::{Raised, Recovery};
+
+/// Столько опросов запасным путём без ответа подряд — heartbeat пропал.
+const MISSED: u32 = 3;
 
 /// Куда ответить на `Protect`.
 pub(crate) type Reply = mpsc::Sender<Result<(), Status>>;
@@ -80,7 +84,10 @@ enum Done {
     Machine(String, Option<Box<virtax::Machine>>),
     /// Машина, чья точка не готова за срок, и её агент, если ответил.
     Late(PointId, Result<Option<Box<virtax::Machine>>, Failure>, Option<StatusAnswer>),
-    Polled(Option<StatusAnswer>),
+    /// Опрос запасным путём.
+    Polled(Result<StatusAnswer, Status>),
+    /// Опрос при живом потоке (ADR-0019); первым — `quiet_since` на момент вопроса.
+    Listened(Instant, Option<StatusAnswer>),
     /// Есть ли стоянка под порты машины.
     Parked(Result<(), Failure>),
     Restored(Box<Raised>),
@@ -156,6 +163,10 @@ struct Runner {
     worker: String,
     trace: Trace,
     polling: bool,
+    /// Опросов запасным путём без ответа подряд.
+    missed: u32,
+    /// Когда в последний раз был `Dirty`, эпоха, окно или наш вопрос о выводе.
+    quiet_since: Instant,
     /// Стоянку сейчас заводят; `true` — после этого проверить ещё раз.
     parking: Option<bool>,
     /// Почему защиту пора кончить (ADR-0021).
@@ -195,6 +206,8 @@ pub(crate) async fn run(
         worker: String::new(),
         trace: Trace::default(),
         polling: false,
+        missed: 0,
+        quiet_since: Instant::now(),
         parking: None,
         ended: None,
     };
@@ -259,7 +272,11 @@ impl Runner {
             return;
         }
         match input {
-            Input::Dirty { boot_id } => self.apply(Event::Dirty { boot_id }, ""),
+            Input::Dirty { boot_id } => {
+                self.quiet_since = Instant::now();
+                self.alarms.set(Cause::Door, None);
+                self.apply(Event::Dirty { boot_id }, "");
+            }
             Input::HeartbeatLost { worker } if worker == self.worker => self.apply(Event::HeartbeatLost, ""),
             Input::HeartbeatBack { worker } if worker == self.worker => {
                 self.apply(Event::HeartbeatBack, "heartbeat вернулся");
@@ -293,7 +310,7 @@ impl Runner {
             Done::Checked(..) | Done::Captured(..) | Done::Late(..) if past => {}
             Done::Machine(..) | Done::Restored(_) if past => {}
             Done::Machine(id, _) if id != self.id => {}
-            Done::Polled(_) if past => self.polling = false,
+            Done::Polled(_) | Done::Listened(..) if past => self.polling = false,
             Done::Parked(parked) => {
                 let again = self.parking.take() == Some(true);
                 // О машине прошлого поколения тревогу не трогаем, а новую проверяем заново.
@@ -387,9 +404,20 @@ impl Runner {
                 }
             }
             Done::Late(point, read, agent) => self.late(point, read, agent),
-            Done::Polled(status) => {
+            Done::Polled(answer) => {
                 self.polling = false;
-                let Some(status) = status else { return };
+                let status = match answer {
+                    Ok(status) => status,
+                    Err(refusal) => {
+                        self.missed = if alarms::unanswered(&refusal) { self.missed.saturating_add(1) } else { 0 };
+                        // Пока спрашивали, поток мог вернуться: тогда о heartbeat говорит он.
+                        if self.missed >= MISSED && self.common.link.around(&self.worker) {
+                            self.apply(Event::HeartbeatLost, "");
+                        }
+                        return;
+                    }
+                };
+                self.missed = 0;
                 self.count_drops(status.dropped);
                 let same = self.boot_id.as_ref() == Some(&status.boot_id);
                 if !same || status.unsealed_packets > 0 {
@@ -397,6 +425,19 @@ impl Runner {
                 }
                 if same {
                     self.apply(Event::HeartbeatBack, "агент ответил по запасному пути");
+                }
+            }
+            Done::Listened(asked, status) => {
+                self.polling = false;
+                let Some(status) = status else { return };
+                self.count_drops(status.dropped);
+                if self.boot_id.as_ref() != Some(&status.boot_id) {
+                    self.apply(Event::Dirty { boot_id: status.boot_id }, "");
+                // Пока спрашивали, мог прийти `Dirty` или начаться эпоха: тогда этот вывод уже не новость.
+                } else if status.unsealed_packets > 0 && self.machine.resting() && self.quiet_since == asked {
+                    let text = "Door молчит: у агента есть вывод, а Dirty о нём не было";
+                    self.alarms.set(Cause::Door, Some(text.to_owned()));
+                    self.apply(Event::Dirty { boot_id: status.boot_id }, "");
                 }
             }
         }
@@ -438,6 +479,7 @@ impl Runner {
         self.term = term;
         self.trace = Trace::default();
         self.alarms.clear();
+        self.missed = 0;
         self.common.journal.update(&self.unit, |unit, _| unit.term = term);
         // Неслышному резервному машину не отдать: тогда поднимаем там же, если слышен её воркер.
         let heard = |worker: &str| self.common.link.heard(worker).0 && !self.common.silent(worker);
@@ -601,7 +643,12 @@ impl Runner {
         let status = matches!(event, Event::Status { .. });
         let confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
         let window = self.machine.compaction();
+        let busy = !self.machine.resting();
         let actions = self.machine.handle(self.began.elapsed(), event);
+        // Тишина считается с конца эпохи или окна.
+        if busy || !self.machine.resting() {
+            self.quiet_since = Instant::now();
+        }
         if self.machine.e_last().map(|(epoch, _)| epoch) != confirmed {
             self.last_changed(status);
             // Порт могли открыть уже после `Protect`.
@@ -870,16 +917,33 @@ impl Runner {
         self.spawn(async move { Done::Parked(parking(&common, &id).await) });
     }
 
-    /// Пока вместо потока хоста запасной путь, `OutputDirty` никто не скажет: спрашиваем агента сами (ADR-0013).
+    /// Пока вместо потока хоста запасной путь, `OutputDirty` никто не скажет: спрашиваем агента сами (ADR-0013). При
+    /// живом потоке спрашиваем редко и только в тишине: `Door` может молчать (ADR-0019).
     fn poll(&mut self) {
-        if self.polling || self.boot_id.is_none() || self.failing_over() || !self.common.link.around(&self.worker) {
+        if self.boot_id.is_none() || self.failing_over() {
+            return;
+        }
+        let around = self.common.link.around(&self.worker);
+        if !around {
+            self.missed = 0;
+        }
+        let due = around || self.machine.resting() && self.quiet_since.elapsed() >= self.common.settings.door;
+        if self.polling || !due {
             return;
         }
         self.polling = true;
-        let (common, id, worker) = (self.common.clone(), self.id.clone(), self.worker.clone());
+        let asked = (!around).then(|| {
+            self.quiet_since = Instant::now();
+            self.quiet_since
+        });
+        let (common, alarms) = (self.common.clone(), self.alarms.clone());
+        let (id, worker) = (self.id.clone(), self.worker.clone());
         self.spawn(async move {
-            let limit = common.settings.agent_timeout;
-            Done::Polled(common.link.call(&worker, &id, &StatusRequest {}, limit).await.ok())
+            let answer = ask(&common, &alarms, &worker, &id, &StatusRequest {}).await;
+            match asked {
+                Some(asked) => Done::Listened(asked, answer.ok()),
+                None => Done::Polled(answer),
+            }
         });
     }
 
@@ -907,13 +971,14 @@ impl Runner {
         let boot_id = self.boot_id.clone().unwrap_or_default();
         let standby = self.standby.clone();
         let failover = self.failover.clone();
+        let alarms = self.alarms.clone();
         self.spawn(async move {
             match (action, failover) {
                 (Action::Prepare, _) => Done::Prepared(prepare(&common, &id, &standby).await),
                 (action @ (Action::Fence { .. } | Action::Restore { .. }), Some(failover)) => {
                     recover(&common, &failover, action).await
                 }
-                (action, _) => perform(&common, &id, &worker, boot_id, action).await,
+                (action, _) => perform(&common, &alarms, (&id, &worker), boot_id, action).await,
             }
         });
     }
@@ -934,15 +999,35 @@ async fn recover(common: &Common, failover: &Recovery, action: Action) -> Done {
     })
 }
 
+/// Вызов агента; молчание идёт в общий отсчёт.
+pub(crate) async fn ask<C: GuardCall>(
+    common: &Common,
+    alarms: &Alarms,
+    worker: &str,
+    machine: &str,
+    request: &C,
+) -> Result<C::Answer, Status> {
+    let began = Instant::now();
+    let answer = common.link.call(worker, machine, request, common.settings.agent_timeout).await;
+    alarms.heard(began, answer.as_ref().err(), common.settings.agent_silent);
+    answer
+}
+
 /// Один вызов действия; отказ — `Failed`, повторит автомат.
-async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, action: Action) -> Done {
-    let (link, cloud) = (&common.link, &common.cloud);
-    let (agent, limit) = (common.settings.agent_timeout, common.settings.cloud_timeout);
-    let ask = || link.call(worker, id, &StatusRequest {}, agent);
+async fn perform(
+    common: &Common,
+    alarms: &Alarms,
+    (id, worker): (&str, &str),
+    boot_id: String,
+    action: Action,
+) -> Done {
+    let cloud = &common.cloud;
+    let limit = common.settings.cloud_timeout;
+    let status = || ask(common, alarms, worker, id, &StatusRequest {});
     let done = match &action {
         Action::Seal { term, epoch } => {
             let asked = SealRequest { term: *term, epoch: *epoch };
-            link.call(worker, id, &asked, agent).await.map_err(said).map(|answer| {
+            ask(common, alarms, worker, id, &asked).await.map_err(said).map(|answer| {
                 let proto::SealAnswer { held, boot_id, run } = answer;
                 Done::Event(Event::Sealed { epoch: *epoch, held, boot_id, run })
             })
@@ -952,19 +1037,19 @@ async fn perform(common: &Common, id: &str, worker: &str, boot_id: String, actio
             let taken = within(limit, cloud.capture(id, &mark)).await;
             taken.map(|point| Done::Captured(*epoch, Box::new(point)))
         }
-        Action::Status { epoch } => ask().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
+        Action::Status { epoch } => status().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
             Done::Checked(Event::Status { epoch: *epoch, boot_id }, dropped)
         }),
-        Action::Probe { upto } => ask().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
+        Action::Probe { upto } => status().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
             Done::Checked(Event::Probed { upto: *upto, boot_id }, dropped)
         }),
         Action::Explain { point } => {
-            let (read, agent) = tokio::join!(within(limit, cloud.machine(id)), ask());
+            let (read, agent) = tokio::join!(within(limit, cloud.machine(id)), status());
             Ok(Done::Late(point.clone(), read.map(|now| now.map(Box::new)), agent.ok()))
         }
         Action::Release { term, epoch, run } => {
             let asked = ReleaseRequest { term: *term, epoch: *epoch, run: run.clone() };
-            match link.call(worker, id, &asked, agent).await {
+            match ask(common, alarms, worker, id, &asked).await {
                 Ok(_) => Ok(Done::Event(Event::Released { epoch: *epoch })),
                 Err(status) if status.code() == Code::FailedPrecondition => {
                     Ok(Done::Event(Event::ReleaseRefused { epoch: *epoch }))

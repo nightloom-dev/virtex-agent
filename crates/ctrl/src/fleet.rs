@@ -31,6 +31,10 @@ pub struct Settings {
     pub start_within: Duration,
     /// Как часто звать `Status`, пока вместо потока хоста запасной путь (ADR-0013).
     pub poll: Duration,
+    /// Сколько `PROTECTED` без `Dirty` и эпохи, пока не спросим `Status` и при живом потоке (ADR-0019).
+    pub door: Duration,
+    /// Сколько вызовы агента не проходят подряд до тревоги (A-46).
+    pub agent_silent: Duration,
 }
 
 impl Default for Settings {
@@ -42,6 +46,8 @@ impl Default for Settings {
             arm_within: Duration::from_secs(30),
             start_within: Duration::from_secs(30),
             poll: Duration::from_millis(100),
+            door: Duration::from_secs(2),
+            agent_silent: Duration::from_secs(10),
         }
     }
 }

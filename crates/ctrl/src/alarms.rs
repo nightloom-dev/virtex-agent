@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use contracts::lazarus::Alarm;
 use contracts::lazarus::event::What;
+use tokio::time::Instant;
+use tonic::{Code, Status};
 
 use crate::fleet::lock;
 use crate::journal::Journal;
@@ -22,6 +25,23 @@ pub(crate) enum Cause {
     Capture,
     /// Окно поколения стало полной компактификацией, или в окне без точек потеряли машину.
     Full,
+    /// У агента есть вывод, а `Dirty` о нём не было (ADR-0019).
+    Door,
+    /// Вызовы агента долго не проходят (A-46).
+    Agent,
+}
+
+/// Вызов остался без ответа агента. Прочий отказ — его ответ.
+pub(crate) fn unanswered(refusal: &Status) -> bool {
+    matches!(refusal.code(), Code::Unavailable | Code::NotFound | Code::DeadlineExceeded)
+}
+
+/// Молчание агента: отсчёт общий для всех вызовов.
+struct Silence {
+    /// Начало первого вызова без ответа после последнего ответа.
+    since: Option<Instant>,
+    /// Вызовы, начатые раньше, были о машине, тревоги которой сняты.
+    cleared: Instant,
 }
 
 #[derive(Clone)]
@@ -29,11 +49,32 @@ pub(crate) struct Alarms {
     journal: Arc<Journal>,
     unit: String,
     raised: Arc<Mutex<BTreeMap<Cause, String>>>,
+    silence: Arc<Mutex<Silence>>,
 }
 
 impl Alarms {
     pub(crate) fn new(journal: Arc<Journal>, unit: String) -> Self {
-        Self { journal, unit, raised: Arc::default() }
+        let silence = Arc::new(Mutex::new(Silence { since: None, cleared: Instant::now() }));
+        Self { journal, unit, raised: Arc::default(), silence }
+    }
+
+    /// Чем кончился вызов агента, начатый в `began`: без ответа `limit` подряд — тревога, один раз; первый ответ её
+    /// снимает.
+    pub(crate) fn heard(&self, began: Instant, refusal: Option<&Status>, limit: Duration) {
+        let mut silence = lock(&self.silence);
+        if began < silence.cleared {
+            return;
+        }
+        let Some(refusal) = refusal.filter(|refusal| unanswered(refusal)) else {
+            silence.since = None;
+            return self.set(Cause::Agent, None);
+        };
+        let quiet = silence.since.get_or_insert(began).elapsed();
+        let told = lock(&self.raised).contains_key(&Cause::Agent);
+        if quiet >= limit && !told {
+            let text = format!("агент не отвечает {} с: {}", quiet.as_secs(), refusal.message());
+            self.set(Cause::Agent, Some(text));
+        }
     }
 
     /// Поднимает тревогу этой причины с таким текстом или снимает её; без перемен в журнал ничего не идёт.
@@ -46,6 +87,8 @@ impl Alarms {
 
     /// Снимает все: они были о машине, которой больше нет.
     pub(crate) fn clear(&self) {
+        let mut silence = lock(&self.silence);
+        *silence = Silence { since: None, cleared: Instant::now() };
         self.change(BTreeMap::clear);
     }
 
@@ -62,5 +105,45 @@ impl Alarms {
         let up = !after.is_empty();
         let text = if up { after } else { before };
         self.journal.record(&self.unit, What::Alarm(Alarm { text, raised: up }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_counted_from_the_last_answer_and_forgets_cleared_machines() {
+        let journal = Arc::new(Journal::default());
+        let alarms = Alarms::new(journal.clone(), "u".to_owned());
+        let (limit, second) = (Duration::from_secs(10), Duration::from_secs(1));
+        let lost = Status::deadline_exceeded("нет ответа");
+        let texts = || lock(&alarms.raised).values().cloned().collect::<Vec<_>>();
+        let fail = async |wait: u32| {
+            let began = Instant::now();
+            tokio::time::advance(second * wait).await;
+            alarms.heard(began, Some(&lost), limit);
+        };
+
+        fail(9).await;
+        assert!(texts().is_empty());
+        fail(1).await;
+        assert_eq!(texts(), ["агент не отвечает 10 с: нет ответа"]);
+        fail(5).await;
+        assert_eq!(texts(), ["агент не отвечает 10 с: нет ответа"]);
+        assert_eq!(journal.read(0).len(), 1);
+        alarms.heard(Instant::now(), None, limit);
+        assert!(texts().is_empty());
+        fail(9).await;
+        assert!(texts().is_empty());
+
+        // Вызов, начатый до снятия тревог, отсчёт новой машины не начинает.
+        let stale = Instant::now();
+        tokio::time::advance(second).await;
+        alarms.clear();
+        alarms.heard(stale, Some(&lost), limit);
+        tokio::time::advance(limit).await;
+        fail(1).await;
+        assert!(texts().is_empty());
     }
 }

@@ -15,7 +15,7 @@ use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Failure, STANDBY};
 use crate::failover::{Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
-use crate::unit::within;
+use crate::unit::{ask, within};
 
 /// Один failover: что решено и что уже сделано.
 pub(crate) struct Recovery {
@@ -216,8 +216,7 @@ impl Recovery {
             loop {
                 let tried = async {
                     common.cloud.add_guest(machine).await?;
-                    let limit = common.settings.agent_timeout;
-                    let asked = common.link.call(&self.to, machine, &StatusRequest {}, limit).await;
+                    let asked = ask(common, &self.alarms, &self.to, machine, &StatusRequest {}).await;
                     asked.map_err(|e| Failure::Retry(format!("агент новой машины молчит: {}", e.message())))
                 };
                 match tried.await {
@@ -235,13 +234,12 @@ impl Recovery {
     /// перезапускали между `Seal` и снимком, и очередь той эпохи пропала вместе с ним (ADR-0016). `Some` — ответ агента с
     /// другим `boot_id`: машина успела перезагрузиться.
     async fn promote(&self, common: &Common, machine: &str) -> Result<Option<StatusAnswer>, Failure> {
-        let limit = common.settings.agent_timeout;
         let asked = PromoteRequest { term: self.term, epoch: self.epoch };
         let failed = |status: Status| Failure::Retry(format!("Promote не прошёл: {}", status.message()));
-        match common.link.call(&self.to, machine, &asked, limit).await {
+        match ask(common, &self.alarms, &self.to, machine, &asked).await {
             Ok(_) => Ok(None),
             Err(refusal) if refusal.code() == Code::FailedPrecondition => {
-                let now = common.link.call(&self.to, machine, &StatusRequest {}, limit).await.map_err(failed)?;
+                let now = ask(common, &self.alarms, &self.to, machine, &StatusRequest {}).await.map_err(failed)?;
                 Ok((now.boot_id != self.boot_id).then_some(now))
             }
             Err(status) => Err(failed(status)),
