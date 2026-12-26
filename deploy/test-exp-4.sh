@@ -16,14 +16,17 @@ window() { # ОЖИДАНИЕ NORST СТРОКИ…
 }
 dense=("900 901 rst" "1100 1101 silent" "1300 1302 silent")
 after=("1500 3500 silent" "1600 3600 silent")
-window "250 мс; RST: 1, пустая база: 2" 0 "1050 1100 rst" "1200 1201 empty" "1340 1350 empty" "${after[@]}"
-window "149 мс; пустая база: 2" 1 "1050 1100 rst" "1200 1201 empty" "1340 1350 empty" "${after[@]}"
-window "окна не видно: ни одного ответа, попыток 4, между ними не больше 200 мс" 0 "${dense[@]:1}" "${after[@]}"
-window "не измерено: клиент не пробовал 500 мс подряд" 0 "1100 1101 silent" "1600 3600 silent"
-window "не измерено: клиент не пробовал 600 мс подряд" 0
-window "один ответ, окно короче 400 мс; SYN-ACK без ответа: 1" 0 "${dense[@]}" "1200 1201 synack" "${after[@]}"
-window "не кончилось: отвечала и последняя проба; пустая база: 2" 0 "${dense[@]}" "1500 1501 empty" "1600 1601 empty"
+window "250 мс; RST: 1, пустая база: 2" '' "1050 1100 rst" "1200 1201 empty" "1340 1350 empty" "${after[@]}"
+foreign="; RST не в счёт: 1 (приходят и без машины), окно может быть длиннее"
+window "149 мс; пустая база: 2$foreign" " X" "1050 1100 rst" "1200 1201 empty" "1340 1350 empty" "${after[@]}"
+window "окна не видно: ни одного ответа, попыток 4, между ними не больше 200 мс" '' "${dense[@]:1}" "${after[@]}"
+window "не измерено: клиент не пробовал 500 мс подряд" '' "1100 1101 silent" "1600 3600 silent"
+window "не измерено: клиент не пробовал 600 мс подряд" ''
+window "один ответ, окно короче 400 мс; SYN-ACK без ответа: 1" '' "${dense[@]}" "1200 1201 synack" "${after[@]}"
+window "не кончилось: отвечала и последняя проба; пустая база: 2" '' "${dense[@]}" "1500 1501 empty" "1600 1601 empty"
 
+window "не измерено: RST машины не отличить от RST самого сервера (таких 2)" " самого сервера" "${dense[@]:1}" \
+    "1200 1201 rst" "1340 1350 rst" "${after[@]}"
 mv "$copy/stub/vx" "$copy/stub/vx-base"
 mv "$copy/stub/ssh" "$copy/stub/ssh-base"
 # Гость: off — выключена (пакеты пропадают), bare — ядро без Redis, up — Redis без правила, covered — с правилом.
@@ -34,6 +37,7 @@ drop() { iptables-legacy -w 5 -C "${rule[@]}" 2>/dev/null || iptables-legacy -w 
 pass() { ! iptables-legacy -w 5 -C "${rule[@]}" 2>/dev/null || iptables-legacy -w 5 -D "${rule[@]}"; }
 kill_redis() {
     [[ ! -s $STUB/redis-pid ]] || kill -9 "$(<"$STUB/redis-pid")" 2>/dev/null || true
+    rm -f "$STUB/redis-pid" # pid_max мал: старый номер скоро достанется чужому процессу
     for _ in {1..50}; do redis-cli ping >/dev/null 2>&1 || break; sleep 0.1; done
 }
 redis() {
@@ -43,12 +47,15 @@ redis() {
 }
 phase() { echo "$1" >"$STUB/phase"; }
 case $1 in
-    off) drop; kill_redis; phase "${2:-stopped}"; rm -f "$STUB/agent" ;;
-    # Загрузка: ядро, потом Redis, потом правило агента. STUB_BOOT=covered — правило раньше всех, open — без него.
+    # STUB_OFF=rst — и от выключенной машины приходит RST, как от ingress без цели.
+    off) if [[ ${STUB_OFF:-} == rst ]]; then pass; else drop; fi; kill_redis; phase "${2:-stopped}"; rm -f "$STUB/agent" ;;
+    # Загрузка: ядро, потом Redis, потом правило агента. STUB_BOOT=covered — правило раньше всех, open — без него,
+    # rst — раньше Redis: клиент до правила видит только RST.
     boot)
         echo $(($(cat "$STUB/boot" 2>/dev/null || echo 0) + 1)) >"$STUB/boot"
         kill_redis; phase running
         if [[ ${STUB_BOOT:-} != covered ]]; then pass; sleep 0.7; fi
+        [[ ${STUB_BOOT:-} != rst ]] || drop
         redis
         if [[ ${STUB_BOOT:-} == covered ]]; then sleep 0.5; else sleep 0.7; fi
         [[ ${STUB_BOOT:-} == open ]] || drop
@@ -70,7 +77,7 @@ case $what in
         out=$(base "$@")
         if [[ " $* " == *" lazarus-agent "* ]]; then
             jq -r .id <<<"$out" >"$STUB/machine"
-            rm -f "$STUB/stuck-now"
+            rm -f "$STUB/stuck-now" "$STUB/on"
             guest boot
         fi
         jq '(.shape.devices[] | select(.kind == "net")).address = "127.0.0.2"' <<<"$out" ;;
@@ -78,9 +85,11 @@ case $what in
     "machine get")
         [[ $3 == "$(<"$STUB/machine")" ]] || { base "$@"; exit; }
         base "$@" | jq --arg phase "$(<"$STUB/phase")" --arg waiting "$(cat "$STUB/waiting" 2>/dev/null || true)" \
-            '.on = "worker-1" | .phase = $phase | if $waiting == "" then . else .waiting = $waiting end' ;;
+            --arg on "$(cat "$STUB/on" 2>/dev/null || echo worker-1)" \
+            '.on = $on | .phase = $phase | if $waiting == "" then . else .waiting = $waiting end' ;;
     "machine start")
-        [[ -z ${STUB_CTRL_C:-} ]] || kill -INT 0 # посреди опыта: клиент и подписка на события в фоне
+        [[ -z ${STUB_CTRL_C:-} ]] || kill -INT 0 # посреди опыта, всей группе, как из терминала
+        [[ -z ${STUB_MOVE:-} ]] || echo worker-2 >"$STUB/on" # virtax сам выбрал воркер: у start нет --on
         echo '{}'; guest boot & ;;
     "machine exec")
         case ${*: -1} in
@@ -114,6 +123,13 @@ case $what in
         base "$@" ;;
     "machine wait") [[ ! -e $STUB/stuck-now ]] || refuse 1 "it still runs"; base "$@" ;;
     "machine remove") [[ ! -e $STUB/stuck-now ]] || refuse 4 "the machine cannot do this in the phase it is in"; base "$@" ;;
+    # Уборка за машины берётся с портов: фона у скрипта к этому времени быть не должно, ребёнок у него один — сама уборка.
+    "port list")
+        script=$(ps -o pgid= -p $$ | tr -d ' ')
+        children=$(ps -o stat=,args= --ppid "$script" | grep -v '^Z')
+        (($(wc -l <<<"$children") == 1)) || echo "$children" >>"$STUB/alive"
+        base "$@" ;;
+    "node list") base "$@" | jq '.members += [.members[1] | .name = "worker-2"]' ;; # в записи воркер с машинами один
     "machine unplug") echo "$3 $4" >>"$STUB/unplugged"; echo '{}' ;;
     *) base "$@" ;;
 esac
@@ -122,6 +138,8 @@ cat >"$copy/stub/ssh" <<'STUB_SSH'
 #!/usr/bin/env bash
 last=${*: -1}
 guest() { "$(dirname "$0")/guest" "$@" </dev/null >/dev/null 2>&1; }
+# term КОГДА — TERM одному скрипту, а не всей группе: фон сам от этого не умрёт.
+term() { [[ ${STUB_TERM:-} != "$1" ]] || kill -TERM "$(ps -o pgid= -p $$ | tr -d ' ')"; }
 case $last in
     'sudo -n bash -s -- state') cat >/dev/null; echo "node-boot-$(cat "$STUB/node-boot" 2>/dev/null || echo 0) - active" ;;
     'sudo -n bash -s -- vmm '*)
@@ -134,14 +152,16 @@ case $last in
             (sleep 2.5; printf '{"what":"machine-phase","from":"stopped","to":"running"}\n' >>"$STUB/events"; guest boot) \
                 </dev/null >/dev/null 2>&1 &
         fi ;;
-    'sudo -n bash -s -- vmm-at '*) cat >/dev/null; [[ -e $STUB/agent ]] && echo 77 || echo - ;;
+    'sudo -n bash -s -- vmm-at '*) cat >/dev/null; term vmm-at; [[ -e $STUB/agent ]] && echo 77 || echo - ;;
     'sudo -n bash -s -- reboot')
         cat >/dev/null
         /bin/sleep 1
         echo
         guest off running
-        echo $(($(cat "$STUB/node-boot" 2>/dev/null || echo 0) + 1)) >"$STUB/node-boot"
-        if [[ -n ${STUB_STUCK:-} ]]; then
+        boot=$(($(cat "$STUB/node-boot" 2>/dev/null || echo 0) + 1))
+        echo "$boot" >"$STUB/node-boot"
+        term "reboot$boot"
+        if [[ -n ${STUB_STUCK:-} ]] && ((boot >= STUB_STUCK)); then
             echo "disk layer lyr_1 is not whole in the pool" >"$STUB/waiting"
             touch "$STUB/stuck-now"
         elif [[ -z ${STUB_GONE:-} ]]; then
@@ -178,18 +198,25 @@ try() (
     ((code == want)) || fail "$name: код не $want"
     # shellcheck disable=SC2053 # справа образец
     while IFS= read -r line; do [[ $report == *$line* ]] || fail "$name: в файле результата нет «$line»"; done
-    [[ $name == застряла ]] || all_removed
+    [[ ! -s $copy/state/alive ]] || fail "$name: уборка взялась за машины при живом фоне: $(<"$copy/state/alive")"
+    if [[ $name == *застряла ]]; then
+        grep -q '^lazarus-stuck=' "$copy/state/live/$(<"$copy/state/machine")" || fail "$name: нет метки lazarus-stuck"
+    else
+        all_removed
+    fi
     [[ -z $(ip netns pids "$ns" | xargs -r ps -o cmd= -p | grep -v redis-server || true) ]] || fail "$name: остались процессы"
     echo "exp-4, $name: ок"
 )
 
 try целый 0 EXP4_RUNS=2 <<'EOF' &
-SIGKILL 1: phase stopped, wanted running, waiting: нет; stopped через
+SIGKILL 1: phase stopped, wanted running, waiting: нет; stopped не позже чем через
 события фаз: running → stopped.
 Холодный старт 2: агент ответил
 Окно после холодного старта 1: [0-9]* мс; RST: [0-9]*, пустая база: [0-9]*.
 virtax сам машину не поднял ни разу из 2.
 Не доказано:** повторов SIGKILL 2 из 10.
+Не доказано:** холодных стартов с измеренным окном 2 из 10.
+Окно после холодного старта 2: [0-9]* мс; RST: [0-9]*, пустая база: [0-9]*.
 Перезагрузка простой 1 (все точки готовы): worker1 вернулся за
 Перезагрузка эпохи 1 (
 Перезагрузка воркера, простой: запустилась машина — да
@@ -204,22 +231,44 @@ try под-эпохами 0 EXP4_RUNS=0 STUB_SLOW_CAPTURE=1 STUB_RELEASE_S=3 <<'
 EOF
 try один-сервер 0 LAZARUS_LAYOUT=single STUB_NODES=single LAZARUS_FAULT_NODES=control EXP4_RUNS=0 <<'EOF' &
 Перезагрузка простой 1 (все точки готовы): control вернулся за
-Окно без правила: [0-9]* мс; пустая база: [0-9]* (RST приходил и без машины: в окно не входит).
+Окно без правила: [0-9]* мс; пустая база: [0-9]*; RST не в счёт: [0-9]* (приходят и без машины), окно может быть длиннее.
 вместе с воркером перезагружался и пул
+отдаёт испорченные локальные копии слоёв (ADR-0024, в эмуляции). Догадка:
+EOF
+# Машина до правила шлёт только RST: на одном сервере после перезагрузки это не замер, а не «окна нет».
+try только-rst 0 LAZARUS_LAYOUT=single STUB_NODES=single LAZARUS_FAULT_NODES=control STUB_BOOT=rst <<'EOF' &
+Окно после холодного старта 1: [0-9]* мс; RST: [0-9]*.
+Перезагрузка простой 1 (все точки готовы): control вернулся за
+Окно без правила: не измерено: RST машины не отличить от RST самого сервера (таких [0-9]*).
+EOF
+# RST идёт и от выключенной машины: в окно холодного старта не входит и в счёт «Вывода» такой старт не идёт.
+try rst-без-машины 0 STUB_BOOT=rst STUB_OFF=rst EXP4_REBOOT_RUNS=0 <<'EOF' &
+холодных стартов с измеренным окном 0 из 10.
+Не в счёт: холодный старт 1 — не измерено: RST машины не отличить от RST, приходящих и без неё (таких [0-9]*).
 EOF
 try без-снимка 0 STUB_CAPTURES=2 <<'EOF' &
 Перезагрузка эпохи 1 (Capture не шёл: это не замер под эпохами)
+Перезагрузка воркера, эпохи: запустилась машина — не мерили
+Не в счёт: перезагрузка эпохи 1 — Capture не шёл, машина запустилась: да.
 EOF
 try сам-поднял 0 STUB_RAISE=1 EXP4_RAISE_S=10 <<'EOF' &
 SIGKILL 1: **virtax поднял машину сам**
 расхождение с эмуляцией (A-41)
 Подъём самим virtax 1: агент ответил
 virtax поднял машину сам** 1 раз из 1
+Не в счёт: холодный старт 1 — virtax поднял машину сам
 EOF
 try не-вернулась 0 STUB_GONE=1 <<'EOF' &
 Перезагрузка простой 1: **машина не запустилась**, ждали
 Машина mch_* удалена.
 Перезагрузка воркера, простой: запустилась машина — нет
+EOF
+# vx machine start увёл машину на другой воркер: роняют тот, где она теперь, а чужой для LAZARUS_FAULT_NODES — нет.
+try переехала 0 STUB_MOVE=1 'LAZARUS_FAULT_NODES=worker1 worker2' <<'EOF' &
+Перезагрузка простой 1 (все точки готовы): worker2 вернулся за
+EOF
+try переехала-нельзя 1 STUB_MOVE=1 EXP4_RUNS=2 <<'EOF' &
+на воркере worker-2 (узел worker2), а в LAZARUS_FAULT_NODES только 'worker1': этот узел не роняем
 EOF
 try застряла 1 STUB_STUCK=1 <<'EOF' &
 waiting: disk layer lyr_1 is not whole in the pool
@@ -229,6 +278,16 @@ EOF
 try прерван 130 STUB_CTRL_C=1 <<'EOF' &
 убрано всё с меткой
 итог: ПРОВАЛ, код 130
+EOF
+# TERM одному скрипту: посреди watch_kill живы клиент и подписка на события, посреди перезагрузки под эпохами — клиент и
+# эпохи, а машина не вернётся.
+try term-после-sigkill 143 STUB_TERM=vmm-at EXP4_RAISE_S=10 <<'EOF' &
+убрано всё с меткой
+итог: ПРОВАЛ, код 143
+EOF
+try term-застряла 143 STUB_TERM=reboot2 STUB_STUCK=2 EXP4_RUNS=0 <<'EOF' &
+**Машина осталась:** mch_*, virtax не дал её удалить (*). Сняты карты: eth0.
+итог: ПРОВАЛ, код 143
 EOF
 # Правила нет вовсе: мерить окно нечем.
 try дырявая 1 STUB_BOOT=open <<'EOF' &
