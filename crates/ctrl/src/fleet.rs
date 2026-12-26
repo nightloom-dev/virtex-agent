@@ -75,6 +75,11 @@ impl Common {
         lock(&self.nodes).iter().any(|node| node.name == worker && node.alive)
     }
 
+    /// Кластер не числит этого воркера среди живых; пока узлов не прочли — неизвестно, и ответ «нет».
+    pub(crate) fn gone(&self, worker: &str) -> bool {
+        !lock(&self.nodes).is_empty() && !self.alive(worker)
+    }
+
     pub(crate) async fn read_nodes(&self) -> Result<Vec<Node>, Failure> {
         let nodes = self.cloud.nodes().await?;
         lock(&self.nodes).clone_from(&nodes);
@@ -216,6 +221,10 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
     let (pasts, ended) = past::read(&all);
     for past in pasts {
         common.journal.expect(&past);
+        // Из FAILED выводит только новый Protect (SPEC §3.5).
+        if past.failed.is_some() {
+            continue;
+        }
         let (id, machine, standby) = (past.unit.clone(), past.machine.clone(), past.standby.clone());
         begin(&common, &mut lock(&units), id, machine, (standby, None), Some(past));
     }
