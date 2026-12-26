@@ -27,8 +27,9 @@ KEPT = {"redis/plain": {"total": 2, "never_connected": 0, "lost": 0, "closed": {
 class DemoStand(e2e.Stand):
     """Стенд e2e и то, что сверх него спрашивают demo и chaos."""
 
-    def __init__(self, port=1, losses=None, connections=None, units=None, real_clock=False, **odd):
+    def __init__(self, port=1, losses=None, connections=None, units=None, real_clock=False, opens=False, **odd):
         super().__init__(**odd)
+        self.opens, self.open_until = opens, 0  # полное окно открывается, пока показ готовится к отказу
         self.port, self.units, self.real_clock = port, units, real_clock
         self.losses = {**WHOLE["losses"], **(losses or {})}
         self.connections = KEPT if connections is None else connections
@@ -47,7 +48,12 @@ class DemoStand(e2e.Stand):
             with self.history.open("a", encoding="utf-8") as history:
                 history.write(f'{{"client":1,"op":"write","return_us":{self.run.now},"outcome":"ok"}}\n')
 
+    def window(self):
+        return "FULL" if self.run.now < self.open_until else super().window()
+
     def fault(self, call, what, target, *more):
+        if self.window():
+            self.wrong.append("отказ в открытом окне")
         if what == "cut":
             self.cuts.append(more)
         if self.real_clock and what == "reboot":  # chaos сравнивает отметку отказа со своими часами
@@ -93,6 +99,8 @@ class DemoStand(e2e.Stand):
         return super().vx(call, args, line)
 
     def answer(self, call, name, args):
+        if self.opens and (name, args) == ("sleep", ["5"]):
+            self.opens, self.open_until = False, self.run.now + 20 * e2e.SECOND
         if name == "lazarus-bench" and args[0] == "report":
             report = {**WHOLE, "losses": self.losses, "connections": self.connections}
             pathlib.Path(args[3] + ".json").write_text(json.dumps(report), encoding="utf-8")
@@ -145,6 +153,10 @@ class Demo(Show):
         self.assertEqual(stand.cuts, [("72",)], "dead_after 12 и ещё 60")
         self.assertIn("Press Enter to kill worker1", out)
         self.assertIn("100 MiB, still there: 100 MiB", out)
+
+    def test_waits_out_a_compaction_window(self):
+        code, out = self.show("demo.sh", stand := self.stand(opens=True))
+        self.assertEqual((code, stand.faults, "A compaction window is open" in out), (0, ["reboot"], True), out)
 
     def test_losses_and_broken_connections_fail(self):
         for want, odd in [

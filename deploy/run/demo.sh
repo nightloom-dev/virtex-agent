@@ -104,6 +104,11 @@ strike() {
         tell "Press Enter to kill $NODE."
         read -r || die "--wait: no Enter on stdin"
     fi
+    # Окно могло открыться, пока шла подготовка. Это показ: в сериях отказов (failover в unit.sh) окна не обходим.
+    if [[ -n $PROTECT ]] && unit_is '.window != null'; then
+        tell "A compaction window is open: a failure now could lose the memory. Waiting for it to close."
+        within "$E2E_WAIT_S" "the end of the compaction window" standby_ready
+    fi
     if [[ $KIND == cut ]]; then tell "Cutting $NODE off the network now."; else tell "Rebooting $NODE now."; fi
     watch_start
     if [[ $KIND == cut ]]; then fault_cut "$NODE" "$CUT_S"; else fault_reboot "$NODE"; fi
