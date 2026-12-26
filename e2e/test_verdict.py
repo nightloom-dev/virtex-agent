@@ -912,7 +912,6 @@ class Files(unittest.TestCase):
         ]:
             want = f"ip and src host 192.0.2.7 and not (({doors}) and tcp dst port 7601)\n"
             self.assertEqual(self.call("filter", "192.0.2.7", door), (0, want))
-        self.assertEqual(self.call("tunnel", "192.0.2.20"), (0, "udp port 6082 and src host 192.0.2.20\n"))
 
 
 if __name__ == "__main__":

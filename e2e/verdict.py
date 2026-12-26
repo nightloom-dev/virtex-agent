@@ -9,23 +9,23 @@ ACCEPTANCE.md, код 0 только при выполненном «Тогда�
 
 import argparse
 import json
+import pathlib
 import re
 import sys
 from dataclasses import dataclass, field
 from itertools import accumulate, pairwise
 from statistics import median
 
+# Разбор туннеля и записи tcpdump — общий с экспериментом 5: deploy/run/tunnel.py.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "deploy/run"))
+from tunnel import Broken, complete, tunnelled  # noqa: E402
+
 STEPS = ["VERDICT", "FENCED", "DISKS", "CREATED", "PORTS", "RUNNING", "PROMOTED"]  # порядок — ADR-0017
 LAYERS = 64  # предел virtax 0.1.18: столько эпох подряд без компактификации прожить нельзя
 AGENT_BACK = 500_000  # мкс: init поднимает упавший сервис через секунду, раньше агент вернуться не мог
 DOOR = "10.64.255.201"  # адрес lazarus-host, пока агенту не сказали другой (ADR-0013)
-TUNNEL = 6082  # порт UDP, через который virtax 0.1.18 носит пакеты машин между узлами
 QUIET = 10  # во столько раз простой длиннее обычного промежутка между эпохами: короткий найдётся и под нагрузкой
 CLOCK = 5_000  # мкс: на столько может ошибиться --ahead, ведь часы расходятся и за время прогона
-
-
-class Broken(Exception):
-    """По таким данным вывод сделать нельзя."""
 
 
 # --- чтение -----------------------------------------------------------------------------------------------------------
@@ -79,31 +79,6 @@ def wire_filter(machine, door):
     return f"ip and src host {machine} and not (({doors}) and tcp dst port 7601)"
 
 
-def tunnel_filter(worker):
-    """Что ловить на ingress: всё, что пришло туннелем virtax с этого воркера — Geneve, UDP 6082."""
-    return f"udp port {TUNNEL} and src host {worker}"
-
-
-def complete(printed, log):
-    """tcpdump напечатал всё, что увидел, иначе ноль пакетов ничего не доказывает. log — его stderr: пакет, который он
-    потерял или не напечатал, мог быть утечкой. Без `-s 128` в его буфере всего несколько мест, без `-B 32768` он не
-    успевает за переполненной очередью: она выпускается разом. Пока фильтр не встал, ядро насчитывает и чужие пакеты:
-    через пару секунд после запуска, пока машина молчит, послать tcpdump SIGUSR1 — он допишет в log промежуточный итог,
-    эти пакеты вычитаются."""
-    kinds = ("captured", "received by filter", "dropped by kernel")
-    taken, seen, lost = ([int(n) for n in re.findall(rf"(\d+) packets? {kind}", log)] for kind in kinds)
-    if not lost:
-        raise Broken("tcpdump не напечатал итог: он был прерван или не запустился")
-    if lost[-1]:
-        raise Broken(f"tcpdump потерял пакетов: {lost[-1]}; запускать с -s 128 -B 32768")
-    foreign = seen[0] - taken[0] if len(seen) > 1 else 0
-    if not printed == taken[-1] == seen[-1] - foreign:
-        raise Broken(
-            f"tcpdump напечатал пакетов {printed}, взял {taken[-1]}, увидел {seen[-1]}, до фильтра {foreign}:"
-            " нужны --immediate-mode и SIGUSR1 после запуска"
-        )
-
-
 def packets(lines, log, ahead=0):
     """Времена пакетов, которые машина отдала воркеру, в микросекундах по часам журнала.
 
@@ -122,41 +97,6 @@ def packets(lines, log, ahead=0):
         if packet[3].startswith("virtax-x") and packet[4] != "Out":
             out.append(int(packet[1]) * 1_000_000 + int(packet[2]) - ahead)
     return sorted(out)
-
-
-def tunnelled(lines, log, machine):
-    """Времена пакетов машины, дошедших до ingress с одного воркера, в микросекундах по часам ingress.
-
-    Вход — `tcpdump --immediate-mode -s 256 -B 32768 -n -tt -x -i any "$(verdict.py tunnel <воркер>)"`: чья машина,
-    видно только внутри туннеля. Внутри Geneve (RFC 8926) — кадр Ethernet или сразу IP.
-    """
-    found = []
-    for line in lines:
-        if packet := re.match(r"(\d+)\.(\d{6}) \S+\s+(?:In|Out|B|M|P)\s+IP ", line):
-            found.append((int(packet[1]) * 1_000_000 + int(packet[2]), []))
-        elif data := re.match(r"\s+0x[0-9a-f]+:\s+([0-9a-f ]+)$", line):
-            if not found:
-                raise Broken("вывод tcpdump начинается не с пакета")
-            found[-1][1].append(data[1].replace(" ", ""))
-        elif line.strip():
-            raise Broken(f"строка tcpdump не разобрана: {line.strip()[:80]}")
-    complete(len(found), log)
-    return sorted(at for at, data in found if inner_source(bytes.fromhex("".join(data))) == machine)
-
-
-def inner_source(packet):
-    """Адрес отправителя внутри туннеля; None — внутри не IPv4."""
-    geneve = packet[(packet[0] & 15) * 4 + 8 :] if packet else b""
-    if len(geneve) < 8:
-        raise Broken("пакет туннеля обрезан или напечатан без байтов: нужны -x -s 256")
-    inner, kind = geneve[8 + (geneve[0] & 63) * 4 :], geneve[2:4]
-    if kind == b"\x65\x58":
-        inner, kind = inner[14:], inner[12:14]
-    if kind != b"\x08\x00":
-        return None
-    if len(inner) < 20:
-        raise Broken("пакет туннеля обрезан: нужен -s 256")
-    return ".".join(str(byte) for byte in inner[12:16])
 
 
 # --- расчёт -----------------------------------------------------------------------------------------------------------
@@ -577,7 +517,6 @@ def main(argv):
     f = sub.add_parser("filter", help="фильтр tcpdump для ac1 и ac2")
     f.add_argument("machine", help="адрес машины")
     f.add_argument("door", help="адрес host-сервиса lazarus-host")
-    sub.add_parser("tunnel", help="фильтр tcpdump для ac9").add_argument("worker", help="адрес воркера")
     for name in ("ac1", "ac2", "ac5", "ac9", "pool", "stay", "chain"):
         s = sub.add_parser(name)
         s.add_argument("events")
@@ -604,8 +543,8 @@ def main(argv):
     c.add_argument("--moved", action="store_true", help="каждый отказ обязан сменить воркер")
     c.add_argument("--midway", action="store_true", help="контроллер перезапускали между VERDICT и PROMOTED")
     a = p.parse_args(argv)
-    if a.what in ("filter", "tunnel"):
-        print(wire_filter(a.machine, a.door) if a.what == "filter" else tunnel_filter(a.worker))
+    if a.what == "filter":
+        print(wire_filter(a.machine, a.door))
         return 0
 
     def text(path):

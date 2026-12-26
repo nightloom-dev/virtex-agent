@@ -276,6 +276,47 @@ clients_from() {
     echo "$from"
 }
 
+# Часы control: по ним идёт и tcpdump на ingress.
+ctrl_clock() { ssh_node control 'date +%s%6N'; }
+
+# --- пакеты на узле ---------------------------------------------------------------------------------------------------
+
+# need_tcpdump УЗЕЛ — звать до того, как заведена машина: иначе прогон сорвётся, когда она уже есть.
+need_tcpdump() { ssh_node "$1" 'command -v tcpdump >/dev/null' || die "$1: нет tcpdump"; }
+
+# ingress_start УЗЕЛ — tcpdump на control (ingress там же): всё, что приходит туннелем virtax с этого воркера. Часы —
+# те же, что у контроллера.
+ingress_start() {
+    local at=LAZARUS_${1^^}_AT
+    need "$at"
+    # Чья машина, видно только внутри туннеля: печатаем и сами байты, а берём больше — впереди чужие заголовки.
+    sniff control "$(python3 "$ROOT/deploy/run/tunnel.py" filter "${!at}")" -x -s 256
+}
+# sniff УЗЕЛ ФИЛЬТР [ФЛАГИ…] — $RUN/packets до wire_stop. Вывод идёт через ssh, а не в файл узла: под AppArmor tcpdump
+# пишет не везде.
+sniff() {
+    local flags="--immediate-mode -s 128 -B 32768 -n -tt ${*:3} -i any" # без -s 128 теряет пакеты сам tcpdump
+    WIRE=/tmp/${RUN_LABEL#*=}.pid WIRE_NODE=$1
+    ssh_node "$1" "sudo -n sh -c 'echo \$\$ >$WIRE; exec tcpdump $flags \"$2\"'" \
+        >"$RUN/packets" 2>"$RUN/tcpdump.log" &
+    WIRE_SSH=$!
+    within "${E2E_WAIT_S:-300}" "tcpdump на $1" grep -q 'listening on' "$RUN/tcpdump.log"
+    sleep 1
+    wire_signal USR1 # промежуточный итог отделяет пакеты, посчитанные до установки фильтра
+}
+wire_signal() { ssh_node "$WIRE_NODE" "sudo -n kill -$1 \$(cat $WIRE)"; }
+wire_stop() {
+    wire_signal INT
+    wait "$WIRE_SSH" || die "tcpdump: $(<"$RUN/tcpdump.log")"
+    ssh_node "$WIRE_NODE" "sudo -n rm -f $WIRE"
+    WIRE=''
+}
+# wire_abort — уборке прерванного прогона: остановить запись, если она идёт.
+wire_abort() {
+    [[ -z ${WIRE:-} ]] || ssh_node "$WIRE_NODE" "sudo -n sh -c 'kill -INT \$(cat $WIRE); rm -f $WIRE'" || true
+    WIRE=''
+}
+
 # Метка lazarus.protect=off говорит контроллеру, что остановка нарочная (ADR-0021). --label заменяет все метки сразу,
 # поэтому метка прогона названа рядом.
 machine_drop() {
