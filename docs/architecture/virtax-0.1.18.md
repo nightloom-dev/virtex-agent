@@ -427,7 +427,8 @@ hooks = ["after-start-from-point", "after-wake"]
 - **[эмуляция]** У точки в `shape.devices[]` — `id` диска самой машины, тот же, что у `vx machine get`; диск-снимок —
   отдельно, в `disks[]` (`{disk, name}`).
 - **[эмуляция]** Пределы меток, проверены на сети: не больше 64 штук, имя до 63 знаков, значение до 255; больше —
-  `failure: invalid`, `what: key` или `value`. Значение может быть пустым и не латиницей.
+  `failure: invalid`, `what: key` или `value`. Значение может быть пустым и не латиницей,
+  с пробелами и кавычками: считаются знаки, не байты.
 - **[эмуляция]** Списки: `{"disks": […]}`, `{"machines": […]}`, `{"points": […]}`, `{"networks": [{id, name, labels}]}`,
   `{"ports": [{id, address, port, protocol, range, from, name, labels, tags, made, to: {machine, net, port}}]}`.
 

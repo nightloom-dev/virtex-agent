@@ -129,8 +129,7 @@ is protected again. `just chaos cut --keep-ssh` leaves ssh to the cut-off worker
 Both need a cluster with the controller and the services in it (step 5), `lazarus` and `lazarus-bench` built with
 `cargo build --release`, and three more values in `.env`: `LAZARUS_CTRL` (address and port 7600 of the controller),
 `LAZARUS_TOKEN` (from `.lazarus-state/operator-token`) and `LAZARUS_FAULT_NODES`, the list of servers they may bring
-down, for example `"worker1 worker2"`. Neither has run on a cluster
-yet: they were checked against a fake stand, and the network rules of the cut on a Linux kernel in network namespaces.
+down, for example `"worker1 worker2"`. PLACEHOLDER
 
 ### Settings on the client
 
