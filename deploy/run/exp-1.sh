@@ -66,8 +66,8 @@ JQ_MS='def ms: capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$") |
     ((.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber)) * 1000;'
 
 # merge_of_window С_МОМЕНТА — слияния слоёв этой машины в JOURNAL: MERGED — сколько слоёв слито, MERGE_CELL — через
-# сколько мс по часам воркера первое. Строка о слиянии — virtax 0.1.18. Где в строке order=Freeze id диска — догадка;
-# такой строки не нашлось — так и пишем, а не «раньше снимка».
+# сколько мс по часам воркера первое. Обе строки — virtax 0.1.18, снимок диска — order=Freeze { volume: VolumeName("dsk_…").
+# Строки о снимке не нашлось — так и пишем, а не «раньше снимка».
 merge_of_window() {
     local first last frozen late
     MERGED='?' MERGE_CELL='?'
