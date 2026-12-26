@@ -159,9 +159,17 @@ load_alive() {
 loads_written() {
     local pid
     for pid in "${!LOAD[@]}"; do
-        within "$E2E_WAIT_S" "the first write of load ${LOAD[$pid]}" \
-            grep -qsE '"op":"(write|append)".*"outcome":"ok"' "$RUN/history-${LOAD[$pid]}.jsonl"
+        within "$E2E_WAIT_S" "the first write of load ${LOAD[$pid]}" load_wrote "$pid"
     done
+}
+# Нагрузка умерла, не записав ничего, — провал сразу, её словами: писать уже некому.
+load_wrote() {
+    local alive=1
+    kill -0 "$1" 2>/dev/null || alive=''
+    grep -qsE '"op":"(write|append)".*"outcome":"ok"' "$RUN/history-${LOAD[$1]}.jsonl" && return
+    [[ -z $alive ]] || return
+    load_wait "$1"
+    die "load ${LOAD[$1]} ended before its first write"
 }
 # load_whole — за весь прогон не оборвалось ни одно.
 load_whole() {

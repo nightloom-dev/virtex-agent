@@ -150,9 +150,10 @@ keep() {
     machine_cleanup() { rm -rf "$OWNED"; }
     tell ""
     tell "Kept the machine $now. SSH key: $SECRETS/demo/key-${RUN_LABEL#*=}"
-    tell "To unprotect and remove it:"
-    tell "  vx machine update $now --label lazarus.protect=off && vx machine stop $now --force &&"
-    tell "      vx machine wait $now stopped && vx machine remove $now"
+    tell "To unprotect and remove it (after a failover its id is new):"
+    tell "  m=\$(vx machine list --label $RUN_LABEL --json | jq -r '.machines[0].id')"
+    tell "  vx machine update \$m --label lazarus.protect=off && vx machine stop \$m --force &&"
+    tell "      vx machine wait \$m stopped && vx machine remove \$m"
     tell "Then what it used (vx port release ID; vx point|disk|network remove ID):"
     for kind in port point disk network; do tell "  vx $kind list --label $RUN_LABEL"; done
 }
