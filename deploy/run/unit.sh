@@ -147,11 +147,13 @@ load_stop() {
     kill -TERM "${!LOAD[@]}" 2>/dev/null || true
     for pid in "${!LOAD[@]}"; do load_end "$pid"; done
 }
-# load_alive — у каждой нагрузки цело хоть одно соединение.
+# load_alive — у каждой нагрузки цело хоть одно соединение. Зовут и из фоновой оболочки: wait там не её детей не ждёт.
 load_alive() {
-    local pid
+    local pid why
     for pid in "${!LOAD[@]}"; do
-        kill -0 "$pid" 2>/dev/null || die "load ${LOAD[$pid]} ended too early: all its connections closed"
+        kill -0 "$pid" 2>/dev/null && continue
+        why=$(<"$RUN/load-${LOAD[$pid]}.err")
+        die "load ${LOAD[$pid]} ended too early: ${why:-all its connections closed}"
     done
 }
 # loads_written — у каждой нагрузки есть подтверждённая запись: та, что ещё подключается, отказа не застанет. Нагрузок

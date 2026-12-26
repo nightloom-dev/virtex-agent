@@ -47,6 +47,7 @@ class Bench(Stand):
         "fast": False,  # узел возвращается раньше, чем кластер счёл бы его мёртвым
         "harmless": False,  # машина без защиты ничего не теряет
         "torn": False,  # после обрыва сети у нагрузок есть оборванное соединение
+        "slow": False,  # в контроле первая запись нагрузки — через 25 с: BENCH_WARM_S, 10 с, её не дождётся
     }
 
     ports = {}  # порт машины → порт на 127.0.0.1, который за ним слушает
@@ -56,6 +57,7 @@ class Bench(Stand):
         self.calls = []  # команды стенду по порядку
         self.left_over = []  # что было живо, когда раунд заводил свою сеть
         self.guarded, self.lost_at, self.histories = False, 0, set()
+        self.due_writes, self.unwritten = {}, 0  # история → когда и что в неё ляжет; нагрузки, чей отказ пришёл раньше
 
     def answer(self, call, name, args):
         call.args = args
@@ -96,7 +98,21 @@ class Bench(Stand):
             return call.out("12")
         return super().ssh(call, args, line)
 
+    def record(self, args):
+        super().record(args)
+        pathlib.Path(args[args.index("--history") + 1]).unlink()  # свою историю пишет bench()
+
+    def sleep(self, us):
+        super().sleep(us)
+        self.write_due()
+
+    def write_due(self):
+        for path in [path for path, (at, _) in self.due_writes.items() if at <= self.run.now]:
+            path.write_text(self.due_writes.pop(path)[1], encoding="utf-8")
+
     def fault(self, call, what, target, *more):
+        if what != "back":
+            self.unwritten += len(self.due_writes)
         if what == "cut" and self.torn:
             for path in self.histories:
                 with path.open("a", encoding="utf-8") as f:
@@ -120,14 +136,18 @@ class Bench(Stand):
         path = pathlib.Path(call.args[call.args.index("--history") + 1])
         with self.lock:
             start, lost, self.run.now = self.run.now, self.lost_at, self.run.now + MS
+            start += 25 * SECOND if self.slow and not self.guarded else 0
             self.clients.append(call)
             self.histories.add(path)
         head = {"client": 1, "conn": 1}
         write = {**head, "op": "write", "value": path.stem, "key": path.stem, "call_us": start}
         write |= {"return_us": start + MS, "outcome": "ok"}
-        path.write_text(line(write), encoding="utf-8")
+        with self.lock:
+            self.due_writes[path] = start, line(write)
+            self.write_due()
         call.rfile.readline()  # SIGTERM или SIGKILL
         with self.lock:
+            self.due_writes.pop(path, None)
             self.clients.remove(call)
             self.histories.discard(path)
             self.load(bool(self.clients))
@@ -250,6 +270,10 @@ class BenchRun(Play):
         self.assertEqual(code, 0, out)
         # Порванная обрывом заведена заново перед следующим отказом.
         self.assertEqual(self.folders()["series-001"], (["reboot", "vmm", "cut", "reboot"], 9, True), out)
+
+    def test_control_waits_for_the_first_write(self):
+        code, out = self.bench(stand := Bench(slow=True), failures=3)
+        self.assertEqual((code, stand.unwritten), (0, 0), out)
 
     def test_control_that_loses_nothing(self):
         code, out = self.bench(Bench(harmless=True), failures=3)

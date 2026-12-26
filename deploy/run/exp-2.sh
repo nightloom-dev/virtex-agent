@@ -485,8 +485,8 @@ PLACE=${NODE/worker/worker-}
 if part dead-after && [[ -n ${LAZARUS_CTRL:-} ]]; then
     need_cmd lazarus
     # Машину в FAILED ложная смерть уже не пересадит.
-    units=$(lazarus status --json | jq -er '[.units[] | select(.state != "FAILED")] | length') || die "контроллер не отвечает, а LAZARUS_CTRL задан"
-    ((units == 0)) || die "на стенде защищённые машины ($units): ложная смерть их пересадит, сначала сними защиту"
+    units=$(lazarus status --json | jq -r '.units[] | select(.state != "FAILED") | "  \(.machine) (\(.name))"') || die "контроллер не отвечает, а LAZARUS_CTRL задан"
+    [[ -z $units ]] || die "на стенде защищённые машины, ложная смерть их пересадит, сначала сними защиту:"$'\n'"$units"
 fi
 
 if part dead-after; then dead_after_check; fi

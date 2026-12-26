@@ -453,7 +453,7 @@ fraction() { untouched "а не '2.5'"; }
 old_value() { untouched "а там 'dead_after = 12, 5'"; }
 protected() {
     ((code != 0)) || fail "защищённые машины не замечены"
-    [[ $(<"$copy/state/out") == *"на стенде защищённые машины (1)"* && -z $log ]] || fail "$name: не тот отказ"
+    [[ $(<"$copy/state/out") == *"сначала сними защиту:"$'\n'"  mch_7 (db)"* && -z $log ]] || fail "$name: не тот отказ"
 }
 
 one=("$tcp" EXP2_RUNS=1)
@@ -495,7 +495,7 @@ TOML='' try нет-строки no_line "${dead[@]}" & jobs+=($!)
 try через-запятую commas "${dead[@]}" EXP2_DEAD_AFTER=3,5,8 & jobs+=($!)
 try дробное fraction "${dead[@]}" "EXP2_DEAD_AFTER=2.5 3" & jobs+=($!)
 TOML='dead_after = 12, 5' try прежнее-не-целое old_value "${dead[@]}" & jobs+=($!)
-try защищённые protected "${dead[@]}" LAZARUS_CTRL=https://stand.invalid 'STUB_UNITS={"state":"PROTECTED"}' & jobs+=($!)
+try защищённые protected "${dead[@]}" LAZARUS_CTRL=https://stand.invalid 'STUB_UNITS={"state":"PROTECTED","machine":"mch_7","name":"db"},{"state":"FAILED","machine":"mch_8","name":"old"}' & jobs+=($!)
 failed=0
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 ((failed == 0)) || die "exp-2: есть проваленные случаи"

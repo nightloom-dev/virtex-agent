@@ -684,6 +684,16 @@ class Scripts(Play):
                 code, out = self.play("try.sh", stand)
                 self.assertEqual((code, why in out, "timed out waiting" in out), (1, True, False), out)
 
+    def test_load_that_failed_is_named_by_its_own_words(self):
+        script = """. "$(dirname "$0")/lib.sh"
+            MACHINE=mch_1 RUN=$(mktemp -d)
+            load_start ssh
+            while kill -0 "${!LOAD[@]}" 2>/dev/null; do command -p sleep 0.1; done
+            load_alive"""
+        (self.home / "e2e/try.sh").write_text(script, encoding="utf-8")
+        code, out = self.play("try.sh", Stand(shut=True))
+        self.assertEqual((code, "load ssh-1 ended too early: lazarus-bench: не подключились" in out), (1, True), out)
+
     def test_more_epochs_asked_inside_a_window(self):
         """Номер эпохи в открытом окне отступает к базовой: считай мы по нему, хватило бы конца окна."""
         script = """. "$(dirname "$0")/lib.sh"
