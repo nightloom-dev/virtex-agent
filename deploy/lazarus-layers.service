@@ -1,0 +1,14 @@
+[Unit]
+Description=lazarus: drop local copies of virtax layers after a power loss
+RequiresMountsFor=/var/lib/virtax/storage
+Before=virtax-storage.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/lazarus-layers start
+ExecStop=/usr/local/bin/lazarus-layers stop
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=virtax-storage.service

@@ -272,7 +272,8 @@ clean "${values[@]}" LAZARUS_LAYOUT=cluster LAZARUS_INGRESS_AT=192.0.2.10 "$copy
 out=$(up_stubbed)
 [[ $out == *"both listen on"* ]] || die "установщик не заметил общий адрес: $out"
 
-# install.sh ставит службу raft-watch после up в обоих режимах, --dry-run — нет. Установщик, ssh и sudo — подставные.
+# install.sh после up ставит raft-watch на control в обоих режимах, а layers — на каждый воркер кластера; --dry-run —
+# ничего. Установщик, ssh и sudo — подставные.
 mkdir "$copy/unit"
 cat >"$copy/unit/ssh" <<'EOF'
 #!/bin/sh
@@ -288,23 +289,140 @@ EOF
 # shellcheck disable=SC2016
 printf '#!/bin/sh\necho "installer $*" >>"$CALLS"\n' >"$copy/.lazarus-state/bin/virtax-install-$VIRTAX_VERSION"
 chmod +x "$copy/unit/ssh" "$copy/unit/sudo"
-for mode in base full; do
-    for dry in "" --dry-run; do
-        : >"$copy/calls"
-        clean "${values[@]}" LAZARUS_LAYOUT=single CALLS="$copy/calls" PATH="$copy/unit:$PATH" \
-            "$copy/deploy/install.sh" $mode $dry || die "install.sh $mode $dry не прошёл"
-        calls=$(<"$copy/calls")
-        if [[ -n $dry ]]; then
-            [[ $calls == "installer up "*--dry-run && $calls != *$'\n'* ]] || die "$mode --dry-run что-то ставит: $calls"
-            continue
-        fi
-        [[ $calls == "installer up "*$'\n'"ssh u@192.0.2.10"$'\n'* ]] || die "$mode: служба ставится не после up: $calls"
-        for want in " /usr/local/bin/lazarus-raft-watch" "lazarus-raft-watch.service /etc/systemd/system/" \
-            "systemctl enable lazarus-raft-watch" "systemctl restart lazarus-raft-watch"; do
-            [[ $calls == *"$want"* ]] || die "$mode: при установке нет '$want': $calls"
+# node_calls ЦЕЛЬ — что выполнено на узле.
+node_calls() { awk -v head="ssh $1" '/^(ssh|installer) / { on = $0 == head; next } on' "$copy/calls"; }
+for layout in single cluster; do
+    for mode in base full; do
+        for dry in "" --dry-run; do
+            : >"$copy/calls"
+            clean "${values[@]}" LAZARUS_LAYOUT=$layout CALLS="$copy/calls" PATH="$copy/unit:$PATH" \
+                "$copy/deploy/install.sh" $mode $dry || die "install.sh $layout $mode $dry не прошёл"
+            calls=$(<"$copy/calls")
+            if [[ -n $dry ]]; then
+                [[ $calls == "installer up "*--dry-run && $calls != *$'\n'* ]] ||
+                    die "$layout $mode --dry-run что-то ставит: $calls"
+                continue
+            fi
+            [[ $calls == "installer up "*$'\n'"ssh u@192.0.2.10"$'\n'* ]] ||
+                die "$layout $mode: служба ставится не после up: $calls"
+            control=$(node_calls u@192.0.2.10)
+            for want in " /usr/local/bin/lazarus-raft-watch" "lazarus-raft-watch.service /etc/systemd/system/" \
+                "systemctl enable lazarus-raft-watch" "systemctl restart lazarus-raft-watch"; do
+                [[ $control == *"$want"* ]] || die "$layout $mode: при установке нет '$want': $calls"
+            done
+            [[ $control != *lazarus-layers* ]] || die "$layout $mode: layers ставится на control: $calls"
+            if [[ $layout == single ]]; then
+                [[ $calls != *lazarus-layers* ]] || die "$mode: layers ставится на одном сервере: $calls"
+                continue
+            fi
+            for node in u@192.0.2.20 u@192.0.2.21; do
+                worker=$(node_calls $node)
+                for want in "/layers.sh /usr/local/bin/lazarus-layers" "lazarus-layers.service /etc/systemd/system/" \
+                    $'systemctl daemon-reload\nsystemctl enable --now lazarus-layers'; do
+                    [[ $worker == *"$want"* ]] || die "$mode: на воркере $node нет '$want': $calls"
+                done
+                [[ $worker != *restart* && $worker != *raft-watch* ]] || die "$mode: лишнее на воркере $node: $calls"
+            done
         done
     done
 done
+
+# layers.sh на подставных systemctl и sync — не systemd и не потеря питания. sync пишет свои аргументы и есть ли метка.
+mkdir "$copy/layers" "$copy/layers/stub" "$copy/layers/broken"
+cat >"$copy/layers/stub/systemctl" <<'EOF'
+#!/bin/sh
+[ "$*" = "is-active --quiet virtax-storage" ] && exit "${STUB_ACTIVE:-3}"
+exit 1
+EOF
+cat >"$copy/layers/stub/sync" <<'EOF'
+#!/bin/sh
+mark=нет
+[ ! -e "$LAZARUS_LAYERS_MARK" ] || mark=есть
+echo "sync $* метка=$mark" >>"$SYNCS"
+EOF
+printf '#!/bin/sh\nexit 1\n' >"$copy/layers/broken/mv"
+chmod +x "$copy/layers/stub/systemctl" "$copy/layers/stub/sync" "$copy/layers/broken/mv"
+w=$copy/layers/worker
+# Диск воркера заново: в layers один слой, метки и отложенного нет.
+worker_disk() {
+    rm -rf "$w"
+    mkdir -p "$w/storage/layers"
+    echo first >"$w/storage/layers/layer"
+}
+# layers start|stop [ОКРУЖЕНИЕ…]
+layers() {
+    local verb=$1
+    shift
+    : >"$copy/syncs"
+    (umask 077 && clean PATH="$copy/layers/stub:$PATH" LAZARUS_LAYERS_DIR="$w/storage/layers" \
+        LAZARUS_LAYERS_MARK="$w/clean" SYNCS="$copy/syncs" "$@" "$copy/deploy/layers.sh" "$verb" >"$copy/log" 2>&1)
+}
+
+# Метка есть: убрана, и это записано на диск; копии на месте.
+worker_disk
+: >"$w/clean"
+layers start || die "layers, метка есть: $(<"$copy/log")"
+[[ ! -e $w/clean && $(<"$w/storage/layers/layer") == first && ! -e $w/storage/layers.unclean ]] ||
+    die "layers, метка есть: $(ls -R "$w")"
+[[ $(<"$copy/syncs") == "sync $w метка=нет" ]] || die "layers, метка есть: снятие не записано: $(<"$copy/syncs")"
+
+# Метки нет: копии отложены, на их месте пустой каталог, в журнале сказано.
+worker_disk
+layers start || die "layers, метки нет: $(<"$copy/log")"
+[[ $(<"$w/storage/layers.unclean/layer") == first && -z $(ls -A "$w/storage/layers") ]] ||
+    die "layers, метки нет: $(ls -R "$w")"
+[[ $(stat -c %a "$w/storage/layers") == 755 ]] || die "layers, метки нет: права нового каталога"
+[[ $(<"$copy/syncs") == "sync $w/storage метка=нет" ]] || die "layers, метки нет: не записано: $(<"$copy/syncs")"
+[[ $(<"$copy/log") == *"остановлен нечисто"*"$w/storage/layers.unclean"* ]] || die "layers молчит: $(<"$copy/log")"
+
+# Второй нечистый старт: прежнее отложенное удалено, отложено новое.
+echo second >"$w/storage/layers/layer2"
+layers start || die "layers, второй нечистый старт: $(<"$copy/log")"
+[[ $(ls -A "$w/storage/layers.unclean") == layer2 && -z $(ls -A "$w/storage/layers") ]] ||
+    die "layers, второй нечистый старт: $(ls -R "$w")"
+
+# virtax-storage уже работает: ни копии, ни метку не трогаем.
+worker_disk
+layers start STUB_ACTIVE=0 || die "layers, storage работает: $(<"$copy/log")"
+[[ $(<"$w/storage/layers/layer") == first && ! -e $w/storage/layers.unclean ]] ||
+    die "layers, storage работает: копии тронуты: $(ls -R "$w")"
+: >"$w/clean"
+layers start STUB_ACTIVE=0 || die "layers, storage работает: $(<"$copy/log")"
+[[ -e $w/clean ]] || die "layers, storage работает: метка снята"
+
+# Каталога layers ещё нет: ничего не создаём и отложенное не теряем.
+worker_disk
+mv "$w/storage/layers" "$w/storage/layers.unclean"
+layers start || die "layers, каталога ещё нет: $(<"$copy/log")"
+[[ ! -e $w/storage/layers && $(<"$w/storage/layers.unclean/layer") == first ]] ||
+    die "layers, каталога ещё нет: $(ls -R "$w")"
+
+# Остановка: всё на диск, потом метка, потом она сама на диск.
+worker_disk
+layers stop || die "layers stop: $(<"$copy/log")"
+[[ $(<"$copy/syncs") == "sync  метка=нет"$'\n'"sync $w/clean $w метка=есть" ]] ||
+    die "layers stop: порядок: $(<"$copy/syncs")"
+
+# Не отложилось — код не 0: тогда и virtax-storage не стартует.
+worker_disk
+if layers start PATH="$copy/layers/broken:$copy/layers/stub:$PATH"; then die "layers: сбой mv прошёл молча"; fi
+[[ $(<"$w/storage/layers/layer") == first ]] || die "layers, сбой mv: $(ls -R "$w")"
+
+# Служба: порядок и связь с virtax-storage; systemd здесь их не выполняет.
+unit=$copy/deploy/lazarus-layers.service
+for want in Before=virtax-storage.service RequiredBy=virtax-storage.service WantedBy=multi-user.target \
+    RequiresMountsFor=/var/lib/virtax/storage Type=oneshot RemainAfterExit=yes \
+    "ExecStart=/usr/local/bin/lazarus-layers start" "ExecStop=/usr/local/bin/lazarus-layers stop"; do
+    grep -qxF "$want" "$unit" || die "в lazarus-layers.service нет $want"
+done
+if command -v systemd-analyze >/dev/null; then
+    # По пути установки здесь пусто: подставляем скрипт из копии.
+    sed "s|/usr/local/bin/lazarus-layers|$copy/deploy/layers.sh|" "$unit" >"$copy/layers/lazarus-layers.service"
+    out=$(systemd-analyze verify "$copy/layers/lazarus-layers.service" 2>&1) || die "systemd-analyze: $out"
+    [[ $out != *lazarus-layers* ]] || die "systemd-analyze: $out"
+else
+    echo "не прогнано: systemd-analyze verify — нет программы" >&2
+fi
 
 # raft-watch.sh на подставном ss — не ядро. sleep пускает один проход цикла. Записи — как у ss -Htin: вторая строка с
 # табуляцией, нулевые поля пропущены. ss -K, как настоящий, ругается и при удаче; с STUB_NO_DESTROY молча не закрывает.
