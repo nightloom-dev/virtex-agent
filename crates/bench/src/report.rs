@@ -274,31 +274,28 @@ fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Wind
     done
 }
 
-/// Отказ, после которого машина не вернулась (SPEC §4.4): последнее состояние журнала — FAILED, полное окно открыто и не
-/// закрыто, а отказ — последний, начавшийся не позже FAILED, — целиком в нём. Разрыв журнала мог скрыть конец окна.
-fn lost_fault(events: &[Event], faults: &[Fault], offset: Offset) -> Result<Option<usize>, String> {
-    let (mut run, mut full, mut failed) = (None, None, None);
+/// Отказ, отнявший машину (SPEC §4.4). Потеряна ли она, решает слово контроллера, а не часы: последнее состояние
+/// журнала — FAILED, полное окно открыто и не закрыто; виноват последний отказ, начавшийся не позже FAILED. То же правило у
+/// `just bench`. Разрыв журнала мог скрыть конец окна.
+fn lost_fault(events: &[Event], faults: &[Fault], offset: Offset) -> Option<usize> {
+    let (mut run, mut full, mut failed) = (None, false, None);
     for e in events {
         if run.is_some_and(|r| r != &e.run) || e.missed.is_some() {
-            full = None;
+            full = false;
         }
         run = Some(&e.run);
         if let Some(opened) = &e.window_opened {
-            full = (opened.kind == "FULL").then_some(e.time_us);
+            full = opened.kind == "FULL";
         }
         if e.window_closed.is_some() {
-            full = None;
+            full = false;
         }
         if let Some(state) = &e.state {
             failed = (state.to == "FAILED").then_some(e.time_us);
         }
     }
-    let (Some(from_us), Some(failed)) = (full, failed) else { return Ok(None) };
-    let latest = failed - offset.min_us;
-    let Some(at) = faults.iter().rposition(|f| f.from_us <= latest) else { return Ok(None) };
-    let window = [Window { from_us, to_us: None, keeps: Keeps::Nothing }];
-    let classes = check(&[], Failures { faults: &faults[at..=at], windows: &window, offset })?.faults;
-    Ok((classes == [Class::Inside]).then_some(at))
+    let latest = failed.filter(|_| full)? - offset.min_us;
+    faults.iter().rposition(|f| f.from_us <= latest)
 }
 
 /// Что сохранит откат из окна: граница — `EpochDone` базовой точки этой эпохи, последний перед открытием окна. Одного
@@ -480,8 +477,9 @@ fn one(
         }
     }
 
-    // Начатый failover — не этот случай: машину было из чего поднимать.
-    let lost = lost_fault(&events, &faults, offset)?.filter(|&at| own[at].is_none());
+    // Дошедший до PROMOTED failover машину вернул: этот отказ её не отнимал.
+    let returned = |at: usize| own[at].as_ref().is_some_and(|f| f.steps.contains_key("PROMOTED"));
+    let lost = lost_fault(&events, &faults, offset).filter(|&at| !returned(at));
     report.lost_machines += usize::from(lost.is_some());
 
     let classes = check(&[], failures)?.faults;
@@ -575,7 +573,7 @@ fn one(
     for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
         if meta.protected && !measured[at] {
             let reason = match failover {
-                None if lost == Some(at) => "машина потеряна в полном окне",
+                _ if lost == Some(at) => "машина потеряна в полном окне",
                 None => "failover не было",
                 Some(f) if !f.steps.contains_key("PROMOTED") => "не дошёл до PROMOTED",
                 _ if !under_load[at] => "нагрузки не было",
