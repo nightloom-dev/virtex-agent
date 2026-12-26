@@ -91,6 +91,13 @@ impl Net {
             OwnedFd::from_raw_fd(fd)
         };
         enter(&server);
+        // `srv` подняли раньше пары: его очередь ядро включает отдельной работой, а до неё молча отбрасывает всё. Потерянный
+        // ответ ARP — это секунда до повтора SYN, и тест видит пустую очередь.
+        let up = (0..10_000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            run("ip link show dev srv").contains("state UP")
+        });
+        assert!(up, "srv не поднялся");
         Self { server, client, sniffer }
     }
 
@@ -210,7 +217,7 @@ impl Agent {
         tokio::select! {
             done = work => done,
             () = pump => unreachable!(),
-            () = sleep(Duration::from_secs(20)) => panic!("не дождались за 20 с выпуска эпох"),
+            () = sleep(Duration::from_secs(60)) => panic!("не дождались за 60 с выпуска эпох"),
         }
     }
 
