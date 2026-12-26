@@ -2,26 +2,22 @@
 
 use std::path::Path;
 
-/// Записи и discard на все `vd*` из каталога `sys_block` — завершённые и в полёте. `Err` — счёт неизвестен.
-pub fn writes(sys_block: &Path) -> Result<u64, String> {
+/// Сколько раз читаются счётчики диска в поисках двух одинаковых чтений подряд.
+const ATTEMPTS: usize = 8;
+
+/// Записи и discard на все `vd*` из каталога `sys_block` — завершённые и в полёте. `Ok(None)` — под записями диск не
+/// дал двух одинаковых чтений подряд: счёта сейчас нет, но ничего не сломано. `Err` — счёт неизвестен из-за поломки.
+pub fn writes(sys_block: &Path) -> Result<Option<u64>, String> {
     let failed = |path: &Path, why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
-    let (mut disks, mut total) = (0, 0);
+    let (mut disks, mut total) = (0, Some(0));
     for entry in std::fs::read_dir(sys_block).map_err(|e| failed(sys_block, &e))? {
         let entry = entry.map_err(|e| failed(sys_block, &e))?;
         if !entry.file_name().as_encoded_bytes().starts_with(b"vd") {
             continue;
         }
-        // Номера полей — с нуля. Сначала `inflight`: запрос, завершившийся между чтениями, так посчитан дважды, а в
-        // обратном порядке не посчитан вовсе, и число могло бы совпасть с прежним после новой записи.
-        for (name, fields) in [("inflight", &[1][..]), ("stat", &[4, 11])] {
-            let path = entry.path().join(name);
-            let text = std::fs::read_to_string(&path).map_err(|e| failed(&path, &e))?;
-            let words: Vec<&str> = text.split_whitespace().collect();
-            for &at in fields {
-                let count = words.get(at).and_then(|word| word.parse::<u64>().ok());
-                total += count.ok_or_else(|| failed(&path, &format_args!("не разобрана строка {text:?}")))?;
-            }
-        }
+        // Остальные диски читаются и после несошедшегося: поломка на них не должна остаться без причины.
+        let count = settled(&entry.path())?;
+        total = total.zip(count).map(|(total, count)| total + count);
         disks += 1;
     }
     // Ноль без единого диска читался бы как «диски не менялись».
@@ -29,6 +25,37 @@ pub fn writes(sys_block: &Path) -> Result<u64, String> {
         return Err(failed(sys_block, &"нет ни одного диска vd*"));
     }
     Ok(total)
+}
+
+/// Счёт одного диска. Запрос, завершившийся между чтениями `inflight` и `stat`, посчитан дважды, и следующая запись
+/// вернула бы то же число. Два одинаковых чтения подряд значат, что между ними ничего не завершилось и сумма точная.
+fn settled(disk: &Path) -> Result<Option<u64>, String> {
+    let mut last = counters(disk)?;
+    for _ in 1..ATTEMPTS {
+        let next = counters(disk)?;
+        if next == last {
+            return Ok(Some(next.iter().sum()));
+        }
+        last = next;
+    }
+    Ok(None)
+}
+
+/// Записи в полёте, завершённые записи и discard — за одно чтение.
+fn counters(disk: &Path) -> Result<[u64; 3], String> {
+    let mut counters = [0; 3];
+    let mut into = counters.iter_mut();
+    // Номера полей — с нуля.
+    for (name, fields) in [("inflight", &[1][..]), ("stat", &[4, 11])] {
+        let path = disk.join(name);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for (&at, counter) in fields.iter().zip(&mut into) {
+            let count = words.get(at).and_then(|word| word.parse().ok());
+            *counter = count.ok_or_else(|| format!("{}: не разобрана строка {text:?}", path.display()))?;
+        }
+    }
+    Ok(counters)
 }
 
 #[cfg(test)]
@@ -76,7 +103,7 @@ mod tests {
         for other in ["pmem0", "loop0", "ram0", "zram0"] {
             sys.disk(other, 7, 7, 7);
         }
-        assert_eq!(writes(&sys.0), Ok(654_321));
+        assert_eq!(writes(&sys.0), Ok(Some(654_321)));
     }
 
     #[test]
@@ -97,22 +124,41 @@ mod tests {
         assert!(writes(&sys.0.join("none")).unwrap_err().contains("none"));
     }
 
-    /// Файлы — каналы: писатель отдаёт `stat` только после того, как прочитан `inflight`.
-    #[test]
-    fn reads_inflight_before_stat() {
-        let sys = Sys::new("order");
+    /// Счёт диска, файлы которого — каналы: каждое следующее чтение получает следующую тройку «в полёте, записи,
+    /// discard». Прочитано троек больше, чем дано, — тест не дождётся ответа.
+    fn read_in_turn(name: &str, reads: Vec<[u64; 3]>) -> Result<Option<u64>, String> {
+        let sys = Sys::new(name);
         let dir = sys.0.join("vda");
         fs::create_dir(&dir).unwrap();
         let (stat, inflight) = (dir.join("stat"), dir.join("inflight"));
         let made = Command::new("mkfifo").args([&stat, &inflight]).status().expect("тесту нужна программа mkfifo");
         assert!(made.success());
         thread::spawn(move || {
-            fs::write(inflight, "0 1").unwrap();
-            fs::write(stat, "0 0 0 0 2 0 0 0 0 0 0 4").unwrap();
+            for [flying, writes, discards] in reads {
+                fs::write(&inflight, format!("0 {flying}")).unwrap();
+                fs::write(&stat, format!("0 0 0 0 {writes} 0 0 0 0 0 0 {discards}")).unwrap();
+            }
         });
         let (said, heard) = mpsc::channel();
         let at = sys.0.clone();
         thread::spawn(move || said.send(writes(&at)));
-        assert_eq!(heard.recv_timeout(Duration::from_secs(5)).expect("stat прочитан раньше inflight"), Ok(7));
+        heard.recv_timeout(Duration::from_secs(5)).expect("счётчики читаются не так, как их отдают")
+    }
+
+    #[test]
+    fn a_request_completed_between_reads_is_counted_once() {
+        // Запрос в полёте при первом чтении `inflight` и уже завершён при чтении `stat`.
+        assert_eq!(read_in_turn("write", vec![[1, 3, 4], [0, 3, 4], [0, 3, 4]]), Ok(Some(7)));
+        // Изменились только завершённые записи или только discard — чтения тоже разные.
+        assert_eq!(read_in_turn("stat", vec![[0, 3, 4], [0, 5, 4], [0, 5, 4]]), Ok(Some(9)));
+        assert_eq!(read_in_turn("discard", vec![[0, 3, 4], [0, 3, 6], [0, 3, 6]]), Ok(Some(9)));
+    }
+
+    #[test]
+    fn counters_that_never_settle_leave_the_count_unknown_after_eight_reads() {
+        let mut reads: Vec<[u64; 3]> = (1..=8).map(|writes| [0, writes, 0]).collect();
+        assert_eq!(read_in_turn("busy", reads.clone()), Ok(None));
+        reads[7] = reads[6];
+        assert_eq!(read_in_turn("eighth", reads), Ok(Some(7)));
     }
 }

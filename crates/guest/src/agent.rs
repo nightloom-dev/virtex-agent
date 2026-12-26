@@ -232,9 +232,10 @@ impl Guard for Agent {
         self.drain(&mut state);
         let mut status = state.ledger.status();
         status.boot_id = self.boot_id.clone();
-        status.disk_writes = disks::writes(Path::new(SYS_BLOCK))
-            .map_err(|why| self.disks_unknown.call_once(|| eprintln!("lazarus-guest: счёт записей неизвестен: {why}")))
-            .ok();
+        status.disk_writes = disks::writes(Path::new(SYS_BLOCK)).unwrap_or_else(|why| {
+            self.disks_unknown.call_once(|| eprintln!("lazarus-guest: счёт записей неизвестен: {why}"));
+            None
+        });
         if let Some(queue) = &state.queue {
             let counters = queue.counters().unwrap_or_else(|e| die(format_args!("счётчики очереди: {e}")));
             status.dropped = counters.full.saturating_add(counters.overrun);

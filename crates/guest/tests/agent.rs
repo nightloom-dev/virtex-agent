@@ -504,6 +504,25 @@ async fn broken_disk_counter_is_unknown_and_epochs_go_on() {
     command.stderr(std::process::Stdio::piped());
     let mut agent = launch(command, &socket).await;
 
+    // Счётчики, которые меняются при каждом чтении, — не поломка: в журнал это не идёт.
+    let (stat, inflight) = (sys.join("vda/stat"), sys.join("vda/inflight"));
+    std::fs::remove_file(&stat).unwrap();
+    std::fs::remove_file(&inflight).unwrap();
+    let made = Command::new("mkfifo").args([&stat, &inflight]).status().expect("тесту нужна программа mkfifo");
+    assert!(made.success());
+    let fifos = (stat.clone(), inflight.clone());
+    std::thread::spawn(move || {
+        for writes in 1..=8 {
+            std::fs::write(&fifos.1, "0 0").unwrap();
+            std::fs::write(&fifos.0, format!("0 0 0 0 {writes} 0 0 0 0 0 0 0")).unwrap();
+        }
+    });
+    assert_eq!(timeout(Duration::from_secs(10), agent.disk_writes()).await.expect("агент ждёт чтения"), None);
+    std::fs::remove_file(&stat).unwrap();
+    std::fs::remove_file(&inflight).unwrap();
+    std::fs::write(&inflight, "0 1").unwrap();
+    std::fs::write(&stat, "мусор").unwrap();
+
     for epoch in 1..=2 {
         assert_eq!(agent.disk_writes().await, None);
         let run = agent.guard.seal(SealRequest { term: 1, epoch }).await.unwrap().into_inner().run;
@@ -521,6 +540,7 @@ async fn broken_disk_counter_is_unknown_and_epochs_go_on() {
     let mut log = String::new();
     agent.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
     assert_eq!(log.matches("счёт записей неизвестен").count(), 1, "{log}");
+    assert!(log.contains("не разобрана строка"), "{log}");
     std::fs::remove_dir_all(&sys).unwrap();
     let _ = std::fs::remove_file(&socket);
 }
@@ -530,12 +550,23 @@ async fn disk_writes_of_the_real_sys_do_not_fall_after_a_write() {
     let _net = Net::new();
     let socket = socket_path("real");
     let mut agent = start(&socket, &std::env::var("PATH").unwrap()).await;
-    let before = agent.disk_writes().await.expect("тесту нужен диск vd* в /sys/block");
+    // Под записями соседних тестов счёта может не быть: спрашиваем, пока он не сойдётся.
+    let count = async |agent: &mut Agent| {
+        let settled = async {
+            loop {
+                if let Some(writes) = agent.disk_writes().await {
+                    return writes;
+                }
+            }
+        };
+        timeout(Duration::from_secs(30), settled).await.expect("тесту нужен диск vd* в /sys/block")
+    };
+    let before = count(&mut agent).await;
     let written = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lazarus-agent-{}-write", std::process::id()));
     let mut file = File::create(&written).unwrap();
     file.write_all(&[7; 1 << 20]).unwrap();
     file.sync_all().unwrap();
-    let after = agent.disk_writes().await.unwrap();
+    let after = count(&mut agent).await;
     assert!(after >= before, "{before} -> {after}");
     std::fs::remove_file(&written).unwrap();
     let _ = std::fs::remove_file(&socket);
