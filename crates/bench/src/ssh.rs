@@ -45,7 +45,8 @@ pub struct Args {
     /// Без него — до SIGTERM или SIGINT.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Сколько пробуем прочитать файл vim после прогона: для этого открывается новая сессия.
+    /// Сколько по концу прогона ждём молчащую сессию с keepalive с последнего её ответа и сколько потом пробуем
+    /// прочитать файл vim новой сессией.
     #[arg(long, default_value_t = CONNECT.as_secs())]
     verify_s: u64,
 }
@@ -261,6 +262,11 @@ impl Load {
         format!("/tmp/lazarus-bench-{:x}.txt", self.history.start_us)
     }
 
+    /// Срок `--verify-s`.
+    fn verify(&self) -> Duration {
+        Duration::from_secs(self.args.verify_s)
+    }
+
     /// Открывает сессию и ждёт, пока она заговорит.
     async fn open(&self, keepalive: bool, vim: bool) -> Result<(Link, Option<Life>), String> {
         // Сообщения vim — по-английски: по ним видно, что он перешёл в режим вставки.
@@ -309,7 +315,7 @@ impl Load {
             }
         };
         let Waited { reply, at: At { call_us: call, took_us: waited } } =
-            run::wait_reply(&self.history, me, stop, step).await;
+            run::wait_reply(&self.history, me, stop, self.verify(), step).await;
         let outcome = if matches!(reply, Some(Ok(_))) { Outcome::Ok } else { Outcome::Unknown };
         if session.vim {
             self.history.write(me.client, 1, Op::Append(format!("w{n}.")), key, call, outcome)?;
@@ -348,14 +354,16 @@ impl Load {
                 return Ok(session);
             }
         }
-        // Обрыв, замеченный только здесь, — тоже обрыв. Молчание до конца `DRAIN` им не считается.
+        // Обрыв, замеченный только здесь, — тоже обрыв. Молчание до конца срока им не считается. Под защитой ответ после
+        // отказа ждёт повтора TCP или конца окна, поэтому сессию с keepalive ждём до `--verify-s`.
+        let drain = if session.me.group == Group::NoKeepalive { DRAIN } else { self.verify() };
         if session.vim {
             let quit = async {
                 let Err(why) = session.link.exchange("\x1b:wq\r", |_| None::<Infallible>).await;
                 // Сессия кончилась в любом случае; сохранён файл, только если vim и `ssh` вышли с нулём.
                 if session.link.child.wait().await.is_ok_and(|s| s.success()) { Ok(()) } else { Err(why) }
             };
-            match timeout(DRAIN, quit).await {
+            match timeout(drain, quit).await {
                 Ok(Ok(())) => session.checked = true,
                 Ok(Err(why)) => self.history.close(&mut session.me, why)?,
                 Err(_) => {}
@@ -363,7 +371,7 @@ impl Load {
         } else {
             let call = self.history.now();
             let last = command(n + 1, None);
-            match timeout(DRAIN, session.link.exchange(&last, |s| answer(s, n + 1))).await {
+            match timeout(drain, session.link.exchange(&last, |s| answer(s, n + 1))).await {
                 Ok(Ok(Ok(tick))) => {
                     let read = Op::Read(tick.old.clone());
                     self.history.write(session.me.client, 1, read, &session.key, call, Outcome::Ok)?;
@@ -381,7 +389,7 @@ impl Load {
     async fn read_back(&self, reader: u32, key: &str) -> io::Result<bool> {
         let file = self.file();
         let remote = format!("cat {file} && echo @end && rm {file}");
-        let deadline = Instant::now() + Duration::from_secs(self.args.verify_s);
+        let deadline = Instant::now() + self.verify();
         let mut number = 0;
         while Instant::now() < deadline {
             number += 1;
