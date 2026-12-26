@@ -13,6 +13,7 @@ case $last in
     *'date +%s'*) # часы воркера уходят от остальных на STUB_SKEW секунд, а дорога туда и обратно стоит 30 мс
         [ -z "${STUB_NO_DATE:-}" ] || { echo "Connection timed out" >&2; exit 255; }
         now=$(cat "$STUB/clock")
+        : >"$STUB/window" # спрашивают перед удалением точек: test-vx.sh
         awk -v now="$now" -v skew="${STUB_SKEW:-0}" 'BEGIN { printf "%.3f\n", now / 1000 + skew }'
         echo $((now + 30)) >"$STUB/clock" ;;
     *journalctl* | */run/virtax/vmm/*)
@@ -25,6 +26,6 @@ case $last in
                 sed "s/mch_f493ae81f9409079c214/$machine/" "$STUB/vmm/1.log" >"$STUB/vmm/2.log"
                 sh -c "$(printf '%s' "$last" | sed "s#^sudo -n ##; s#/run/virtax/vmm/#$STUB/vmm/#")" ;;
             *) awk -v since="${last##*--since @}" -v skew="${STUB_SKEW:-0}" \
-                '$1 / 1000 + skew >= since { print $2 }' "$STUB/journal" ;;
+                '$1 / 1000 + skew >= since { sub(/^[^ ]* /, ""); print }' "$STUB/worker-log" ;;
         esac ;;
 esac
