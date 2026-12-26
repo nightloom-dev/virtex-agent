@@ -23,6 +23,9 @@ use crate::run::{self, At, DRAIN, History, Signals, Waited};
 /// Срок на открытие сессии. Под защитой каждый ответ сервера ждёт своей точки, и вход с `vim` — это десятки эпох.
 const CONNECT: Duration = Duration::from_secs(60);
 
+/// Событие фокуса xterm: `vim` просит такие сам, в файл по нему ничего не пишет, только дорисовывает экран.
+const FOCUS: &[u8] = b"\x1b[I";
+
 #[derive(clap::Args)]
 pub struct Args {
     /// Адрес sshd, ХОСТ:ПОРТ.
@@ -49,6 +52,10 @@ pub struct Args {
     /// прочитать файл vim новой сессией.
     #[arg(long, default_value_t = CONNECT.as_secs())]
     verify_s: u64,
+    /// Сколько секунд тишины vim на открытии и на шаге, после которых ему посылается событие фокуса, и так снова, пока
+    /// нет ответа.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    nudge_s: u64,
 }
 
 /// Живой процесс `ssh`; убивается вместе со значением.
@@ -60,6 +67,8 @@ struct Link {
     /// Вывод после последней посылки.
     seen: Vec<u8>,
     host: String,
+    /// Толкать ли молчащую сессию событием фокуса: номер клиента и срок тишины.
+    nudge: Option<(u32, Duration)>,
 }
 
 impl Link {
@@ -96,6 +105,7 @@ impl Link {
             stderr: stderr.expect("piped"),
             seen: Vec::new(),
             host: host.into(),
+            nudge: None,
         })
     }
 
@@ -106,14 +116,35 @@ impl Link {
             return Err(self.broken().await);
         }
         let mut chunk = [0; 4096];
+        let mut heard = Instant::now();
+        let mut nudged = heard;
         loop {
             if let Some(answer) = found(&self.seen) {
                 return Ok(answer);
             }
-            match self.stdout.read(&mut chunk).await {
+            let read = self.stdout.read(&mut chunk);
+            let read = match self.nudge {
+                Some((client, after)) => match timeout_at(nudged + after, read).await {
+                    Ok(read) => read,
+                    // vim 9.1 может уснуть в ожидании клавиши, не нарисовав принятое (docs/modules/bench-internals.md).
+                    Err(_) => {
+                        nudged = Instant::now();
+                        let silent = (nudged - heard).as_secs();
+                        eprintln!("клиент {client}: vim молчит {silent} с, послано событие фокуса");
+                        if self.stdin.write_all(FOCUS).await.is_err() {
+                            return Err(self.broken().await);
+                        }
+                        continue;
+                    }
+                },
+                None => read.await,
+            };
+            match read {
                 Ok(n) if n > 0 => self.seen.extend_from_slice(&chunk[..n]),
                 _ => return Err(self.broken().await),
             }
+            heard = Instant::now();
+            nudged = heard;
         }
     }
 
@@ -274,7 +305,7 @@ impl Load {
     }
 
     /// Открывает сессию и ждёт, пока она заговорит.
-    async fn open(&self, keepalive: bool, vim: bool) -> Result<(Link, Option<Life>), String> {
+    async fn open(&self, client: u32, keepalive: bool, vim: bool) -> Result<(Link, Option<Life>), String> {
         // Сообщения vim — по-английски: по ним видно, что он перешёл в режим вставки.
         let remote = if vim {
             format!("LC_ALL=C TERM=xterm exec vim -N -u NONE -i NONE -n {}", self.file())
@@ -284,6 +315,7 @@ impl Load {
         let mut link = Link::open(&self.args, keepalive, vim, &remote).map_err(|e| e.to_string())?;
         let mut life = None;
         if vim {
+            link.nudge = Some((client, Duration::from_secs(self.args.nudge_s)));
             // Набирать раньше нельзя: пока vim не взял терминал, ввод отражает сам терминал.
             let mut entered = link.exchange("", shows("~")).await;
             if entered.is_ok() {
@@ -364,6 +396,8 @@ impl Load {
         // отказа ждёт повтора TCP или конца окна, поэтому сессию с keepalive ждём до `--verify-s`.
         let drain = if session.me.group == Group::NoKeepalive { DRAIN } else { self.verify() };
         if session.vim {
+            // После `:wq` толкать нечего.
+            session.link.nudge = None;
             let quit = async {
                 let Err(why) = session.link.exchange("\x1b:wq\r", |_| None::<Infallible>).await;
                 // Сессия кончилась в любом случае; сохранён файл, только если vim и `ssh` вышли с нулём.
@@ -431,7 +465,7 @@ pub async fn run(args: Args) -> Result<()> {
         let (group, vim) = (if client > 2 { Group::NoKeepalive } else { Group::Plain }, client == 2);
         let key = format!("b{:x}:{client}:{}", load.history.start_us, if vim { "vim" } else { "v" });
         let mut me = run::client(client, group);
-        match in_time(load.open(group != Group::NoKeepalive, vim)).await {
+        match in_time(load.open(client, group != Group::NoKeepalive, vim)).await {
             Ok((link, life)) => {
                 me.opened_us = life.is_some().then(|| load.history.now());
                 connected.push(Session { me, link, key, vim, life, checked: false });
