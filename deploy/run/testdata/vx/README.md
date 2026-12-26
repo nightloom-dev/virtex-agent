@@ -43,5 +43,5 @@
 | `worker-taps` | — | `journalctl -u virtax-worker -o cat \| grep "the tap carries its net"` | не `vx`: сетевые карты двух машин в журнале воркера, цветные |
 | `vmm-captures` | — | `grep -h "state is taken" /run/virtax/vmm/*.log` | не `vx`: пять снимков одной машины в журнале VMM, цветные, как в файле |
 | `worker-merge` | — | `journalctl -u virtax-worker -o cat` | не `vx`: слияние слоёв памяти, 25 декабря; дословно, кроме id |
-| `worker-freeze` | — | — | **не записана, а составлена**: известно лишь, что снимок виден там же строками `order=Freeze`; где в них id диска — догадка |
+| `worker-freeze` | — | `journalctl -u virtax-worker -o cat` | не `vx`: заморозка диска под снимок, 26 декабря; дословно, кроме id |
 | `guest-gaps` | — | `cat /tmp/gaps` в машине | не `vx`: десять строк подряд от `gaps.pl 20`, пока шли `Capture`; короткие — очередь к процессору |
