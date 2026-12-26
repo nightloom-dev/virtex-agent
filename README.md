@@ -105,7 +105,8 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
    `just virtax-secrets`, `just ctrl` and `just install full`: the last one adds the two services to the cluster. It
    restarts the control node and drains the workers, so do it before the demo, not during it.
 
-`just demo`, `just bench` and `just chaos` are not written yet.
+`just bench` runs the whole failure series and its control run without Lazarus. `just demo` and `just chaos` are not
+written yet.
 
 ### Settings on the client
 

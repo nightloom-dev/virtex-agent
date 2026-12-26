@@ -98,10 +98,13 @@ quiet() {
 
 # load_start redis|pg|ssh ФЛАГИ… — живые соединения, без переподключений; закрылись все — команда кончает сама. Можно
 # несколько сразу. История и сводка — $RUN/history-<вид>-<номер>.jsonl и load-….json: так их ищет lazarus-bench report.
+# Записи нагрузка читает обратно, как только кончила, а машины тогда может ещё не быть: ждёт она её столько же, сколько мы.
 load_start() {
     local name
+    local -a verify=(--verify-s "$E2E_WAIT_S")
+    [[ " $* " != *" --verify-s "* ]] || verify=()
     LOADS=$((${LOADS:-0} + 1)) name=$1-$LOADS
-    lazarus-bench "${1/#pg/postgres}" --history "$RUN/history-$name.jsonl" "${@:2}" \
+    lazarus-bench "${1/#pg/postgres}" --history "$RUN/history-$name.jsonl" "${@:2}" "${verify[@]}" \
         >"$RUN/load-$name.json" 2>"$RUN/load-$name.err" &
     LOAD[$!]=$name
 }
@@ -205,8 +208,14 @@ health_follow() {
 
 # unit_cleanup — журнал прерванного прогона, нагрузки и чтение журнала машины.
 unit_cleanup() {
+    local pid
+    # SIGKILL: по SIGTERM нагрузка ещё долго сверялась бы с машиной, которой уже нет.
+    # Сначала дети: ssh этой нагрузки без неё остался бы жить.
+    for pid in "${!LOAD[@]}"; do
+        pkill -KILL -P "$pid" || true
+        { kill -KILL "$pid" && wait "$pid"; } 2>/dev/null || true
+    done
     # Прогон прерван: без журнала не понять, на чём.
     [[ -z ${RUN:-} || -s $RUN/events.jsonl ]] || journal || true
-    ((${#LOAD[@]} == 0)) || kill "${!LOAD[@]}" 2>/dev/null || true
     [[ -z ${LOGS:-} ]] || kill "$LOGS" 2>/dev/null || true
 }

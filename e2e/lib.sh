@@ -90,11 +90,16 @@ verdict() {
     return "$code"
 }
 
-# losses — отчёт lazarus-bench по папке прогона; код выхода 1 — вне окон есть потери.
+# losses — отчёт lazarus-bench по папке прогона; код выхода не 0 — вне окон есть потери или их было бы не видно.
 losses() {
-    local code=0
+    local gaps code=0
     lazarus-bench report "$RUN" --out "$RUN/report" || code=$?
     [[ ! -s $RUN/report.md ]] || cat "$RUN/report.md" >>"$RESULT"
+    # Код отчёта — о потерях, которые видно. Непрочитанное могло и пропасть, а неподключённый клиент ничего не проверил.
+    gaps=$(jq -r '(.losses.unread | select(. != 0) | "не прочитано ключей: \(.) — потери в них не видны"),
+        ([.connections[].never_connected] | add // 0 | select(. != 0) | "не подключилось клиентов: \(.)")
+        | "НАРУШЕНИЕ: " + .' "$RUN/report.json") || code=1
+    [[ -z $gaps ]] || { printf '%s\n' "$gaps" | tee -a "$RESULT" && code=1; }
     return "$code"
 }
 
