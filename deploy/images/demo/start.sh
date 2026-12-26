@@ -5,7 +5,7 @@ set -euo pipefail
 
 # /etc, /root и /var/log — ссылки в /run (tmpfs, его видят и init, и сессии exec), поэтому до этой копии нет и
 # /etc/passwd. Что там уже положил init, не затираем. Копия — по пути ссылки: docker свой /etc делает каталогом.
-mkdir -p /run/etc /run/root /run/log
+mkdir -p /run/root /run/log
 cp -a --update=none /etc.disk/. /etc/
 cp -a --update=none /root.disk/. /root/
 cp -a --update=none /var/log.disk/. /var/log/
