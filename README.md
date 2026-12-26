@@ -106,8 +106,9 @@ have only run it in emulation, without KVM, where virtax behaves the same but ev
    restarts the control node and drains the workers, so do it before the demo, not during it.
 
 `just bench` runs the whole series: worker failures under a Redis, Postgres and SSH load, then the same failures without
-Lazarus, then a report by the verifier. Start small: `just bench --failures 6 --per-machine 3`. So far it has run only
-against a stub cluster. `just demo` and `just chaos` are not written yet.
+Lazarus, then a report by the verifier. Start small: `just bench --failures 6 --per-machine 3`. So far it has run
+once from start to end, with three failures, in an emulated cluster: a rehearsal, not a result. `just demo` and
+`just chaos` are not written yet.
 
 ### Settings on the client
 
@@ -149,7 +150,7 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **Compaction windows.** If the worker dies inside one, acknowledged writes of the current generation are lost. If it
   dies inside a full compaction (one window in twelve, and often the first one after a failover), no point is left and
   the machine is lost: Lazarus reports `FAILED`, and you start a new machine and protect it again. It happened once in the
-  emulated cluster. `just bench` is meant to count such machines next to the lost writes; that part is not written yet.
+  emulated cluster. The report counts such machines next to the lost writes.
 - **Latency.** Every reply waits for a point. Workloads with many short round trips feel it most. A large reply waits
   for several: TCP sends about 13 KB, waits for the client's acknowledgement, doubles the amount and so on.
 - **Outbound connections** opened by the machine before the failure break: their NAT state dies with the worker.
