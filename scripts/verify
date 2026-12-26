@@ -25,8 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import (GIT, ROOT, common_dir, current_branch, diff_lines, git, main_ref, modules, protected_for,  # noqa: E402
-                   run, stack, under, worker_branch)
+from lhlib import (GIT, ROOT, common_dir, current_branch, diff_lines, git, main_ref, main_root, modules,  # noqa: E402
+                   protected_for, run, stack, under, worker_branch)
 
 BUILTIN = ["size-limits", "unique-numbers", "invariants", "protected-paths", "modules", "deps-allowlist", "diff-size",
            "test-count"]
@@ -300,18 +300,20 @@ def count_tests(cmd, cwd, env=None):
 
 def base_test_count(cmd, base):
     """Tests at the merge-base, counted in a throwaway worktree; cached per base commit.
-    No committed counter file: parallel branches would conflict on it."""
-    cache = ROOT / ".longhaul" / "tmp" / "test-count" / base
+    No committed counter file: parallel branches would conflict on it. The count and the base build live in the main
+    checkout: every worktree has the same base, and the verify lock keeps two runs apart."""
+    tmp = main_root() / ".longhaul" / "tmp"
+    cache = tmp / "test-count" / base
     if cache.is_file():
         return int(cache.read_text()), None
-    wt = ROOT / ".longhaul" / "tmp" / f"base-{base[:12]}"
+    wt = tmp / f"base-{base[:12]}"
     run(["git", "worktree", "remove", "--force", str(wt)])
     rc, out = run(["git", "worktree", "add", "-q", "--detach", str(wt), base])
     if rc != 0:
         return None, f"git worktree add {base[:10]}: {out.strip()[-200:]}"
     try:
         # LONGHAUL_CACHE — постоянный каталог для сборки базы (не делить target/ с основным checkout).
-        n, err = count_tests(cmd, wt, dict(os.environ, LONGHAUL_CACHE=str(ROOT / ".longhaul" / "tmp" / "cache")))
+        n, err = count_tests(cmd, wt, dict(os.environ, LONGHAUL_CACHE=str(tmp / "cache")))
     finally:
         run(["git", "worktree", "remove", "--force", str(wt)])
     if n is not None:
@@ -356,12 +358,18 @@ def main(argv):
     head = git("rev-parse", "-q", "--verify", "HEAD")
     clean = bool(head) and not git("status", "--porcelain")
     evidence = common_dir() / "longhaul" / "verify"
-    if clean and not only and not skip and "--force" not in argv:
+
+    def green():
+        if not clean or only or skip or "--force" in argv:
+            return False
         hit = next((evidence / n for n in [head, head + ".fast"][:2 if fast else 1] if (evidence / n).is_file()), None)
         if hit:
             print(f"verify: зелёный (кэш {hit.name[:10]}{' --fast' if hit.suffix == '.fast' else ''}, "
                   f"{hit.read_text().split()[-1]}) — `--force` прогонит заново")
-            return 0
+        return bool(hit)
+
+    if green():
+        return 0
     base = base_ref()
     if head and not base:  # protected-paths, modules and diff-size would be green over nothing
         print("verify: КРАСНЫЙ — нет общей базы с main, проверить дифф нельзя: `git fetch --unshallow origin`")
@@ -377,6 +385,9 @@ def main(argv):
         (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
         lock = open(common_dir() / "longhaul" / "verify.lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # While this run waited, another one may have proved the same commit. The tree must still be the one we asked about.
+        if git("rev-parse", "HEAD") == head and not git("status", "--porcelain") and green():
+            return 0
     checks = [("size-limits", check_size_limits), ("unique-numbers", check_unique_numbers),
               ("invariants", check_invariants),
               ("protected-paths", check_protected_paths), ("modules", check_modules),
