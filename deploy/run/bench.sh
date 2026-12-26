@@ -8,6 +8,7 @@
 : "${BENCH_SPARE:=640}" # эпох по 64 МиБ должно быть свободно в пуле перед каждой машиной (A-37)
 : "${BENCH_WARM_S:=10}" # столько нагрузка пишет до отказа в контрольном прогоне
 KINDS=(reboot vmm cut)
+FULL_LOSS_COUNTS=1
 
 FAILURES=50 PER_MACHINE=5
 while (($#)); do
@@ -91,9 +92,15 @@ series_round() {
     for ((i = 0; i < $1; i++)); do
         loads_whole || loads_again
         strike "${KINDS[($2 + i) % ${#KINDS[@]}]}"
+        [[ -z $LOST ]] || break # машины больше нет: остальные отказы — следующей
         [[ -z $AGAIN ]] || ((i + 1 == $1)) || loads_again
     done
-    identity
+    if [[ -z $LOST ]]; then
+        identity
+    else
+        say "раунд ${RUN##*/}: машина потеряна в полном окне (SPEC §4.4): $(unit .alarm)"
+        echo "$i" >"$RUN/lost" # столько отказов раунда кончились failover
+    fi
     load_stop
     journal
 }
@@ -184,12 +191,15 @@ report_of() {
 
 # bench_report — рядом с этим файлом результата: <время>-bench.json и …-bench-control.{json,md}. Код 1 — прогон не годится.
 bench_report() {
-    local code=0 rc=0 done_file control=${RESULT%.md}-control
+    local code=0 rc=0 lost=0 done_file control=${RESULT%.md}-control
     local -a rounds=()
     touch "$OWNED/reported"
     for done_file in "$ALL"/series-*/done; do
         [[ ! -e $done_file ]] || rounds+=("${done_file%/done}")
+        [[ ! -e $done_file || ! -e ${done_file%/done}/lost ]] || lost=$((lost + 1))
     done
+    say "машин потеряно в полном окне: $lost"
+    say ""
     if ((${#rounds[@]} == 0)); then
         say "законченных раундов нет, отчёта нет"
         return 1
@@ -248,14 +258,19 @@ while ((finished < FAILURES && in_a_row < 3)); do
     in_round "$(printf 'series-%03d' "$round")" series_round "$count" "$finished"
     ((ROUND_CODE == 0)) || code=1
     if [[ -e $RUN/done ]]; then
-        finished=$((finished + count)) in_a_row=0
+        # Потерянная машина: в счёт идут только отказы с failover, остальные добирают следующие.
+        [[ ! -e $RUN/lost ]] || count=$(<"$RUN/lost")
+        finished=$((finished + count))
+        # Теряющая каждую машину на первом же отказе серия иначе не кончилась бы.
+        if ((count)); then in_a_row=0; else in_a_row=$((in_a_row + 1)); fi
     else
         in_a_row=$((in_a_row + 1))
         say "раунд ${RUN##*/} провален и в отчёт не входит, его папка остаётся"
     fi
 done
 if ((in_a_row >= 3)); then
-    say "три раунда подряд провалены — стоп"
+    say "три раунда подряд провалены или потеряли машину до первого failover — стоп"
+    code=1
 else
     in_round control control_round
     ((ROUND_CODE == 0)) || code=1

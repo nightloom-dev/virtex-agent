@@ -129,6 +129,7 @@ class Stand:
         "mute": False,  # vx node list не отвечает
         "deaf": False,  # не отвечает сам воркер
         "third": {},  # каким выйдет третий failover: ключи Run.failover
+        "failed": {},  # номер отказа (с 1) → окно, в котором он оставил машину FAILED без failover; None — вне окна
         "cold": False,  # после отказа машина загрузилась заново
         "immortal": False,  # вернувшийся воркер не завершает старую машину
         "open_pool": False,  # пул на деле не закрылся
@@ -158,6 +159,8 @@ class Stand:
         self.faults, self.seen = [], 0  # какие были отказы; на какой эпохе скрипт последний раз смотрел на машину
         self.verdict_at = self.gone_at = None  # когда контроллер заметит отказ; с какого мига старой машины не слышно
         self.first, self.inside = [], []  # журнал прежнего запуска контроллера; что скрипт положил в машину
+        self.dead = None  # машина FAILED: окно, в котором это случилось; "" — вне окна
+        self.asked = 0  # сколько раз спросили состояние такой машины
         self.pool_back = self.ended = 0  # когда вернётся пул; когда вернувшийся воркер завершит старую машину
 
     def sleep(self, us):
@@ -165,7 +168,7 @@ class Stand:
         if self.verdict_at is not None and self.verdict_at <= until:
             self.run.now, self.verdict_at = self.verdict_at, None
             self.move()
-        while (self.loaded or self.left) and not self.paused and self.verdict_at is None:
+        while (self.loaded or self.left) and not self.paused and self.verdict_at is None and self.dead is None:
             ready = max(self.due, max(self.back, self.pool_back) + PERIOD, self.run.now)
             if ready > until:
                 break
@@ -361,6 +364,14 @@ class Stand:
 
     def move(self):
         """Failover: машина под новым id на другом воркере. dies — после FENCED контроллер ждёт своей смерти."""
+        if len(self.faults) in self.failed:
+            self.dead = self.failed[len(self.faults)] or ""
+            if self.dead:  # отказ целиком в окне: оно открылось до него
+                now, self.run.now = self.run.now, self.gone_at - MS
+                self.run.open(self.dead)
+                self.run.now = now
+            self.run.state("FAILED")
+            return
         steps = {"steps": STEPS[:2]} if self.dies else self.third if len(self.faults) == 3 else {}
         self.run.failover(**steps)
         spare = "worker1" if self.worker == "worker-2" else "worker2"
@@ -455,9 +466,14 @@ class Stand:
             answer["run"] = self.run.life
             steps = [e["failover"]["step"] for e in self.run.log if e.get("failover")]
             state = "RESTORING" if self.verdict_at or steps[-1:] not in ([], ["PROMOTED"]) else "PROTECTED"
-            mine |= {"epoch": self.run.last, "window": self.window(), "state": state, "term": self.run.term}
-            if self.window():  # отказ сейчас вернул бы к базовой, в полном — никуда
-                mine |= {"epoch": 0 if self.window() == "FULL" else self.run.base, "state": "COMPACTING"}
+            window = self.window()
+            mine |= {"epoch": self.run.last, "state": state, "term": self.run.term}
+            if window:  # отказ сейчас вернул бы к базовой, в полном — никуда
+                mine |= {"epoch": 0 if window == "FULL" else self.run.base, "state": "COMPACTING"}
+            if self.dead is not None:
+                self.asked += 1
+                window, mine["state"] = self.dead, "FAILED"
+            mine["window"] = {"kind": window} if window else None
             workers = {"worker-1": "worker1", "worker-2": "worker2"}
             standby = next(name for name in workers if name != self.worker)
             mine |= {"machine": self.machine, "worker": self.worker, "standby": standby}
@@ -473,6 +489,8 @@ class Stand:
             mine["counters"] |= {"windows": self.closed(), "epochs": sum("epoch" in e for e in self.run.log)}
             lonely = standby.replace("-", "") in self.down
             mine["alarm"] = "нет резервного воркера" if lonely and not self.blind else ""
+            if self.dead is not None:
+                mine["alarm"] = "окно нечем закрыть: машина потеряна в окне без точек, нужен новый Protect"
             if args[2:]:
                 answer["units"] = [u for u in answer["units"] if u["unit"] == args[2]]
             call.out(json.dumps(answer))
@@ -738,6 +756,20 @@ class Scripts(Play):
             with self.subTest(why):
                 code, out = self.play("ac-6.sh", stand)
                 self.assertEqual((code, why in out), (want, True), out)
+
+    def test_failed_ends_the_wait(self):
+        """Из FAILED машина не выйдет: сценарий кончается сразу и называет тревогу, полное там окно или нет."""
+
+        def early(stand):
+            stand.dead = ""
+
+        for stand, faults in [(Stand(failed={1: "FULL"}), ["vmm"]), (Stand(on={"protect mch": early}), [])]:
+            with self.subTest(faults=faults):
+                code, out = self.play("ac-6.sh", stand)
+                self.assertEqual((code, "защита FAILED: окно нечем закрыть" in out), (1, True), out)
+                self.assertNotIn("не дождались", out)
+                self.assertEqual(stand.faults, faults)
+                self.assertLessEqual(stand.asked, 5, "один опрос, тревога и журнал — а не весь срок ожидания")
 
     def test_ac9(self):
         code, out = self.play("ac-9.sh", stand := Stand())

@@ -9,6 +9,8 @@ PATH=$PATH:$ROOT/target/release # lazarus и lazarus-bench: cargo build --releas
 : "${E2E_WAIT_S:=300}" # срок любого ожидания
 : "${E2E_QUIET_S:=5}"  # столько без новых эпох — машина замолчала
 declare -A LOAD=()     # живые нагрузки: pid → имя
+FULL_LOSS_COUNTS=''    # задаёт bench.sh: машина, потерянная отказом в полном окне, — не провал (SPEC §4.4)
+LOST=''                # failover: машина потеряна именно так
 
 # machine_up [ФЛАГИ vx machine create…] — машина с агентом в своей сети (agent_create). Задаёт MACHINE, ADDRESS, NODE
 # (узел ssh её воркера) и TARGET (куда подключаться клиенту Redis).
@@ -72,6 +74,7 @@ ctrl_now() { lazarus status --json | jq -er .now_us; }
 loaded_until() { within "$1" "$2" unit_or_no_load "$3"; }
 unit_or_no_load() {
     local pid
+    not_failed
     ! unit_is "$1" || return 0
     for pid in "${!LOAD[@]}"; do
         kill -0 "$pid" 2>/dev/null || { load_wait "$pid" && return 0; }
@@ -149,6 +152,8 @@ load_whole() {
 
 # failover ОТКАЗ… — устроить отказ (функция из deploy/run/faults.sh) и дождаться, пока контроллер сам вернёт машину под
 # защиту с новым term. Кем она была до отказа — identity; после последнего её, как и load_alive, зовёт сценарий.
+# FAILED кончает любое из ожиданий сразу, с текстом тревоги. С FULL_LOSS_COUNTS отказ, после которого она FAILED в
+# полном окне, — не провал: ставит LOST.
 failover() {
     local term
     within "$E2E_WAIT_S" "защита и живой резервный воркер" standby_ready
@@ -159,10 +164,19 @@ failover() {
     loads_written
     term=$(unit .term)
     "$@" >>"$RUN/faults.jsonl"
-    within "$E2E_WAIT_S" "снова под защитой, term больше $term" unit_is ".state == \"PROTECTED\" and .term > $term"
+    within "$E2E_WAIT_S" "снова под защитой, term больше $term" \
+        unit_is ".state == \"FAILED\" or (.state == \"PROTECTED\" and .term > $term)"
+    if [[ -n $FULL_LOSS_COUNTS ]] && unit_is '.state == "FAILED" and .window.kind == "FULL"'; then
+        LOST=1
+    else
+        not_failed
+    fi
 }
+# not_failed — из FAILED машина сама не выйдет: ждать дальше нечего.
+not_failed() { ! unit_is '.state == "FAILED"' || die "защита FAILED: $(unit .alarm)"; }
 # Вернувшийся воркер годится, когда его видит virtax (alive) и к контроллеру подключился его lazarus-host (linked).
 standby_ready() {
+    not_failed
     lazarus status --json "$MACHINE" | jq -e '.units[0] as $u |
         $u.state == "PROTECTED" and any(.workers[]; .name == $u.standby and .alive and .linked)' >/dev/null
 }
