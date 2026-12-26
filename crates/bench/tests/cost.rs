@@ -1,0 +1,208 @@
+//! `lazarus-bench soak` на папках прогонов, написанных руками: каждое число известно заранее.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+const SECOND: i64 = 1_000_000;
+const MIB: u64 = 1 << 20;
+
+/// Часы контроллера впереди ровно на 5 с.
+fn c(bench_s: i64) -> i64 {
+    (bench_s + 5) * SECOND
+}
+
+fn lines(values: &[Value]) -> String {
+    values.iter().map(|v| format!("{v}\n")).collect()
+}
+
+/// Выборка: секунда по часам bench, счётчик эпох, окна (штук и секунд), занято в пуле и отправлено, МиБ.
+fn sample(at: i64, epochs: u64, windows: (u64, u64), used: u64, sent: u64, protected: bool) -> Value {
+    let counters = json!({"epochs": epochs, "captures_refused": u64::from(at > 60), "points_failed": 2 * u64::from(at > 60),
+        "failovers": 0, "windows": windows.0, "window_us": windows.1 * 1_000_000});
+    let status = protected.then(|| json!({"run": "r1", "units": [{"counters": counters}]}));
+    json!({"at_us": at * SECOND, "status": status, "pool_used": used * MIB, "pool_sent": sent * MIB})
+}
+
+/// Нагрузка идёт с 1-й по 121-ю секунду; выборки на 0-й и 130-й — вне её, и числа в них заведомо чужие.
+fn samples(protected: bool) -> Vec<Value> {
+    [
+        (0, 0, (0, 0), 1, 0),
+        (1, 5, (0, 0), 10, 10),
+        (31, 6, (0, 0), 8, 40),
+        (61, 7, (1, 12), 100, 70),
+        (91, 7, (1, 12), 30, 100),
+        (121, 8, (1, 12), 40, 130),
+        (130, 99, (9, 99), 1, 999),
+    ]
+    .map(|(at, epochs, windows, used, sent)| sample(at, epochs, windows, used, sent, protected))
+    .to_vec()
+}
+
+fn event(at: i64, what: &str, body: Value) -> Value {
+    json!({"at": 1, "time_us": c(at), "run": "r1", "unit": "mch_a", what: body})
+}
+
+fn epoch(at: i64, ms: u32, chain: u32, base: bool) -> Value {
+    let us = ms * 200; // пять равных этапов
+    let body = json!({"epoch": at, "seal_us": us, "capture_us": us, "ready_us": us, "confirm_us": us,
+        "release_us": us, "chain": chain, "base": base});
+    event(at, "epoch", body)
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn put(&self, file: &str, text: &str) -> &Self {
+        fs::write(self.0.join(file), text).unwrap();
+        self
+    }
+
+    /// Папка прогона; `window` — под защитой с этим окном.
+    fn run(&self, name: &str, window: Option<u64>) -> PathBuf {
+        let folder = Self(self.0.join(name));
+        fs::create_dir_all(&folder.0).unwrap();
+        let protected = window.is_some();
+        let meta = json!({"date": "2026-12-28", "commit": "abc", "virtax": "0.1.18", "hardware": ["cpu 4"], "dead_after_s": 5,
+            "layout": "cluster", "protected": window.is_some()});
+        folder.put("meta.json", &meta.to_string());
+        let write = |key: &str, call: i64, ret: i64| {
+            json!({"client": 1, "conn": 1, "op": "write", "value": key, "key": key, "call_us": call * SECOND,
+                "return_us": ret * SECOND, "outcome": "ok"})
+        };
+        let load = json!({"clients": [{"client": 1, "group": "plain", "acked": 2, "closed": null, "longest_us": 1}],
+            "acked": 2, "seconds": 120.0, "rps": 250.5, "p50_us": 1500, "p95_us": 2500, "p99_us": 9000,
+            "capped_refused": null, "refused": {"count": 0, "first": null}, "unread": 0});
+        folder
+            .put("history-redis-1.jsonl", &lines(&[write("a", 1, 2), write("b", 120, 121)]))
+            .put("load-redis-1.json", &load.to_string())
+            .put("faults.jsonl", "")
+            .put("samples.jsonl", &lines(&samples(protected)));
+        if protected {
+            let clock = json!({"sent_us": 100, "now_us": 5_000_100, "received_us": 100});
+            let events = [
+                epoch(10, 500, 1, true),
+                epoch(20, 10, 2, false),
+                epoch(30, 30, 3, false),
+                event(40, "window_opened", json!({"kind": "GENERATION", "reason": "EPOCHS", "base_epoch": 0})),
+                event(52, "window_closed", json!({"kind": "GENERATION", "base_epoch": 0})),
+                epoch(70, 50, 41, false),
+                epoch(125, 900, 99, false),
+            ];
+            folder
+                .put("clock.jsonl", &lines(&[clock]))
+                .put("events.jsonl", &lines(&events))
+                .put("gaps.txt", "3.0\n9.5\n7.0\n100.0\n1.0\n");
+        }
+        folder.0.clone()
+    }
+}
+
+/// Запуск: код, stderr и три файла результата.
+struct Done {
+    code: i32,
+    errors: String,
+    json: Value,
+    md: String,
+    svg: String,
+}
+
+fn bench(command: &str, folders: &[&PathBuf], out: &Dir) -> Done {
+    let base = out.0.join("out");
+    for kind in ["json", "md", "svg"] {
+        let _ = fs::remove_file(base.with_extension(kind));
+    }
+    let mut run = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"));
+    let done = run.arg(command).args(folders).arg("--out").arg(&base).output().unwrap();
+    let read = |kind| fs::read_to_string(base.with_extension(kind)).unwrap_or_default();
+    let svg = read("svg");
+    if !svg.is_empty() {
+        let parse = "import sys, xml.dom.minidom; xml.dom.minidom.parse(sys.argv[1])";
+        let python = Command::new("python3").args(["-I", "-c", parse]).arg(base.with_extension("svg")).status();
+        assert!(python.expect("тесту нужна программа python3").success(), "не XML:\n{svg}");
+    }
+    let code = done.status.code().unwrap();
+    let errors = String::from_utf8(done.stderr).unwrap();
+    Done { code, errors, json: serde_json::from_str(&read("json")).unwrap_or_default(), md: read("md"), svg }
+}
+
+/// Надписи рисунка по порядку.
+fn texts(svg: &str) -> Vec<&str> {
+    svg.lines().filter(|l| l.starts_with("<text")).map(|l| l.split(['>', '<']).nth(2).unwrap()).collect()
+}
+
+fn english(done: &Done) {
+    let all = format!("{}{}{}", done.md, done.svg, done.json);
+    assert!(!all.chars().any(|c| ('а'..='я').contains(&c)), "{all}");
+}
+
+#[test]
+fn soak_takes_numbers_from_samples_inside_the_load() {
+    let dir = Dir::new("soak");
+    let folder = dir.run("run", Some(20));
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    let j = &done.json;
+    let got = ["seconds", "epochs", "captures_refused", "points_failed", "failovers", "chain_max", "protected_share"]
+        .map(|key| j[key].clone());
+    assert_eq!(Value::from(got.to_vec()), json!([120.0, 3, 1, 2, 0, 41, 0.9]));
+    assert_eq!(j["windows"], json!({"count": 1, "us": 12_000_000}));
+    // Первая четверть — выборки на 1-й и 31-й секунде, последняя — на 91-й и 121-й.
+    assert_eq!(j["pool"], json!({"first": 8 * MIB, "last": 30 * MIB, "growth": 22 * MIB}));
+    // Эпох три, значит остановки — три самые долгие: 7, 9,5 и 100 мс.
+    assert_eq!(j["pauses_ms"], json!({"n": 3, "p50": 9.5, "p95": 100.0, "p99": 100.0, "max": 100.0}));
+    assert_eq!(j["loads"], json!([{"name": "redis-1", "rps": 250.5, "p50_us": 1500, "p95_us": 2500, "p99_us": 9000}]));
+    // Базовая точка и эпоха после нагрузки не считаются.
+    let minutes =
+        json!([{"minute": 0, "n": 2, "p50": 10.0, "p95": 30.0}, {"minute": 1, "n": 1, "p50": 50.0, "p95": 50.0}]);
+    assert_eq!(j["epoch_ms"], minutes);
+    assert_eq!((&j["violations"], &j["unread"], &j["notes"]), (&json!([]), &json!(0), &json!([])));
+    for line in
+        ["- protected share of time, %: 90.00", "- epochs: 3", "growth 22", "| redis-1 | 250 | 1.5 | 2.5 | 9.0 |"]
+    {
+        assert!(done.md.contains(line), "нет «{line}» в\n{}", done.md);
+    }
+    // Концы линий: 40 МиБ занятого и 50 мс эпохи; столбик окна — 12 с первой минуты.
+    let drawn = texts(&done.svg);
+    for label in ["0.0391", "50", "12", "minutes under load"] {
+        assert!(drawn.contains(&label), "нет «{label}» среди {drawn:?}");
+    }
+    english(&done);
+}
+
+#[test]
+fn folders_that_do_not_make_a_report_are_refused_with_a_reason() {
+    let dir = Dir::new("refused");
+    let guarded = dir.run("guarded", Some(20));
+    let refused = |command: &str, folders: &[&PathBuf], why: &str| {
+        let done = bench(command, folders, &dir);
+        assert_eq!(done.code, 2, "{why}: {}", done.errors);
+        assert!(done.errors.contains(why), "нет «{why}» в {}", done.errors);
+        assert!(done.md.is_empty() && done.svg.is_empty() && done.json.is_null(), "{why}: файлы записаны");
+    };
+    let mut restarted = samples(true);
+    restarted[4]["status"]["run"] = json!("r2");
+    Dir(guarded.clone()).put("samples.jsonl", &lines(&restarted));
+    refused("soak", &[&guarded], "the controller run changed");
+    Dir(guarded.clone()).put("samples.jsonl", &lines(&samples(true)[..2]));
+    refused("soak", &[&guarded], "fewer than two samples");
+}
+
+#[test]
+fn missing_numbers_are_null_with_a_note() {
+    let dir = Dir::new("missing");
+    let folder = dir.run("run", Some(20));
+    fs::remove_file(folder.join("gaps.txt")).unwrap();
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!((done.code, &done.json["pauses_ms"]), (0, &Value::Null), "{}", done.errors);
+    assert_eq!(done.json["notes"], json!(["no gaps.txt: machine pauses are unknown"]));
+}
