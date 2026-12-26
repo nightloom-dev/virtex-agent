@@ -303,6 +303,7 @@ impl World {
             return None;
         }
         Some(match action {
+            Action::GiveUp => Event::GivenUp,
             Action::Prepare => Event::Prepared { boot_id },
             Action::Seal { term, epoch } => {
                 self.memory.term = term;

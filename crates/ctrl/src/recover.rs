@@ -53,10 +53,12 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    /// Failover прошлого запуска: приговор — в его журнале, прочитанное о старой машине — в метках решения.
+    /// Failover прошлого запуска: прочитанное о старой машине — в метках решения. Приговор он записал раньше, чем тронул
+    /// старую машину; пока она есть, мог и не успеть, и тогда приговор повторяется.
     pub(crate) fn of(midway: Midway) -> Self {
         let record = Record { disks: midway.disks, ports: midway.ports };
-        Self { record: Some(record), told: Step::Verdict.into(), ..Self::default() }
+        let told = if midway.fenced { Step::Verdict } else { Step::Unspecified };
+        Self { record: Some(record), told: told.into(), ..Self::default() }
     }
 }
 
@@ -150,8 +152,10 @@ impl Recovery {
                 Record { disks, ports }
             }
         };
-        self.tell(common, Step::Verdict);
+        // Приговор показывают уже записанным: убитый между ними оставил бы его без решения, и новый запуск выбрал бы точку
+        // новее названной.
         within(limit, cloud.decide(&self.point, &self.decision(&record.ports))).await?;
+        self.tell(common, Step::Verdict);
         lock(&self.memo).record = Some(record.clone());
         within(limit, cloud.stop(&self.old)).await?;
         self.park(common, &record.ports).await;
@@ -172,6 +176,7 @@ impl Recovery {
             standby: self.standby.clone(),
             window: self.window,
             ports: ports.collect(),
+            end: None,
         }
     }
 

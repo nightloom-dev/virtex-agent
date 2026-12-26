@@ -159,6 +159,8 @@ pub enum Action {
         epoch: u64,
         point: PointId,
     },
+    /// Записать в кластер, что защита брошена: `FAILED` переживает контроллер.
+    GiveUp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,9 +235,12 @@ pub enum Event {
     },
     /// Поднятая машина остановилась, не дождавшись ответа агента.
     RestoredLost,
+    /// [`Action::GiveUp`] выполнено.
+    GivenUp,
 }
 
 /// `Ready.late` — срок вышел, а почему, ещё не знаем. `Probe` — окно открыто, но, пока машина не ответит, точки целы.
+/// `GiveUp.shown` — состояние, в котором машину потеряли: `FAILED` видно, только когда он записан.
 #[derive(Debug)]
 enum Step {
     Prepare,
@@ -251,6 +256,7 @@ enum Step {
     Release { epoch: u64, previous: Option<PointId> },
     Fence,
     Restore,
+    GiveUp { shown: State },
 }
 
 #[derive(Debug)]
@@ -335,10 +341,17 @@ impl Machine {
         }
     }
 
-    /// Машина, которую защищал прошлый запуск контроллера: её готовые точки от старых к новым и окно, которого он не
-    /// закрыл. Последняя точка — `E_last`; подтвердит её тот же `boot_id` в [`Event::Prepared`].
-    pub fn inherit(settings: Settings, term: u64, left: Vec<Left>, window: Option<Kind>) -> Self {
-        let mut machine = Self { older: left, ..Self::new(settings, term) };
+    /// Машина, которую защищал прошлый запуск контроллера: её готовые точки от старых к новым, загрузка, которую он
+    /// защищал, и окно, которого он не закрыл. Последняя точка — `E_last`; подтвердит её тот же `boot_id` в
+    /// [`Event::Prepared`]. Точек нет — другой `boot_id` значит, что машина потеряна.
+    pub fn inherit(
+        settings: Settings,
+        term: u64,
+        left: Vec<Left>,
+        boot_id: Option<String>,
+        window: Option<Kind>,
+    ) -> Self {
+        let mut machine = Self { older: left, boot_id, ..Self::new(settings, term) };
         machine.compaction = window.map(|kind| Compaction { kind, reason: Reason::Epochs });
         machine.inherited = machine.fall_back();
         if window != Some(Kind::Full) {
@@ -364,6 +377,7 @@ impl Machine {
     pub fn state(&self) -> State {
         match self.step {
             _ if self.failed => State::Failed,
+            Step::GiveUp { shown } => shown,
             Step::Fence => State::Fencing,
             Step::Restore => State::Restoring,
             _ if self.compaction.is_some() && self.silent.is_some() => State::Suspect,
@@ -382,6 +396,11 @@ impl Machine {
     /// `PROTECTED`, и ни эпоха, ни окно не идут.
     pub fn resting(&self) -> bool {
         matches!(self.step, Step::Idle) && self.state() == State::Protected
+    }
+
+    /// Защита брошена, но это ещё не записано.
+    pub fn giving_up(&self) -> bool {
+        matches!(self.step, Step::GiveUp { .. }) && !self.failed
     }
 
     /// Поколение: растёт с каждым решением о failover.
@@ -457,11 +476,16 @@ impl Machine {
 
     /// `now` — монотонное время от любой точки отсчёта.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
-        let failing = matches!(self.step, Step::Fence | Step::Restore);
-        // О старой машине во время failover слушать нечего: только сроки и ответы на свои действия.
+        let failing = matches!(self.step, Step::Fence | Step::Restore | Step::GiveUp { .. });
+        // О потерянной машине слушать нечего: только сроки и ответы на свои действия.
         let own = matches!(
             event,
-            Event::Tick | Event::Failed(_) | Event::Fenced | Event::Restored { .. } | Event::RestoredLost
+            Event::Tick
+                | Event::Failed(_)
+                | Event::Fenced
+                | Event::Restored { .. }
+                | Event::RestoredLost
+                | Event::GivenUp
         );
         if self.failed || failing && !own {
             return Vec::new();
@@ -630,7 +654,8 @@ impl Machine {
                 return self.seal();
             }
             Event::RestoredLost if matches!(self.step, Step::Restore) => return self.lose_machine(),
-            Event::Fenced | Event::Restored { .. } | Event::RestoredLost => {}
+            Event::GivenUp if self.giving_up() => self.failed = true,
+            Event::Fenced | Event::Restored { .. } | Event::RestoredLost | Event::GivenUp => {}
             Event::Prepared { .. } | Event::Rejected | Event::Explained { .. } => {}
         }
         Vec::new()
@@ -670,15 +695,14 @@ impl Machine {
     /// Памяти машины больше нет. Поднимать есть из чего — FENCING с новым поколением; нет готовой точки — FAILED:
     /// FENCING удалил бы единственную машину. FAILED и когда вышли попытки: эту машину, её диски и E_last не трогаем.
     fn lose_machine(&mut self) -> Vec<Action> {
+        let shown = self.state();
         if self.last.is_none() {
-            self.failed = true;
-            return Vec::new();
+            return self.go(Step::GiveUp { shown });
         }
         if self.raised {
             self.lost += 1;
             if self.lost >= self.settings.attempts {
-                self.failed = true;
-                return Vec::new();
+                return self.go(Step::GiveUp { shown });
             }
         }
         self.raised = true;
@@ -784,6 +808,7 @@ impl Machine {
     fn call(&self) -> Option<Action> {
         let term = self.term;
         match self.step {
+            Step::GiveUp { .. } => Some(Action::GiveUp),
             _ if self.silent.is_some() && self.compaction.is_some() => None,
             Step::Ready { ref point, late: true, .. } => Some(Action::Explain { point: point.clone() }),
             Step::Probe { upto } => Some(Action::Probe { upto }),

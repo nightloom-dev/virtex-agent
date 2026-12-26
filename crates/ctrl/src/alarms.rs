@@ -15,7 +15,7 @@ use crate::journal::Journal;
 /// Причина тревоги; порядок — порядок текстов.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cause {
-    /// Новую машину теряем раз за разом.
+    /// Новую машину теряем раз за разом, или защита потерянной машины брошена.
     Attempts,
     /// Оба воркера мертвы: ждём резервный.
     Workers,
@@ -94,6 +94,11 @@ impl Alarms {
         let mut silence = lock(&self.silence);
         *silence = Silence { since: None, cleared: Instant::now() };
         self.change(|raised| raised.retain(|cause, _| *cause == Cause::Attempts));
+    }
+
+    /// Защита брошена: из тревог остаётся одна эта.
+    pub(crate) fn last(&self, text: String) {
+        self.change(|raised| *raised = BTreeMap::from([(Cause::Attempts, text)]));
     }
 
     fn change(&self, change: impl FnOnce(&mut BTreeMap<Cause, String>)) {

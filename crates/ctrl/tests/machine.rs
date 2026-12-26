@@ -365,9 +365,20 @@ fn fifth_new_machine_lost_in_a_row_is_not_replaced() {
         assert_eq!(m.lost(), lost);
     }
     m.handle(ms(100), Event::Fenced);
-    assert_eq!(m.handle(ms(100), Event::RestoredLost), []);
-    assert_eq!((m.state(), m.lost(), m.term()), (State::Failed, 5, TERM + 5));
-    assert_eq!((m.e_last(), m.deadline()), (Some((2, &point("p2"))), None));
+    gives_up(&mut m, Event::RestoredLost, State::Restoring);
+    assert_eq!((m.lost(), m.term(), m.e_last()), (5, TERM + 5, Some((2, &point("p2")))));
+}
+
+/// Событие, после которого поднимать нечего или незачем: `FAILED` видно, только когда он записан.
+fn gives_up(m: &mut Machine, lost: Event, shown: State) {
+    assert_eq!(m.handle(ms(200), lost), [Action::GiveUp]);
+    assert_eq!(m.handle(ms(200), Event::Failed(Action::GiveUp)), []);
+    // О потерянной машине слушать нечего.
+    assert_eq!((m.handle(ms(200), dirty()), m.handle(ms(200), Event::NodeDead)), (vec![], vec![]));
+    assert_eq!((m.state(), m.deadline()), (shown, Some(ms(300))));
+    assert_eq!(m.handle(ms(300), Event::Tick), [Action::GiveUp]);
+    assert_eq!(m.handle(ms(300), Event::GivenUp), []);
+    assert_eq!((m.state(), m.deadline()), (State::Failed, None));
 }
 
 #[test]
@@ -404,17 +415,14 @@ fn lost_machine_without_ready_point_fails() {
         Event::Dirty { boot_id: new_boot() },
         Event::Sealed { epoch: 1, held: 1, boot_id: new_boot(), run: run() },
     ] {
-        let mut m = arming();
-        assert_eq!(m.handle(ms(0), event), []);
-        assert_eq!((m.state(), m.deadline()), (State::Failed, None));
+        gives_up(&mut arming(), event, State::Arming);
     }
 
     // Базовая точка готова, но не подтверждена — поднимать всё ещё не из чего.
     let mut m = arming();
     m.handle(ms(0), sealed(1, 1));
     m.handle(ms(0), ready(1, "base"));
-    m.handle(ms(0), Event::NodeDead);
-    assert_eq!(m.state(), State::Failed);
+    gives_up(&mut m, Event::NodeDead, State::Arming);
 }
 
 #[test]
@@ -691,8 +699,9 @@ fn machine_lost_in_a_window_goes_back_to_the_base_and_without_it_fails() {
     m.handle(ms(0), Event::Released { epoch: 3 });
     emptied(&mut m, 0, 3);
     let window = m.compaction();
-    assert_eq!(m.handle(ms(0), Event::NodeDead), []);
-    assert_eq!((m.state(), m.compaction()), (State::Failed, window), "окно закрыть нечем");
+    m.handle(ms(0), Event::HeartbeatLost);
+    gives_up(&mut m, Event::NodeDead, State::Suspect);
+    assert_eq!(m.compaction(), window, "окно закрыть нечем");
 }
 
 /// Машина умерла или перезагрузилась до открытия окна, а узнали об этом после: ни одной точки не удалено.
@@ -810,7 +819,7 @@ fn silence_of_the_heartbeat_does_not_count_against_the_point() {
 /// Машина прошлого запуска: он оставил точки `p3` и `p4` этой загрузки и запечатанную эпоху 9.
 fn inherited(window: Option<Kind>) -> Machine {
     let left = |epoch: u64| Left { epoch, point: point(&format!("p{epoch}")), boot_id: boot() };
-    let mut m = Machine::inherit(settings(), TERM, vec![left(3), left(4)], window);
+    let mut m = Machine::inherit(settings(), TERM, vec![left(3), left(4)], Some(boot()), window);
     assert_eq!(m.handle(ms(0), Event::Tick), [Action::Prepare]);
     assert_eq!(m.e_last(), Some((4, &point("p4"))));
     m.resume(TERM, 9);
@@ -842,6 +851,17 @@ fn window_of_the_former_run_ends_with_the_new_base_point() {
     }
 }
 
+/// Точек прошлый запуск не оставил: он был в полном окне или до первой точки. Ту ли машину он защищал, скажет загрузка.
+#[test]
+fn inherited_machine_without_points_is_lost_if_it_rebooted() {
+    let shown = [(None, State::Arming), (Some(Kind::Full), State::Compacting)];
+    for (window, shown) in shown {
+        let inherit = || Machine::inherit(settings(), TERM, vec![], Some(boot()), window);
+        assert_eq!(inherit().handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(1)]);
+        gives_up(&mut inherit(), Event::Prepared { boot_id: "boot-2".into() }, shown);
+    }
+}
+
 /// Поднятая машина назвала загрузку `boot_id`, а не ту, что в метке точки.
 fn restored_as(m: &mut Machine, boot_id: &str) -> Vec<Action> {
     m.handle(ms(0), Event::Fenced);
@@ -869,8 +889,8 @@ fn point_with_the_memory_of_another_boot_gives_way_to_the_previous_one() {
 #[test]
 fn failover_of_the_former_run_goes_on_in_its_term_and_keeps_the_count_of_lost_machines() {
     for fenced in [false, true] {
-        let mut m =
-            Machine::inherit(settings(), TERM, vec![Left { epoch: 4, point: point("p4"), boot_id: boot() }], None);
+        let left = vec![Left { epoch: 4, point: point("p4"), boot_id: boot() }];
+        let mut m = Machine::inherit(settings(), TERM, left, None, None);
         m.fail_over(fenced, 2);
         let step = if fenced { restore(TERM, 4, "p4") } else { fence(TERM, 4, "p4") };
         assert_eq!(m.handle(ms(0), Event::Tick), [step]);

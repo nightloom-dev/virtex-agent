@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use contracts::GuardCall;
-use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest};
+use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest, WindowKind};
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
-use lazarus_ctrl::failover::{Decision, Failover, Raise, decided};
+use lazarus_ctrl::failover::{Decision, End, Failover, Raise, decided};
 use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
 use prost::Message;
@@ -104,10 +104,74 @@ async fn repeated_capture_gives_the_same_point_with_its_marks() {
 async fn point_does_not_carry_the_mark_of_protection() {
     let (_fake, client, cloud) = start().await;
     let machine = machine(&client).await;
-    cloud.set_standby(&machine, "worker-2").await.expect("метка");
+    cloud.set_standby(&machine, "worker-2", None).await.expect("метка");
+    cloud.set_failed(&machine, "потеряна").await.expect("метка");
     let point = cloud.capture(&machine, &mark(1)).await.expect("снимок");
-    assert!(!point.labels.contains_key("lazarus.standby"), "{:?}", point.labels);
+    for label in ["lazarus.standby", "lazarus.failed"] {
+        assert!(!point.labels.contains_key(label), "{label}: {:?}", point.labels);
+    }
     assert_eq!(point.labels["app"], "redis");
+}
+
+/// Метки заменяются целиком: две правки разом, и вторая стёрла бы первую.
+#[tokio::test]
+async fn labels_set_at_once_do_not_erase_each_other() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    for n in 0..20 {
+        let standby = format!("worker-{n}");
+        let window = [None, Some(WindowKind::Full)][n % 2];
+        let (first, second) =
+            tokio::join!(cloud.set_standby(&machine, &standby, None), cloud.set_window(&machine, window));
+        first.and(second).expect("метки");
+        let labels = read(&client, &machine).await.labels;
+        assert_eq!((&labels["lazarus.standby"], labels.contains_key("lazarus.window")), (&standby, n % 2 == 1));
+    }
+}
+
+/// Слова тревоги длиннее метки virtax обрезаются по букве; защита, начатая заново, `FAILED` снимает.
+#[tokio::test]
+async fn words_of_a_failure_are_cut_to_fit_and_lifted_by_a_new_protection() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let words = format!("x{}", "ы".repeat(200));
+    cloud.set_failed(&machine, &words).await.expect("метка");
+    assert_eq!(read(&client, &machine).await.labels["lazarus.failed"], format!("x{}", "ы".repeat(127)));
+    cloud.set_standby(&machine, "worker-2", None).await.expect("метка");
+    assert!(read(&client, &machine).await.labels.contains_key("lazarus.failed"), "резервный сменили, и только");
+    cloud.set_standby(&machine, "worker-2", Some("boot")).await.expect("метка");
+    let labels = read(&client, &machine).await.labels;
+    assert_eq!((labels.get("lazarus.failed"), labels["lazarus.boot_id"].as_str()), (None, "boot"));
+    cloud.set_failed("mch-none", &words).await.expect("машины нет — писать некуда");
+}
+
+#[tokio::test]
+async fn end_of_a_failover_is_written_once_on_its_decision() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let point = cloud.capture(&machine, &mark(7)).await.expect("снимок").id.to_string();
+    let written = async || Decision::read(&client.point(point.as_str()).get().await.expect("точка"));
+    let failed = || End::Failed("попытки вышли".into());
+    cloud.end(&point, 4, failed()).await.expect("решения нет");
+    assert_eq!(written().await, None);
+
+    let texts = ["unit", "to", "standby"].map(str::to_owned);
+    let [unit, to, standby] = texts;
+    let decided = Decision { unit, to, standby, window: Some(WindowKind::Full), ..decision(4) };
+    cloud.decide(&point, &decided).await.expect("решение");
+    cloud.end(&point, 3, failed()).await.expect("решение другого поколения");
+    assert_eq!(written().await.as_ref(), Some(&decided));
+    cloud.end(&point, 4, failed()).await.expect("конец");
+    // Опоздавшая запись того же решения конец не стирает.
+    cloud.decide(&point, &decided).await.expect("повтор");
+    assert_eq!(written().await, Some(Decision { end: Some(failed()), ..decided.clone() }));
+    cloud.end(&point, 4, End::Protected).await.expect("защищена снова");
+    assert_eq!(written().await, Some(Decision { end: Some(End::Protected), ..decided.clone() }));
+    cloud.decide(&point, &Decision { term: 5, ..decided.clone() }).await.expect("следующее решение");
+    assert_eq!(written().await, Some(Decision { term: 5, ..decided }));
+
+    cloud.remove_point(&point).await.expect("точка удалена");
+    cloud.end(&point, 5, failed()).await.expect("писать некуда");
 }
 
 #[tokio::test]
