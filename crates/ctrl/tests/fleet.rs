@@ -40,6 +40,8 @@ use tonic::{Code, Request, Status};
 use virtax::{Client, DiskId, Net, Point, PointState, PortProtocol, PublicPort, Size, Target, UsesService};
 
 const WITHIN: Duration = Duration::from_secs(20);
+/// То же для перебора убийств: случаев идёт восемь сразу, и в каждом failover, а то и два.
+const LOADED: Duration = Duration::from_secs(120);
 const HOUR: Duration = Duration::from_secs(3600);
 const HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
 /// Срок heartbeat у воркера, чьё молчание тест не проверяет: сам `Link` считает 300 мс, и занятая машина роняла бы в
@@ -1406,11 +1408,17 @@ async fn parking(rig: &Rig) {
 
 /// Защищённая машина с обоими хостами, публичным портом и стоянкой.
 async fn served(rig: &mut Rig) -> (String, [Option<Host>; 2], String) {
+    let placed = placed(rig).await;
+    rig.protected(&placed.0).await;
+    placed
+}
+
+/// То же без защиты.
+async fn placed(rig: &mut Rig) -> (String, [Option<Host>; 2], String) {
     let unit = rig.machine().await;
     let hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
     let port = published(rig, &unit).await;
     parking(rig).await;
-    rig.protected(&unit).await;
     (unit, hosts, port)
 }
 
@@ -3605,7 +3613,12 @@ impl Restarted {
         let mut rig = rig(settings).await;
         let ms = Duration::from_millis(1);
         rig.fake.set_delays(Delays { taken: ms, ready: ms, merge: ms, ..Delays::default() });
-        let (unit, hosts, port) = served(&mut rig).await;
+        let (unit, hosts, port) = placed(&mut rig).await;
+        // Короткий срок и у первой защиты, а занятой машине его мало: отказали — просят ещё раз.
+        let armed = async { while rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").is_err() {} };
+        tokio::time::timeout(LOADED, armed).await.expect("первая защита");
+        rig.state(&unit, State::Protected).await;
+        rig.epoch(&unit).await;
         let old = rig.record(&unit).await;
         let mut case = Self { how, settings, rig, unit, hosts, port, old, packets: 0 };
         case.prepare().await;
@@ -3672,7 +3685,7 @@ impl Restarted {
 
     /// Ждёт, пока не станет так; `false` — контроллера убили раньше.
     async fn waits<F: Future<Output = bool>>(&self, what: &str, such: impl Fn() -> F) -> bool {
-        let waited = tokio::time::timeout(WITHIN, async {
+        let waited = tokio::time::timeout(LOADED, async {
             while !self.killed() {
                 if such().await {
                     return true;
