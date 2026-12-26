@@ -231,12 +231,11 @@ fn rolled_back_memory_of_a_live_session_is_found() {
     }
 }
 
-#[test]
-fn a_silent_session_is_unread_and_not_closed() {
-    let sshd = Sshd::start("silent", None);
-    // Одну нагрузку молчание застаёт в паузе, другую — посреди шага.
+/// Две нагрузки на замершем сервере получают SIGTERM: одну молчание застаёт в паузе (ждёт последний обмен), другую —
+/// посреди шага (ждёт начатый).
+fn stopped_while_frozen(sshd: &Sshd, name: &str, verify_s: &str) -> [Bench; 2] {
     let loads = ["600000", "100"].map(|pause| {
-        let bench = sshd.load(&format!("ssh-silent-{pause}"), &["--verify-s", "1", "--pause-ms", pause]);
+        let bench = sshd.load(&format!("{name}-{pause}"), &["--verify-s", verify_s, "--pause-ms", pause]);
         started(&bench, 4);
         bench
     });
@@ -245,6 +244,13 @@ fn a_silent_session_is_unread_and_not_closed() {
     for bench in &loads {
         signal("-TERM", bench.child.id());
     }
+    loads
+}
+
+#[test]
+fn a_silent_session_is_unread_and_not_closed() {
+    let sshd = Sshd::start("silent", None);
+    let loads = stopped_while_frozen(&sshd, "ssh-silent", "1");
     for bench in loads {
         let (summary, _) = bench.summary();
         // Оболочка и vim; сессии без keepalive ничего не обещали.
@@ -255,17 +261,7 @@ fn a_silent_session_is_unread_and_not_closed() {
 #[test]
 fn a_session_that_answers_seven_seconds_after_the_stop_is_checked() {
     let sshd = Sshd::start("late", None);
-    // Одну нагрузку молчание застаёт в паузе (ждёт последний обмен), другую — посреди шага (ждёт начатый).
-    let loads = ["600000", "100"].map(|pause| {
-        let bench = sshd.load(&format!("ssh-late-{pause}"), &["--verify-s", "30", "--pause-ms", pause]);
-        started(&bench, 4);
-        bench
-    });
-    sshd.signal("-STOP");
-    sleep(Duration::from_millis(500));
-    for bench in &loads {
-        signal("-TERM", bench.child.id());
-    }
+    let loads = stopped_while_frozen(&sshd, "ssh-late", "30");
     sleep(Duration::from_secs(7));
     sshd.signal("-CONT");
     for bench in loads {
