@@ -68,7 +68,8 @@ fast = true
 [test_count]
 # База считается во временной worktree со своим target/ в $LONGHAUL_CACHE: общий с основным checkout
 # target/ даёт cargo устаревшие бинарники (свежесть по mtime, путь не учитывается).
-run = "cargo test -q --workspace --target-dir \"${LONGHAUL_CACHE:-.}/target\" -- --list --format terse 2>/dev/null | grep -c ': test$'"
+# Упавшая сборка — код не 0: «ноль тестов на базе» сделал бы любую ветку зелёной. Число — последняя строка.
+run = "list=$(cargo test -q --workspace --target-dir \"${LONGHAUL_CACHE:-.}/target\" -- --list --format terse) || exit 1; printf '%s\\n' \"$list\" | grep -c ': test$' || true"
 
 # Известные флаки: шаг повторяется один раз, повтор виден в выводе. <шаг> = "<задача bd: что мигает>"
 [flaky]
