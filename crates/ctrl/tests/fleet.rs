@@ -1797,9 +1797,15 @@ async fn doomed(settings: Settings) -> Doomed {
 }
 
 impl Doomed {
-    /// Первый failover стоит после перевода портов: агент новой машины ещё не слушает.
+    /// Агенты снова отвечают.
+    fn answers(&self) {
+        *self.rig.cloud.agent.refusal.lock().unwrap() = None;
+    }
+
+    /// Первый failover стоит после перевода портов: агентам отказано, пока тест не позовёт [`Doomed::answers`].
+    /// Задержкой `Delays::guest` этого не сделать: в памяти точки агент уже слушает.
     async fn stuck(&mut self) -> virtax::Machine {
-        self.rig.fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+        *self.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
         self.rig.fake.kill_vmm(&self.unit).expect("VMM убит");
         let made = self.rig.step(2, Step::Ports).await;
         tokio::time::timeout(WITHIN, async {
@@ -1851,6 +1857,7 @@ async fn standby_that_dies_under_the_new_machine_and_returns_is_failed_over_agai
         tokio::time::sleep(Delays::default().dead * 3).await;
         case.rig.fake.set_delays(Delays::default());
         case.rig.fake.return_worker(WORKERS[1]);
+        case.answers();
         case.raised_again(&lost, WORKERS[0]).await;
     }
 }
@@ -1862,7 +1869,7 @@ async fn new_machine_whose_vmm_is_killed_before_the_agent_answers_is_raised_agai
     let mut case = doomed(Settings { arm_within, start_within, ..settings() }).await;
     let lost = case.stuck().await;
     case.rig.fake.kill_vmm(lost.id.as_ref()).expect("VMM новой убит");
-    case.rig.fake.set_delays(Delays::default());
+    case.answers();
     case.raised_again(&lost, WORKERS[0]).await;
 }
 
@@ -2134,7 +2141,7 @@ async fn read_of_the_old_machine_that_ends_after_restored_is_ignored() {
     })
     .await
     .expect("чтение начато");
-    case.rig.fake.set_delays(Delays::default());
+    case.answers();
     case.rig.state(&case.unit, State::Protected).await;
     go.notify_one();
     case.left_alone().await;

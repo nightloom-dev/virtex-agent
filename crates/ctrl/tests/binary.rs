@@ -27,8 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Code;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+use tonic::{Code, Streaming};
 use virtax::Client;
 
 const HOST: &str = "host-token-7c1e";
@@ -169,6 +169,21 @@ async fn attach(channel: &Channel, token: &str) -> Option<Code> {
     LinkClient::new(channel.clone()).attach(signed(said, token)).await.err().map(|e| e.code())
 }
 
+/// Поток хоста: пускают только после того, как прочитаны узлы, а настоящий хост повторяет сам.
+async fn host_stream(channel: &Channel, process: &Process) -> (mpsc::Sender<HostSaid>, Streaming<CtrlSaid>) {
+    let until = Instant::now() + WITHIN;
+    loop {
+        let (say, said) = mpsc::channel(16);
+        match LinkClient::new(channel.clone()).attach(signed(ReceiverStream::new(said), HOST)).await {
+            Ok(commands) => return (say, commands.into_inner()),
+            Err(e) => {
+                assert!(e.code() == Code::PermissionDenied && Instant::now() < until, "{e}; {}", process.said());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Посредник до контроллера на свободном порту. С поднятым флагом не читает и не пишет, но соединение держит: так
 /// выглядит хост, замерший без FIN и RST.
 async fn relay(frozen: Arc<AtomicBool>) -> (u16, JoinSet<()>) {
@@ -210,9 +225,7 @@ async fn frozen_host_loses_its_stream(channel: &Channel, process: &Process, ca: 
     let frozen = Arc::new(AtomicBool::new(false));
     let (port, _relay) = relay(frozen.clone()).await;
     let through = connect_to(process, ca, port).await;
-    let (say, said) = mpsc::channel(1);
-    let request = signed(ReceiverStream::new(said), HOST);
-    let _commands = LinkClient::new(through).attach(request).await.expect("поток хоста");
+    let (say, _commands) = host_stream(&through, process).await;
     assert!(linked(channel).await);
     frozen.store(true, Ordering::SeqCst);
     // Ждём не дольше 10 с: без срока ответа на пинг (20 с по умолчанию) тоже красно.
@@ -271,31 +284,10 @@ async fn dirty_to_seal(dir: &Path, ca: &str, windows: Option<(&str, &str)>) -> (
     let mut process = ctrl(&environment);
     let channel = connect(&process, ca).await;
 
-    let (say, said) = mpsc::channel(16);
+    let (say, mut commands) = host_stream(&channel, &process).await;
     let heartbeat = Heartbeat { worker: "worker-1".into(), sequence: 1 };
     let heartbeat = HostSaid { said: Some(Said::Heartbeat(heartbeat)) };
-    let until = Instant::now() + WITHIN;
-    let mut commands = loop {
-        let (retry, heard) = mpsc::channel(16);
-        retry.send(heartbeat.clone()).await.expect("канал");
-        let request = signed(ReceiverStream::new(heard), HOST);
-        match LinkClient::new(channel.clone()).attach(request).await {
-            Ok(commands) => {
-                // Всё дальнейшее идёт в этот же поток.
-                let mut said = said;
-                tokio::spawn(async move {
-                    while let Some(next) = said.recv().await {
-                        if retry.send(next).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                break commands.into_inner();
-            }
-            Err(e) => assert!(Instant::now() < until, "{e}; {}", process.said()),
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    say.send(heartbeat.clone()).await.expect("поток хоста");
     let mut serving = JoinSet::new();
     let beating = say.clone();
     serving.spawn(async move {
@@ -439,9 +431,7 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     assert!(raised.unit == id && raised.machine != id, "{raised:?}");
 
     // SIGTERM посреди работы: хост открыл поток и не отвечает, так что вызовы агента у восьми машин висят.
-    let (_silent, said) = mpsc::channel(1);
-    let request = signed(ReceiverStream::new(said), HOST);
-    let _commands = LinkClient::new(channel.clone()).attach(request).await.expect("поток хоста");
+    let (_silent, _commands) = host_stream(&channel, &third).await;
     let mut protecting = JoinSet::new();
     for _ in 0..8 {
         let protect = ProtectRequest { machine: machine(&client).await, standby: STANDBY.into() };

@@ -553,15 +553,24 @@ async fn parking_with_only_one_of_the_cards_does_not_fit() {
 async fn abandoned_parking_is_finished_with_the_same_disk_and_network() {
     let (fake, client, cloud) = start().await;
     fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
-    let late = tokio::time::timeout(Duration::from_millis(500), cloud.parking(&card())).await;
-    assert!(late.is_err(), "{late:?}");
     let disks = || client.disks().list().label("lazarus", "parking");
     let networks = || client.networks().list().label("lazarus", "parking");
+    // Бросаем, когда диск и сеть уже заведены, а не по сроку: занятой машине его не хватает.
+    let both = async {
+        while disks().await.expect("диски").is_empty() || networks().await.expect("сети").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let card = card();
+    tokio::select! {
+        made = cloud.parking(&card) => panic!("пустой диск не готов: {made:?}"),
+        both = tokio::time::timeout(WITHIN, both) => both.expect("диск и сеть"),
+    }
     let disk = disks().await.expect("диски")[0].id.clone();
     let network = networks().await.expect("сети")[0].id.clone();
 
     an_hour_later().await;
-    let parking = cloud.parking(&card()).await.expect("стоянка");
+    let parking = tokio::time::timeout(WITHIN, cloud.parking(&card)).await.expect("вовремя").expect("стоянка");
     let made = read(&client, &parking).await;
     assert_eq!(disks_of(&made), [disk]);
     assert_eq!(made.shape.nets().next().expect("карта").network, network);
