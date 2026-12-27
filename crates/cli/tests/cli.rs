@@ -309,7 +309,7 @@ async fn protect_is_repeated_after_a_broken_connection_or_a_restart() {
     for (down, after) in [(0, answer(vec![unit(State::Protected)])), (3, restarted)] {
         let statuses = Mutex::new(VecDeque::from([answer(vec![]), after]));
         let stand = cut_on_protect(Script { statuses, ..Script::default() }, down).await;
-        let (ok, out, err) = stand.run(&PROTECT).await;
+        let (ok, out, err) = stand.run(&[&PROTECT[..], &["--timeout", "10"]].concat()).await;
         assert!(ok, "{err}");
         assert_eq!(out, "mch_a: PROTECTED, standby worker worker-2\n");
         let protect = "protect mch_a worker-2";
@@ -321,7 +321,7 @@ async fn protect_is_repeated_after_a_broken_connection_or_a_restart() {
 async fn a_repeated_protect_stops_at_a_refusal() {
     let script = Script { refuse: Some("a failover is running"), ..states(&[State::Arming]) };
     let stand = cut_on_protect(script, 0).await;
-    let (ok, _, err) = stand.run(&PROTECT).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "10"]].concat()).await;
     let refused = "lazarus: the controller refused (FailedPrecondition): a failover is running\n";
     assert_eq!((ok, err.as_str()), (false, refused));
     assert_eq!(stand.asked().len(), 3, "{:?}", stand.asked());
@@ -338,7 +338,7 @@ async fn protect_names_the_lost_link_when_the_controller_does_not_come_back() {
 #[tokio::test]
 async fn protect_does_not_wait_for_a_controller_that_never_answered() {
     let stand = stand(Script { mute: 0..usize::MAX, ..Script::default() }).await;
-    let (ok, _, err) = stand.run(&PROTECT).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "10"]].concat()).await;
     let silent = "lazarus: the controller is unreachable (DeadlineExceeded): no answer to Status\n";
     assert_eq!((ok, err.as_str()), (false, silent));
     assert_eq!(stand.asked(), ["status mch_a"]);
