@@ -2,17 +2,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tonic::Status;
+use virtax_cluster_proto::{Doing, LastCalledOff};
 use virtax_control_api::cluster::{self as events, event::What, node_health::To};
 use virtax_machine::proto::Phase;
 
-use crate::{Fake, State, WORKERS, World, refusal};
+use crate::{CONTROL, Fake, State, WORKERS, World, now, refusal};
 
 /// Слоёв памяти в цепочке не больше (`freeze.zig`, A-36).
 const MOST_LAYERS: u32 = 64;
 /// Цепочку не длиннее этой воркер не сливает (`longest` по умолчанию).
 const LONGEST: u32 = 8;
+
+/// Как говорит о пределе слоёв `Machine.waiting`: начало и конец.
+const NOT_GONE_THROUGH: &str = "has not gone through yet, and is tried again: its memory on this worker has";
+const LAYERS: &str = "layers, as many as a region may have, and cannot be frozen once more";
 
 /// Воркер без связи с узлом управления.
 #[derive(Clone, Copy)]
@@ -49,7 +55,16 @@ pub(crate) struct Faults {
     /// Точки, упёршиеся в лимит слоёв.
     stuck: BTreeSet<String>,
     merging: BTreeSet<String>,
+    /// Точки, которые остановка и `Remove` их машины не проваливают.
+    pub(crate) outliving: BTreeSet<String>,
+    /// Точки, начатые до перезагрузки гостя: готовыми не станут и проваленными не называются.
+    lost: BTreeSet<String>,
     pool_stopped: bool,
+}
+
+/// Номер из id вида `pnt-12`: по порядку заведения.
+fn number(id: &str) -> Option<u64> {
+    id.rsplit('-').next()?.parse().ok()
 }
 
 impl State {
@@ -91,6 +106,9 @@ impl State {
 
     /// Снимает память машины в точку, если этого ещё не сделано и ничто не мешает. Каждый снимок — ещё один слой.
     pub(crate) fn snapshot(&mut self, point: &str) -> bool {
+        if self.faults.lost.contains(point) {
+            return false;
+        }
         if self.faults.kept.contains_key(point) {
             return true;
         }
@@ -109,10 +127,11 @@ impl State {
                 Some((disk.to_owned(), held.disk.clone()))
             })
             .collect();
-        let chain = self.faults.chains.entry(of).or_default();
+        let chain = self.faults.chains.entry(of.clone()).or_default();
         // Замороженные и живой: цепочка уже в предельной длине.
         if chain.frozen + 1 >= MOST_LAYERS {
             self.faults.stuck.insert(point.to_owned());
+            self.explain_layers(&of);
             return false;
         }
         chain.frozen += 1;
@@ -130,14 +149,41 @@ impl State {
         self.faults.due.remove(id);
         let unready = self.points.get(id).filter(|p| !p.ready && p.failed.is_none());
         let Some(of) = unready.map(|p| p.of.clone()) else { return };
+        if self.faults.lost.contains(id) {
+            return;
+        }
         if !self.snapshot(id) || self.faults.pool_stopped || self.cut_off(&of) || self.stranded(&of) {
-            // Упёршаяся в лимит не станет готовой и после слияния.
+            // Упёршуюся в лимит слоёв в `due` вернёт слияние.
             if !self.faults.stuck.contains(id) {
                 self.faults.due.insert(id.to_owned());
             }
             return;
         }
         self.ready_point(id);
+    }
+
+    /// Пока у машины есть точка, упёршаяся в предел слоёв, она говорит об этом в `waiting` и даёт `Changed`.
+    pub(crate) fn explain_layers(&mut self, of: &str) {
+        let stuck = self.faults.stuck.iter().filter_map(|id| self.points.get(id));
+        let latest = stuck.filter(|p| p.of == of && !p.ready && p.failed.is_none()).max_by_key(|p| number(&p.id));
+        let why =
+            latest.map(|point| format!("its capture as point {} {NOT_GONE_THROUGH} {MOST_LAYERS} {LAYERS}", point.id));
+        let Some(machine) = self.machines.get_mut(of) else { return };
+        // Чужую причину не стираем.
+        let ours = machine.waiting.as_ref().is_some_and(|said| said.contains(LAYERS));
+        if machine.waiting != why && (machine.waiting.is_none() || ours) {
+            machine.waiting = why;
+            self.changed(of);
+        }
+    }
+
+    /// Слои машины слились: упёршиеся в предел точки пробуют снова.
+    fn unstick(&mut self, machine: &str) {
+        let of_machine = |id: &&String| self.points.get(*id).is_some_and(|point| point.of == machine);
+        for point in self.faults.stuck.iter().filter(of_machine).cloned().collect::<Vec<_>>() {
+            self.faults.stuck.remove(&point);
+            self.faults.due.insert(point);
+        }
     }
 
     /// Помеха ушла: отложенные точки пробуют снова.
@@ -181,8 +227,10 @@ impl World {
                 let target = state.faults.chains.get(&machine).and_then(|chain| state.merged(chain));
                 if let (Some(target), Some(chain)) = (target, state.faults.chains.get_mut(&machine)) {
                     chain.frozen = target;
+                    state.unstick(&machine);
                 }
                 state.settle();
+                state.explain_layers(&machine);
             });
         }
     }
@@ -206,6 +254,11 @@ impl World {
             (state.delays.dead, since)
         });
         let worker = worker.to_owned();
+        self.count_down(worker, since, dead_after);
+    }
+
+    /// Через `dead_after` объявляет воркер мёртвым, если это всё тот же отказ.
+    fn count_down(self: &Arc<Self>, worker: String, since: u64, dead_after: Duration) {
         self.later(dead_after, move |state| {
             let down = state.faults.down.get_mut(&worker).filter(|down| down.since == since && !down.dead);
             if let Some(down) = down {
@@ -336,6 +389,90 @@ impl Fake {
             state.faults.pool_stopped = false;
             state.settle();
         });
+    }
+
+    /// Узел управления перезапустился: соединения и потоки рвутся, мир остаётся, история событий пропадает (номера
+    /// `at` продолжаются, первым идёт `LeaderElected`). Молчащие воркеры снова `alive`, а `dead` — только через новый
+    /// `dead_after`.
+    pub fn restart_control(&self) {
+        // Сначала разрыв: старые потоки не должны получить ничего из новой жизни.
+        self.cut();
+        let (silent, dead_after) = self.world.change(|state| {
+            state.happen(What::LeaderElected(events::LeaderElected { node: CONTROL.to_owned() }));
+            state.events.drain(..state.events.len() - 1);
+            let mut silent = Vec::new();
+            for (worker, down) in &mut state.faults.down {
+                state.faults.failures += 1;
+                (down.dead, down.since) = (false, state.faults.failures);
+                silent.push((worker.clone(), down.since));
+            }
+            (silent, state.delays.dead)
+        });
+        for (worker, since) in silent {
+            self.world.count_down(worker, since, dead_after);
+        }
+    }
+
+    /// Точка записана: снимается сейчас, если ещё не снята, и остановка или `Remove` её машины больше не проваливают
+    /// её — готовой она станет в свой срок.
+    ///
+    /// # Errors
+    ///
+    /// Такой точки нет, она уже провалена или снять её сейчас нельзя.
+    pub fn outlive_machine(&self, point: &str) -> Result<(), Status> {
+        self.world.change(|state| {
+            let found = state.points.get(point).ok_or_else(|| refusal::no_point(point))?;
+            if let Some(why) = &found.failed {
+                return Err(refusal::point_failed(point, why));
+            }
+            if !state.snapshot(point) {
+                return Err(Status::failed_precondition("память точки сейчас не снять"));
+            }
+            state.faults.outliving.insert(point.to_owned());
+            Ok(())
+        })
+    }
+
+    /// Воркер отменил старт ещё не запустившейся машины: `wanted` снова `stopped`, причина — в `called_off`.
+    ///
+    /// # Errors
+    ///
+    /// Машины нет или она не ждёт запуска.
+    pub fn call_off_start(&self, machine: &str, why: &str) -> Result<(), Status> {
+        self.world.change(|state| {
+            let found = state.machines.get_mut(machine).ok_or_else(|| refusal::no_machine(machine))?;
+            if found.phase() != Phase::Stopped || found.wanted() == Phase::Stopped {
+                return Err(Status::failed_precondition("машина не ждёт запуска"));
+            }
+            let doing = Doing::Start.into();
+            (found.wanted, found.on) = (Phase::Stopped.into(), None);
+            found.called_off = Some(LastCalledOff { doing, why: why.to_owned(), at: now() });
+            let told = events::MachineCalledOff { machine: machine.to_owned(), doing, why: why.to_owned() };
+            state.happen(What::MachineCalledOff(told));
+            Ok(())
+        })
+    }
+
+    /// Гость перезагрузился сам: машина остаётся `running`, память и `boot_id` новые, начатые точки не готовы
+    /// никогда. Ни событий, ни `waiting`.
+    ///
+    /// # Errors
+    ///
+    /// Машины нет, она не работает или процесса у неё нет.
+    pub fn reboot_guest(&self, machine: &str) -> Result<(), Status> {
+        self.world.change(|state| {
+            state.running(machine)?;
+            if !state.memory.contains_key(machine) {
+                return Err(Status::failed_precondition("процесса машины нет: перезагружаться нечему"));
+            }
+            let unready = state.points.values().filter(|p| p.of == machine && !p.ready && p.failed.is_none());
+            state.faults.lost.extend(unready.map(|point| point.id.clone()));
+            state.memory.remove(machine);
+            if let Some(hook) = state.boot(machine) {
+                self.world.greet(state, machine.to_owned(), hook);
+            }
+            Ok(())
+        })
     }
 
     /// Следующий вызов Control API, кроме `Cluster/*`, получает отказ и ничего не делает.

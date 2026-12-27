@@ -590,3 +590,38 @@ async fn a_write_before_the_snapshot_is_taken_is_on_the_points_disk() {
     let old = client.point(&earlier).get().await.expect("точка").disk("boot").expect("диск точки").clone();
     assert!(wrong_on_a_copy_of(&fake, &client, &later, &old).await);
 }
+
+#[tokio::test]
+async fn a_guest_without_a_process_cannot_reboot() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    fake.kill_worker("worker-1");
+    assert!(fake.reboot_guest(id.as_ref()).is_err(), "воркер без питания");
+    fake.strand(id.as_ref()).expect("застрянет");
+    fake.return_worker("worker-1");
+    assert!(fake.reboot_guest(id.as_ref()).is_err(), "застрявшая");
+    assert!(!fake.alive(id.as_ref()));
+}
+
+#[tokio::test]
+async fn a_guest_that_reboots_mid_capture_loses_the_point_in_silence() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    let before = status(&client, &id).await;
+    fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    let point = client.machine(&id).capture().await.expect("снимок").id;
+
+    fake.reboot_guest(id.as_ref()).expect("перезагрузка");
+    pass(HOUR * 2).await;
+    listening(&client, &id).await;
+
+    assert_ne!(status(&client, &id).await.boot_id, before.boot_id);
+    assert_eq!(client.point(&point).get().await.expect("точка").state, PointState::Keeping);
+    let now = client.machine(&id).get().await.expect("машина");
+    assert_eq!((now.phase, now.waiting), (Phase::Running, None));
+    // Следующая точка новой загрузки готовится как обычно.
+    fake.set_delays(Delays::default());
+    let next = client.machine(&id).capture().await.expect("снимок").id;
+    let next = tokio::time::timeout(WITHIN, client.point(&next).ready()).await.expect("вовремя").expect("точка");
+    assert_eq!(next.state, PointState::Ready);
+}

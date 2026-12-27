@@ -25,6 +25,7 @@ fn about(event: &Event, asked: &api::EventsRequest) -> bool {
         Some(What::MachineCreated(e)) => Some(&e.machine),
         Some(What::MachineRemoved(e)) => Some(&e.machine),
         Some(What::MachinePhase(e)) => Some(&e.machine),
+        Some(What::MachineCalledOff(e)) => Some(&e.machine),
         Some(What::PointCaptured(e)) => Some(&e.of),
         Some(What::PointReady(e)) => Some(&e.of),
         Some(What::PointFailed(e)) => Some(&e.of),

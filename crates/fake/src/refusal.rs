@@ -99,8 +99,10 @@ pub fn not_worker(name: &str) -> Status {
     invalid("the node is not a worker", "control.cluster.NotWorker", &api::NotWorker { node: name.to_owned() })
 }
 
-pub fn wrong_phase(phase: model::Phase) -> Status {
-    let detail = model::WrongPhase { phase: phase.into(), toward: None };
+/// `toward` — куда идёт машина, пока она между фазами: тогда вызов стоит повторить.
+pub fn wrong_phase(phase: model::Phase, wanted: model::Phase) -> Status {
+    let toward = (wanted != phase).then(|| wanted.into());
+    let detail = model::WrongPhase { phase: phase.into(), toward };
     conflict("the machine cannot do this in the phase it is in", "machine.WrongPhase", &detail)
 }
 

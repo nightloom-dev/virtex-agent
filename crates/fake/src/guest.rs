@@ -211,7 +211,7 @@ impl State {
         let machine = self.machines.get(id).ok_or_else(|| refusal::no_machine(id))?;
         match machine.phase() {
             Phase::Running => Ok(()),
-            phase => Err(refusal::wrong_phase(phase)),
+            phase => Err(refusal::wrong_phase(phase, machine.wanted())),
         }
     }
 
