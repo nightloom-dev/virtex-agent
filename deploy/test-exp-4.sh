@@ -183,6 +183,24 @@ trap 'for ns in $(ip netns list | grep -o "^$spaces-[^ ]*"); do
 fast=(EXP4_RUNS=1 EXP4_REBOOT_RUNS=1 EXP4_QUIET_S=1 EXP4_PROBE_S=1 EXP4_WATCH_S=10 EXP4_RAISE_S=1 EXP4_BACK_S=6
     EXP4_STOP_S=1 AGENT_WAIT_S=15 LAZARUS_FAULT_NODES=worker1 LAZARUS_CONTROL_AT=192.0.2.1 EXP4_GAP_MS=1500)
 
+# Переживший прогон vx cluster events замечен, в обоих видах: заглушки выше и test-vx.sh.
+for stub in vx vx-base; do
+    cat >"$copy/deploy/run/leak.sh" <<LEAK
+$stub cluster events --after 0 --json >/dev/null 2>&1 &
+until [[ -s \$STUB/events-pid ]]; do /bin/sleep 0.01; done
+LEAK
+    if (trap - EXIT && run deploy/run/leak.sh) 2>/dev/null; then die "$stub cluster events пережил прогон незамеченным"; fi
+    kill "$(<"$copy/state/events-pid")"
+done
+# Под его номером уже чужой процесс — это не он: ни другая команда этого стенда, ни такая же команда соседнего.
+for foreign in "/bin/sleep 30" "env STUB=/nowhere /bin/sleep 600"; do
+    # shellcheck disable=SC2016 # $! и $STUB подставит сам foreign.sh
+    printf '%s >/dev/null 2>&1 &\necho $! >"$STUB/events-pid"\n' "$foreign" >"$copy/deploy/run/foreign.sh"
+    run deploy/run/foreign.sh
+    kill "$(<"$copy/state/events-pid")"
+    ((code == 0)) || fail "чужой процесс '$foreign'"
+done
+
 # try ИМЯ КОД ПЕРЕМЕННЫЕ… — свой стенд для каждого прогона: они идут разом. Чего ждём — образцами [[ == ]] со stdin.
 try() (
     trap - EXIT

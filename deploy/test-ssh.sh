@@ -25,7 +25,11 @@ case $last in
                 if [ -n "${STUB_MUTE:-}" ]; then : ; else cat "$STUB_DATA/vmm-captures.out"; fi >"$STUB/vmm/1.log"
                 sed "s/mch_f493ae81f9409079c214/$machine/" "$STUB/vmm/1.log" >"$STUB/vmm/2.log"
                 sh -c "$(printf '%s' "$last" | sed "s#^sudo -n ##; s#/run/virtax/vmm/#$STUB/vmm/#")" ;;
-            *) awk -v since="${last##*--since @}" -v skew="${STUB_SKEW:-0}" \
+            *) # STUB_NO_JOURNAL_AT — не прочитан только этот по счёту запрос журнала
+                n=$(($(cat "$STUB/n-journal" 2>/dev/null || echo 0) + 1))
+                echo $n >"$STUB/n-journal"
+                [ "$n" != "${STUB_NO_JOURNAL_AT:-}" ] || { echo "Connection timed out" >&2; exit 255; }
+                awk -v since="${last##*--since @}" -v skew="${STUB_SKEW:-0}" \
                 '$1 / 1000 + skew >= since { sub(/^[^ ]* /, ""); print }' "$STUB/worker-log" ;;
         esac ;;
 esac

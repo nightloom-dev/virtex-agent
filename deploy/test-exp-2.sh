@@ -232,6 +232,14 @@ chmod +x "$copy/stub/vx" "$copy/stub/ssh" "$copy/stub/control/systemctl" "$copy/
     "$copy/stub/lazarus-bench" "$copy/stub/lazarus"
 trap 'rm -rf "$copy"' EXIT
 
+# Переживший прогон vx cluster events этой заглушки (tail) замечен.
+cat >"$copy/deploy/run/leak.sh" <<'LEAK'
+vx cluster events --after 0 --json >/dev/null 2>&1 &
+until [[ -s $STUB/events-pid ]]; do /bin/sleep 0.01; done
+LEAK
+if (trap - EXIT && run deploy/run/leak.sh) 2>/dev/null; then die "vx cluster events пережил прогон незамеченным"; fi
+kill "$(<"$copy/state/events-pid")"
+
 # try ИМЯ ПРОВЕРКА ПЕРЕМЕННЫЕ… — свой стенд на случай: они идут разом. ПРОВЕРКА — функция, ей виден report и $copy.
 try() (
     trap - EXIT

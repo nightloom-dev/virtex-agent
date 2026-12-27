@@ -147,12 +147,14 @@ pool_back() {
     rm "$OWNED/shut-$1"
 }
 
-# node_back УЗЕЛ СРОК_С — ждать, пока упавший узел вернётся в строй; печатает, сколько ждали.
+# node_back УЗЕЛ СРОК_С [КОМАНДА] — ждать, пока упавший узел вернётся в строй; печатает, сколько ждали. КОМАНДА зовётся,
+# пока узла нет: так вызывающий забирает своё, не дожидаясь конца ожидания.
 node_back() {
     local start=$SECONDS
     [[ -s $OWNED/fault-$1 ]] || die "$1 was not brought down"
     until node_returned "$1"; do
         ((SECONDS - start < $2)) || die "$1 did not come back in $2 s"
+        "${3:-true}"
         sleep 1
     done
     rm "$OWNED/fault-$1"

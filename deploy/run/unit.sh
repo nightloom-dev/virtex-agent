@@ -141,6 +141,16 @@ load_end() {
     [[ -z $refused ]] || die "Redis refused commands of the load: $refused"
     unset "LOAD[$1]"
 }
+# loads_reap — разобрать те, что уже кончили. Звать, пока ждём чего-то долго: pid кончившей достанется другой команде, и
+# bash забудет её код.
+loads_reap() {
+    local pid
+    for pid in "${!LOAD[@]}"; do
+        kill -0 "$pid" 2>/dev/null || load_end "$pid"
+    done
+}
+# reaping КОМАНДА… — то же перед каждой пробой долгого ожидания.
+reaping() { loads_reap; "$@"; }
 # load_stop — остановить все.
 load_stop() {
     local pid
