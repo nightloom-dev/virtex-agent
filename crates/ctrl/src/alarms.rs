@@ -15,12 +15,14 @@ use crate::journal::Journal;
 /// Причина тревоги; порядок — порядок текстов.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cause {
-    /// Новую машину теряем раз за разом, или защита потерянной машины брошена.
+    /// Новую машину теряем раз за разом, или защита в `FAILED`: брошена или не начата.
     Attempts,
     /// Оба воркера мертвы: ждём резервный.
     Workers,
-    /// Резервный воркер там же, где машина.
+    /// Резервный воркер там же, где машина, или мёртв.
     Standby,
+    /// Воркеру машины мало места в пуле (A-37).
+    Pool,
     /// Стоянки нет или порты на неё не переведены.
     Parking,
     /// Шаг failover не выходит, в том числе новая машина не запускается.
@@ -96,7 +98,7 @@ impl Alarms {
         self.change(|raised| raised.retain(|cause, _| *cause == Cause::Attempts));
     }
 
-    /// Защита брошена: из тревог остаётся одна эта.
+    /// Защита в `FAILED`: из тревог остаётся одна эта.
     pub(crate) fn last(&self, text: String) {
         self.change(|raised| *raised = BTreeMap::from([(Cause::Attempts, text)]));
     }

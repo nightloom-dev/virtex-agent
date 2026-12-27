@@ -4,7 +4,7 @@
 - Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`, `operator-ctrl-cli-bench.proto`
 - Связанные ADR: ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0012, ADR-0013, ADR-0014, ADR-0016,
   ADR-0017, ADR-0019, ADR-0021
-- Устройство — исполнитель, журнал, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
+- Устройство — исполнитель, журнал, тревоги, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
 - Что переживает рестарт контроллера и чем это проверено: `ctrl-restart.md`
 
 ## Назначение

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use contracts::GuardCall;
 use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest, WindowKind};
-use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Virtax};
+use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Pool, Virtax};
 use lazarus_ctrl::failover::{Decision, End, Failover, Raise, decided};
 use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
@@ -222,6 +222,17 @@ async fn missing_machine_and_missing_api_are_told_apart() {
     tokio::time::pause();
     let unreachable = tokio::time::timeout(WITHIN, cloud.machine("mch-none")).await.expect("вовремя");
     assert!(matches!(unreachable, Err(Failure::Retry(_))), "{unreachable:?}");
+}
+
+/// Кому сколько роздано, подделка не говорит: эту часть ответа проверит только virtax.
+#[tokio::test]
+async fn pool_is_read_with_its_reserve_and_a_failed_read_is_a_failure() {
+    let (fake, _client, cloud) = start().await;
+    let pool = Pool { size: 1 << 40, reserve: 64 << 30, ..Pool::default() };
+    assert_eq!(cloud.pool().await, Ok(pool));
+    fake.stop().await;
+    let failed = tokio::time::timeout(WITHIN, cloud.pool()).await.expect("вовремя");
+    assert!(matches!(failed, Err(Failure::Retry(_))), "{failed:?}");
 }
 
 #[tokio::test]
