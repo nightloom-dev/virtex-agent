@@ -27,6 +27,10 @@ operator=$(<"$SECRETS/operator-token")
 printf '%s\n' "VIRTAX_API=$LAZARUS_CONTROL_AT" "LAZARUS_WORKER_ADDRS=$worker_addrs" "VIRTAX_API_KEY=$VIRTAX_API_KEY" \
     "LAZARUS_TLS_CERT=/etc/lazarus/ctrl.pem" "LAZARUS_TLS_KEY=/etc/lazarus/ctrl.key" \
     "LAZARUS_HOST_TOKEN=$host" "LAZARUS_OPERATOR_TOKEN=$operator" >"$stage/ctrl.env"
+# Настройки по желанию: не задана — строки нет, и контроллер берёт своё значение. Разбирает их он.
+for name in LAZARUS_WINDOW_MS LAZARUS_MERGE_MS LAZARUS_RELOCATE_EPOCHS; do
+    [[ -z ${!name:-} ]] || echo "$name=${!name}" >>"$stage/ctrl.env"
+done
 
 # shellcheck disable=SC2016
 remote='set -eu

@@ -54,6 +54,8 @@
   virtax-install откажет в следующем `up`), токен — переменная `LAZARUS_TOKEN`. Имя в сертификате — `lazarus-ctrl`.
 - `lazarus-ctrl` (окружение юнита): `VIRTAX_API`, `VIRTAX_API_KEY`, `LAZARUS_TLS_CERT`, `LAZARUS_TLS_KEY` (файлы PEM),
   `LAZARUS_HOST_TOKEN`, `LAZARUS_OPERATOR_TOKEN` (значения). Аргументов нет. `VIRTAX_API` — это `LAZARUS_CONTROL_AT`.
+- По желанию (там же, из `.env`): `LAZARUS_WINDOW_MS` — окно коалесцинга, `LAZARUS_MERGE_MS` — выдержка на слияние,
+  `LAZARUS_RELOCATE_EPOCHS` — плановый переезд (ADR-0023). Не заданы — строк нет; значения разбирает контроллер.
 - `LAZARUS_WORKER_ADDRS` (там же): таблица адресов воркеров `имя=адрес,имя=адрес` для сверки потока хоста (ADR-0013).
   На одном сервере — `worker-0=<LAZARUS_CONTROL_AT>`; пусто — контроллер берёт `at` из `Cluster/Nodes`.
 

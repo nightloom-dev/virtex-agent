@@ -209,6 +209,14 @@ env_file=$(tar -x -O -f "$copy/stage.tar" ./ctrl.env)
 for want in VIRTAX_API=192.0.2.10 LAZARUS_WORKER_ADDRS=worker-0=192.0.2.10; do
     grep -qx "$want" <<<"$env_file" || die "в ctrl.env нет $want"
 done
+# Настройки контроллера: заданная доходит, незаданной и пустой строки нет.
+tuning=(LAZARUS_WINDOW_MS LAZARUS_MERGE_MS LAZARUS_RELOCATE_EPOCHS)
+for name in "${tuning[@]}"; do
+    ! grep -q "^$name=" <<<"$env_file" || die "в ctrl.env есть $name, а его не задавали"
+    clean "${stubbed[@]}" LAZARUS_CTRL_BIN=/bin/true "${tuning[@]/%/=}" "$name=70" "$copy/deploy/ctrl-unit.sh"
+    got=$(tar -x -O -f "$copy/stage.tar" ./ctrl.env)
+    [[ $(grep -E '_(MS|EPOCHS)=' <<<"$got") == "$name=70" ]] || die "в ctrl.env должна быть только настройка $name=70"
+done
 
 # Выдуманные значения: адреса из блоков для документации.
 values=(LAZARUS_PUBLIC_ADDRESS=203.0.113.10 LAZARUS_OUTSIDE_IF=eth0 LAZARUS_DNS=192.0.2.53 LAZARUS_POOL_SIZE=200GiB
