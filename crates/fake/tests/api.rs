@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach};
+use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
 use virtax::{
     Arrival, Arriving, Block, Client, Conflict, Disk, DiskState, Egress, EnvValue, Error, Machine, MachineId, Missing,
     Net, Phase, Point, PointId, PointState, Size, Unavailable, UsesService,
@@ -1137,6 +1137,27 @@ async fn an_unplugged_net_frees_its_address_and_hears_nothing() {
     assert_eq!((bare.phase, bare.shape.nets().count()), (Phase::Running, 0));
     assert_eq!(fake.reach(&at), Some(Reach::Silent));
     assert_eq!(address(&machine(&client).await), address(&running));
+}
+
+#[tokio::test]
+async fn the_pool_tells_what_was_named_for_each_worker() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    client.disk(boot_disk(&running)).copy().await.expect("копия");
+    let seen = async || {
+        let volume = client.pool().await.expect("пул").volumes.remove(0);
+        let by = volume.by.iter().map(|by| (by.node.to_string(), by.handed.get(), by.used.get()));
+        (volume.handed.get(), volume.used.get(), by.collect::<Vec<_>>())
+    };
+    let unnamed = (0, 64 << 20, Vec::new());
+    assert_eq!(seen().await, unnamed);
+
+    fake.set_pool(&[(WORKERS[0], 640, 100), (WORKERS[1], 128, 7)]);
+    let by = vec![(WORKERS[0].to_owned(), 640, 100), (WORKERS[1].to_owned(), 128, 7)];
+    assert_eq!(seen().await, (768, 107, by));
+
+    fake.set_pool(&[]);
+    assert_eq!(seen().await, unnamed);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Status};
 use virtax_cluster_proto::{Placed, PublicPort};
-use virtax_control_api::cluster::{Event, cluster_server::ClusterServer, event::What};
+use virtax_control_api::cluster::{Event, PoolHandedTo, cluster_server::ClusterServer, event::What};
 use virtax_control_api::disk::disk_server::DiskServer;
 use virtax_control_api::inside::inside_server::InsideServer;
 use virtax_control_api::machine::machine_server::MachineServer;
@@ -163,6 +163,13 @@ impl Fake {
     /// Действует на следующие вызовы.
     pub fn set_delays(&self, delays: Delays) {
         self.world.lock().delays = delays;
+    }
+
+    /// Сколько пула роздано воркерам и занято ими: `(воркер, роздано, занято)` в байтах. `Cluster/Pool` отдаёт это в
+    /// `by`, а `handed` и `used` тома — их суммы. Пустой список — как без вызова: занято то, что держат слои.
+    pub fn set_pool(&self, shares: &[(&str, u64, u64)]) {
+        let shares = shares.iter().map(|&(node, handed, used)| PoolHandedTo { node: node.to_owned(), handed, used });
+        self.world.lock().shares = shares.collect();
     }
 
     /// Дальше guest-сервис каждой машины отвечает настоящий агент на этом unix-сокете. Его память подделка не снимает.
@@ -345,6 +352,8 @@ struct State {
     networks: BTreeMap<String, Network>,
     /// Слои каждого диска в пуле.
     layers: BTreeMap<String, Vec<u64>>,
+    /// Что названо в `set_pool`.
+    shares: Vec<PoolHandedTo>,
     /// Номер содержимого каждого диска: у копии и снимка тот же.
     contents: BTreeMap<String, u64>,
     /// Машины, поднятые из точки на диске с другим содержимым.

@@ -62,8 +62,13 @@ impl Cluster for Api {
     }
 
     async fn pool(&self, _: Request<api::PoolRequest>) -> Result<Response<api::PoolAnswer>, Status> {
-        let used = self.0.lock().pool_used();
-        let volume = api::PoolVolumeSeen { volume: "pool".to_owned(), size: POOL, used, ..Default::default() };
+        let (by, layers) = {
+            let state = self.0.lock();
+            (state.shares.clone(), state.pool_used())
+        };
+        let handed = by.iter().map(|share| share.handed).sum();
+        let used = if by.is_empty() { layers } else { by.iter().map(|share| share.used).sum() };
+        let volume = api::PoolVolumeSeen { volume: "pool".to_owned(), size: POOL, used, handed, by };
         let reserve = (POOL / 20).clamp(64 << 30, POOL / 2);
         Ok(Response::new(api::PoolAnswer { volumes: vec![volume], reserve }))
     }
