@@ -194,6 +194,7 @@ LEAK
 done
 # Под его номером уже чужой процесс — это не он: ни другая команда этого стенда, ни такая же команда соседнего.
 for foreign in "/bin/sleep 30" "env STUB=/nowhere /bin/sleep 600"; do
+    # shellcheck disable=SC2016 # $! и $STUB подставит сам foreign.sh
     printf '%s >/dev/null 2>&1 &\necho $! >"$STUB/events-pid"\n' "$foreign" >"$copy/deploy/run/foreign.sh"
     run deploy/run/foreign.sh
     kill "$(<"$copy/state/events-pid")"
