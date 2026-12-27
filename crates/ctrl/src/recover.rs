@@ -50,6 +50,10 @@ pub(crate) struct Memo {
     told: i32,
     /// С какого момента шаг не выходит.
     failing: Option<Instant>,
+    /// С какого момента старую машину не удалить: она ещё не остановилась.
+    lingers: Option<Instant>,
+    /// Старая машина не удалена, а отделена (ADR-0022).
+    detached: bool,
 }
 
 impl Memo {
@@ -58,7 +62,7 @@ impl Memo {
     pub(crate) fn of(midway: Midway) -> Self {
         let record = Record { disks: midway.disks, ports: midway.ports };
         let told = if midway.fenced { Step::Verdict } else { Step::Unspecified };
-        Self { record: Some(record), told: told.into(), ..Self::default() }
+        Self { record: Some(record), told: told.into(), detached: midway.detached, ..Self::default() }
     }
 }
 
@@ -72,9 +76,9 @@ struct Record {
 /// Поднятая машина.
 pub(crate) struct Raised {
     pub(crate) machine: String,
-    /// Диски машины, на смену которой она поднята.
+    /// Диски машины, на смену которой она поднята; отделённая удаляется вместе со своими, и здесь их нет.
     pub(crate) disks: Vec<DiskId>,
-    /// Ответ её агента; `None` — машина остановилась, не дождавшись его.
+    /// Ответ её агента; `None` — машина остановилась или пропала, не дождавшись его.
     pub(crate) status: Option<StatusAnswer>,
     /// Выше этого номера эпох у неё ещё не было: прошлый запуск мог уже снимать с неё точки.
     pub(crate) epoch: u64,
@@ -130,9 +134,14 @@ impl Recovery {
         }
     }
 
-    /// Решение, `Stop`, порты на стоянку, `Remove`. `Some` — защиту кончили раньше решения, и ничего из этого не сделано:
-    /// это общая проверка всех причин failover (ADR-0021). Запись старой машины помнится с решения: после переводов и
-    /// удаления портов у машины уже нет.
+    /// Старая машина осталась в кластере, но без карт.
+    pub(crate) fn detached(&self) -> bool {
+        lock(&self.memo).detached
+    }
+
+    /// Решение, `Stop`, порты на стоянку, `Remove`, а не выходит — снятые карты (ADR-0022). `Some` — защиту кончили раньше
+    /// решения, и ничего из этого не сделано: это общая проверка всех причин failover (ADR-0021). Запись старой машины
+    /// помнится с решения: после переводов и удаления портов у машины уже нет.
     pub(crate) async fn fence(&self, common: &Common) -> Result<Option<&'static str>, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let known = lock(&self.memo).record.clone();
@@ -159,7 +168,15 @@ impl Recovery {
         lock(&self.memo).record = Some(record.clone());
         within(limit, cloud.stop(&self.old)).await?;
         self.park(common, &record.ports).await;
-        within(limit, cloud.remove(&self.old)).await?;
+        if !within(limit, cloud.remove(&self.old)).await? {
+            let since = *lock(&self.memo).lingers.get_or_insert_with(Instant::now);
+            if since.elapsed() < common.settings.remove_within {
+                return Err(Failure::Retry("старая машина ещё не остановилась".to_owned()));
+            }
+            within(limit, cloud.detach(&self.old, &self.unit)).await?;
+            lock(&self.memo).detached = true;
+            common.detached.notify_one();
+        }
         self.tell(common, Step::Fenced);
         Ok(None)
     }
@@ -218,13 +235,15 @@ impl Recovery {
         }
         self.tell(common, Step::Ports);
         let raised = |status, epoch| {
-            let disks = record.disks.values().cloned().collect();
+            let disks = record.disks.values().filter(|_| !self.detached()).cloned().collect();
             Raised { machine: machine.clone(), disks, status, epoch }
         };
         if !self.start(common, &machine, &record.ports).await? {
             return Ok(raised(None, 0));
         }
-        let status = self.agent(common, &machine).await?;
+        let Some(status) = self.agent(common, &machine).await? else {
+            return Ok(raised(None, 0));
+        };
         if status.boot_id != self.boot_id {
             return Ok(raised(Some(status), 0));
         }
@@ -263,8 +282,8 @@ impl Recovery {
         started.map(|()| true)
     }
 
-    /// Даёт новой машине агента и дожидается его ответа.
-    async fn agent(&self, common: &Common, machine: &str) -> Result<StatusAnswer, Failure> {
+    /// Даёт новой машине агента и дожидается его ответа. `None` — на воркере её нет (ADR-0022).
+    async fn agent(&self, common: &Common, machine: &str) -> Result<Option<StatusAnswer>, Failure> {
         let mut last = "кластер не ответил".to_owned();
         let answered = async {
             loop {
@@ -274,8 +293,11 @@ impl Recovery {
                     asked.map_err(|e| Failure::Retry(format!("агент новой машины молчит: {}", e.message())))
                 };
                 match tried.await {
-                    Ok(status) => return status,
+                    Ok(status) => return Some(status),
                     Err(Failure::Retry(why) | Failure::Refused(why)) => last = why,
+                }
+                if self.alarms.absent(&self.to, common.settings.agent_gone).is_some() {
+                    return None;
                 }
                 tokio::time::sleep(common.settings.machine.retry).await;
             }

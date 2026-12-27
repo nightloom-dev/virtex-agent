@@ -197,6 +197,9 @@ macro_rules! failover {
             async fn parked(&self, nets: &[String]) -> Result<Option<String>, Failure> {
                 self.real.parked(nets).await
             }
+            async fn detached(&self) -> Result<Vec<virtax::Machine>, Failure> {
+                self.real.detached().await
+            }
             // Стоянка в переборе уже заведена: её только находят.
             async fn parking(&self, nets: &[String]) -> Result<String, Failure> {
                 self.real.parking(nets).await
@@ -226,7 +229,8 @@ macro_rules! failover {
 failover! {
     end(point: &str, term: u64, end: End) -> ();
     stop(machine: &str) -> ();
-    remove(machine: &str) -> ();
+    remove(machine: &str) -> bool;
+    detach(machine: &str, unit: &str) -> ();
     remove_disk(disk: &str) -> ();
     copy_disks(point: &str, term: u64, old: &BTreeMap<String, DiskId>) -> BTreeMap<String, DiskId>;
     raise(point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> String;
@@ -767,6 +771,11 @@ impl Relay {
         }
         match asked {
             Ok(answer) => answered.answer = answer,
+            // Здесь за хост отвечает `Inside/Call`. Настоящий спрашивает `Hosted` своего воркера и об этом отказе говорит
+            // контроллеру кодом 5 (`relayed` в `host`).
+            Err(status) if status.message().contains("no machine on this worker") => {
+                (answered.code, answered.error) = (Code::NotFound as u32, status.message().to_owned());
+            }
             Err(status) => (answered.code, answered.error) = (status.code() as u32, status.message().to_owned()),
         }
         let fault = self.fault.lock().unwrap().clone();
@@ -1605,12 +1614,20 @@ impl Rig {
     /// Всё, что должно быть правдой после failover машины `old`.
     async fn moved(&mut self, old: &virtax::Machine, port: &str, term: u64, epoch: u64, onto: &str) -> String {
         let unit = self.unit();
-        let (old_id, new) = (old.id.to_string(), unit.machine.clone());
-        assert_ne!(new, old_id);
         // Погибший воркер теперь резервный: пока он не вернулся, тревога только о нём.
         let dead = self.fleet.workers().iter().any(|worker| worker.name == unit.standby && !worker.alive);
         let alarm = if dead { dead_standby(&unit.standby) } else { String::new() };
-        assert_eq!((unit.worker.as_str(), unit.term, unit.alarm), (onto, term, alarm));
+        assert_eq!(unit.alarm, alarm);
+        self.gone(old).await;
+        self.replaced(old, port, term, epoch, onto).await
+    }
+
+    /// То же, но сама `old` могла и остаться в кластере.
+    async fn replaced(&mut self, old: &virtax::Machine, port: &str, term: u64, epoch: u64, onto: &str) -> String {
+        let unit = self.unit();
+        let new = unit.machine.clone();
+        assert_ne!(new, old.id.to_string());
+        assert_eq!((unit.worker.as_str(), unit.term), (onto, term));
         let made = self.record(&new).await;
         let address = |machine: &virtax::Machine| machine.shape.nets().next().expect("карта").address.clone();
         assert_eq!(address(&made), address(old), "прежний адрес");
@@ -1619,7 +1636,6 @@ impl Rig {
         assert_eq!(self.fake.reach(port), Some(Reach::Machine(new.clone())));
         let seen = self.fake.reached(port);
         assert!(!seen.contains(&Reach::Refused), "порт был без цели: {seen:?}");
-        self.gone(old).await;
 
         let steps = self.steps(term);
         let order: Vec<_> = steps.iter().map(|step| step.step() as i32).collect();
@@ -3776,6 +3792,194 @@ async fn hung_agent_is_an_alarm_at_promote_and_the_failover_waits() {
     assert_eq!(rig.raised("агент не отвечает"), 1);
 }
 
+/// Сроки ADR-0022 короче настоящих.
+fn hasty() -> Settings {
+    let ms = Duration::from_millis;
+    Settings { door: ms(100), agent_gone: ms(1000), remove_within: ms(400), ..settings() }
+}
+
+impl Rig {
+    /// Воркер перезагрузился быстрее `dead_after`, а эта его машина застряла: числится `running`, но не запущена.
+    fn strand(&self, worker: &str, machine: &str) {
+        self.fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+        self.fake.kill_worker(worker);
+        self.fake.strand(machine).expect("машина работала");
+        self.fake.return_worker(worker);
+        self.fake.set_delays(Delays::default());
+    }
+
+    /// Старая машина осталась в кластере без карт, и тревога её называет; точек её уже нет.
+    async fn detached(&self, old: &virtax::Machine) {
+        let id = old.id.to_string();
+        self.becomes(|unit| unit.alarm.contains(&format!("удалить её virtax не даёт: {id}"))).await;
+        self.points_settle(&id, 0).await;
+        let now = self.record(&id).await;
+        assert_eq!((now.phase, now.wanted), (virtax::Phase::Running, virtax::Phase::Stopped));
+        assert_eq!((now.shape.nets().count(), now.shape.blocks().count()), (0, old.shape.blocks().count()));
+        assert!(self.steps(self.unit().term).iter().all(|step| step.machine != id));
+    }
+
+    /// virtax отдаёт застрявшую на этом воркере машину: она удалена вместе с дисками, а тревога о ней снята.
+    async fn let_go(&self, worker: usize, old: &virtax::Machine) {
+        self.buried(worker, old).await;
+        self.fake.return_worker(WORKERS[worker]);
+        self.becomes(|unit| unit.alarm.is_empty()).await;
+    }
+
+    /// Машину на мёртвом воркере virtax отдаёт сразу.
+    async fn buried(&self, worker: usize, old: &virtax::Machine) {
+        self.killed(worker, |worker| !worker.alive).await;
+        let id = old.id.to_string();
+        tokio::time::timeout(WITHIN, async {
+            while self.client.machines().get(id.as_str()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("застрявшая машина удалена");
+        self.gone(old).await;
+    }
+}
+
+/// SPEC §4.6, ADR-0022: воркер упал посреди снимка и вернулся раньше `dead_after`, а машина не запустится никогда.
+#[tokio::test]
+async fn machine_stranded_by_a_fast_reboot_is_replaced_and_removed_once_it_can_be() {
+    let mut case = doomed(hasty()).await;
+    let (unit, old, epoch) = (case.unit.clone(), case.old.clone(), case.epoch);
+    case.rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    case.rig.dirty(case.hosts[0].as_ref().expect("хост"), &unit, "held").await;
+    tokio::time::timeout(WITHIN, async {
+        while case.rig.marked(&unit).await.last() != Some(&(epoch + 1)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("снимок начат");
+    case.hosts[0] = None;
+    case.rig.strand(WORKERS[0], &unit);
+    // Хост возвращается не сразу: агента зовут запасным путём, и ответа нет.
+    asked_more(&case.rig, 3).await;
+    case.hosts[0] = Some(case.rig.host(0).await);
+
+    let why = case.rig.state(&unit, State::Fencing).await;
+    assert!(why.starts_with(&format!("машины нет на {}: ", WORKERS[0])), "{why}");
+    let why = case.rig.state(&unit, State::Restoring).await;
+    assert_eq!(why, "старая машина не удаляется: карты у неё сняты");
+    case.rig.state(&unit, State::Protected).await;
+    let new = case.rig.replaced(&old, &case.port, 2, epoch, WORKERS[1]).await;
+    assert_eq!(case.rig.fake.written(&new), ["before"]);
+    case.rig.detached(&old).await;
+
+    // Защита идёт дальше, застрявшую всё это время пробуют удалить, а тревога о ней одна.
+    case.rig.dirty(case.hosts[1].as_ref().expect("хост"), &new, "after").await;
+    case.rig.released(&unit).await;
+    tokio::time::sleep(hasty().remove_within * 3).await;
+    case.rig.detached(&old).await;
+    case.rig.let_go(0, &old).await;
+    case.rig.no_second_failover().await;
+    while case.rig.alarms().last().is_none_or(|alarm| alarm.raised) {
+        case.rig.next().await;
+    }
+    assert_eq!(case.rig.raised(&unit), 1, "{:?}", case.rig.alarms());
+}
+
+/// Хост, чей воркер только что перезапустили, может ещё не знать своих машин (ADR-0022).
+#[tokio::test]
+async fn machine_not_found_for_less_than_the_term_is_not_lost() {
+    let agent_gone = Duration::from_secs(3);
+    let (rig, _, _host) = guarded_with(Settings { agent_gone, ..hasty() }).await;
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < agent_gone * 3 / 2 {
+        *rig.cloud.agent.refusal.lock().unwrap() = Some((Code::NotFound, 5));
+        // Шестой вопрос получает ответ: счёт начинается заново.
+        asked_more(&rig, 6).await;
+    }
+    let unit = rig.unit();
+    assert_eq!((unit.state(), unit.term, unit.alarm), (State::Protected, 1, String::new()));
+}
+
+/// Карты снимают только у той, что не остановилась в срок (ADR-0022).
+#[tokio::test]
+async fn machine_that_stops_in_time_is_removed_with_its_cards() {
+    let mut rig = rig(Settings { remove_within: Duration::from_secs(10), ..hasty() }).await;
+    let (unit, _hosts, port) = served(&mut rig).await;
+    let (old, epoch) = (rig.record(&unit).await, rig.unit().epoch);
+    rig.reboot(WORKERS[0]);
+    rig.fake.set_delays(Delays { stop: Duration::from_millis(500), ..Delays::default() });
+    assert_eq!(rig.failed_over(&unit).await, "машина перезагрузилась: другой boot_id");
+    rig.moved(&old, &port, 2, epoch, WORKERS[1]).await;
+    let (done, _) = rig.cloud.kill.spare();
+    let times = |step: &str| done.iter().filter(|(known, _)| known == step).count();
+    assert!(times("remove") > 1, "останавливалась не сразу: {done:?}");
+    assert_eq!(times("detach"), 0, "{done:?}");
+}
+
+/// Новую машину теряют так же: пропала с воркера раньше, чем ответил её агент.
+#[tokio::test]
+async fn new_machine_stranded_before_its_agent_answers_is_raised_again() {
+    let mut case = doomed(hasty()).await;
+    let lost = case.stuck().await;
+    case.rig.strand(WORKERS[1], lost.id.as_ref());
+    case.rig.state(&case.unit, State::Fencing).await;
+    case.rig.state(&case.unit, State::Protected).await;
+    let new = case.rig.replaced(&case.old.clone(), &case.port, 3, case.epoch, WORKERS[0]).await;
+    assert_eq!(case.rig.fake.written(&new), ["before"]);
+    case.rig.gone(&case.old).await;
+    case.rig.detached(&lost).await;
+    case.rig.let_go(1, &lost).await;
+}
+
+impl Doomed {
+    /// Новый контроллер взамен прежнего, с хостами обоих воркеров.
+    async fn succeeded(&mut self) {
+        self.hosts = [None, None];
+        (self.rig.link, self.rig.fleet) = fleet_of(&self.rig.cloud, hasty());
+        self.rig.at = 0;
+        self.hosts = [Some(self.rig.host(0).await), Some(self.rig.host(1).await)];
+    }
+}
+
+#[tokio::test]
+async fn new_controller_finds_the_stranded_machine_and_then_keeps_trying_to_remove_it() {
+    let mut case = doomed(hasty()).await;
+    let (unit, old) = (case.unit.clone(), case.old.clone());
+    case.rig.strand(WORKERS[0], &unit);
+    case.succeeded().await;
+    let why = case.rig.state(&unit, State::Fencing).await;
+    assert!(why.starts_with(&format!("машины нет на {}: ", WORKERS[0])), "{why}");
+    case.rig.state(&unit, State::Protected).await;
+    let new = case.rig.replaced(&old, &case.port, 2, case.epoch, WORKERS[1]).await;
+    case.rig.detached(&old).await;
+
+    // Защита — о новой машине, а не об отделённой, хотя метки защиты есть у обеих.
+    case.succeeded().await;
+    case.rig.state(&unit, State::Protected).await;
+    assert_eq!((case.rig.unit().machine, case.rig.unit().term), (new, 2));
+    case.rig.detached(&old).await;
+    case.rig.let_go(0, &old).await;
+}
+
+/// Защита кончилась раньше, чем отделённую машину удалось удалить: сама она защитой не становится, но её всё равно удалят.
+#[tokio::test]
+async fn detached_machine_outlives_its_protection_and_is_not_taken_for_one() {
+    let mut case = doomed(hasty()).await;
+    let (unit, old) = (case.unit.clone(), case.old.clone());
+    case.rig.strand(WORKERS[0], &unit);
+    case.rig.state(&unit, State::Fencing).await;
+    case.rig.state(&unit, State::Protected).await;
+    case.rig.detached(&old).await;
+    let new = case.rig.unit().machine;
+    case.rig.switch_off(&new).await;
+    case.rig.delete(&new).await;
+    case.rig.state(&unit, State::Unspecified).await;
+    assert!(case.rig.alarms().last().is_some_and(|alarm| !alarm.raised), "{:?}", case.rig.alarms());
+
+    case.succeeded().await;
+    tokio::time::sleep(hasty().remove_within * 2).await;
+    assert_eq!(case.rig.fleet.journal().units(""), []);
+    case.rig.buried(0, &old).await;
+}
+
 /// Случай перебора: что идёт, когда контроллер убивают.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Killed {
@@ -3785,6 +3989,8 @@ enum Killed {
     FromWindow,
     /// Failover, у которого первую новую машину тоже теряют.
     Twice,
+    /// Failover застрявшей машины: удалить её нельзя, её отделяют.
+    Stranded,
     /// Эпохи и окно поколения.
     Epochs,
     /// Эпохи и полное окно.
@@ -3824,6 +4030,10 @@ impl Restarted {
         }
         if how == Killed::GivenUp {
             settings.machine.attempts = 2;
+        }
+        if how == Killed::Stranded {
+            let Settings { door, .. } = hasty();
+            (settings.door, settings.agent_gone, settings.remove_within) = (door, door * 3, door * 2);
         }
         let mut rig = rig(settings).await;
         let ms = Duration::from_millis(1);
@@ -3881,7 +4091,10 @@ impl Restarted {
     /// То, посреди чего убивают.
     async fn run(&mut self) {
         if !self.epochs() {
-            self.rig.fake.kill_vmm(&self.unit).expect("VMM убит");
+            match self.how {
+                Killed::Stranded => self.rig.strand(WORKERS[0], &self.unit),
+                _ => self.rig.fake.kill_vmm(&self.unit).expect("VMM убит"),
+            }
             self.settles().await;
             return;
         }
@@ -4010,6 +4223,9 @@ impl Restarted {
         // Защита не только названа: пакеты выходят и дальше.
         assert!(self.sends().await && self.sends().await);
         assert!(self.settles().await);
+        if self.how == Killed::Stranded {
+            self.rig.detached(&self.old).await;
+        }
         self.rig.past.extend(self.rig.fleet.journal().read(self.rig.at));
         // Проверяет сам: пары окон одного вида, в окне ничего не выпущено, `WindowOpened` второй раз нет.
         let windows = windows(&self.rig.past);
@@ -4035,13 +4251,17 @@ impl Restarted {
     }
 }
 
+/// После каких из этих действий убивать. Ожидание — одни и те же два вызова по кругу: третьего круга не перебираем.
+fn tried(deeds: &[Deed]) -> Vec<usize> {
+    let same = |n: usize, back: usize| n >= back && deeds[n].0 == deeds[n - back].0;
+    (0..deeds.len()).filter(|n| !(same(*n, 2) && same(*n, 4))).collect()
+}
+
 /// Сначала без убийства: какие действия бывают; потом по случаю на каждое. Отдаёт, после каких действий убивали.
 async fn every(how: Killed) -> BTreeSet<String> {
     let (deeds, _) = Restarted::case(how, Vec::new()).await;
-    // Ожидание — одни и те же два вызова по кругу: третьего круга не перебираем.
-    let same = |n: usize, back: usize| n >= back && deeds[n].0 == deeds[n - back].0;
-    let tried = (0..deeds.len()).filter(|n| !(same(*n, 2) && same(*n, 4))).map(|n| vec![deeds[n].clone()]).collect();
-    let killed = all(how, tried).await.into_iter().filter(|(_, times)| *times > 0);
+    let cases = tried(&deeds).into_iter().map(|n| vec![deeds[n].clone()]).collect();
+    let killed = all(how, cases).await.into_iter().filter(|(_, times)| *times > 0);
     killed.map(|(mut kills, _)| kills.remove(0).0).collect()
 }
 
@@ -4075,14 +4295,24 @@ async fn controller_killed_after_any_step_of_a_failover_is_replaced_without_loss
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn controller_killed_after_any_step_of_detaching_a_machine_is_replaced_without_loss() {
+    let steps = every(Killed::Stranded).await;
+    // Диски застрявшей остаются с ней.
+    let failover = FAILOVER.iter().filter(|step| **step != "remove_disk");
+    assert!(EPOCH.iter().chain(failover).chain(&["detach"]).all(|step| steps.contains(*step)), "{steps:?}");
+}
+
 /// Убивают и второй запуск. Все пары идут минутами, поэтому выборка, каждый раз одна и та же.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_controllers_killed_in_a_row_during_two_failovers_are_replaced_without_loss() {
     let (deeds, _) = Restarted::case(Killed::Twice, Vec::new()).await;
     let mut rng = fastrand::Rng::with_seed(763);
+    let tried = tried(&deeds);
     let pairs = (0..40).map(|_| {
-        let first = rng.usize(..deeds.len() - 1);
-        let second = rng.usize(first + 1..deeds.len());
+        let first = rng.usize(..tried.len() - 1);
+        let second = tried[rng.usize(first + 1..tried.len())];
+        let first = tried[first];
         // Второй запуск считает свои действия с начала.
         let step = &deeds[second].0;
         let times = deeds[first + 1..=second].iter().filter(|(known, _)| known == step).count();
