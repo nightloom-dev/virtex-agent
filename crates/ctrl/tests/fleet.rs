@@ -3968,47 +3968,48 @@ impl Doomed {
         self.rig.at = 0;
         self.hosts = [Some(self.rig.host(0).await), Some(self.rig.host(1).await)];
     }
+
+    /// Застрявшую машину сменила новая, а сама она осталась отделённой. Отдаёт id новой.
+    async fn left_behind(&mut self) -> String {
+        let why = self.rig.state(&self.unit, State::Fencing).await;
+        assert!(why.starts_with(&format!("машины нет на {}: ", WORKERS[0])), "{why}");
+        self.rig.state(&self.unit, State::Protected).await;
+        let new = self.rig.replaced(&self.old, &self.port, 2, self.epoch, WORKERS[1]).await;
+        self.rig.detached(&self.old).await;
+        new
+    }
 }
 
 #[tokio::test]
 async fn new_controller_finds_the_stranded_machine_and_then_keeps_trying_to_remove_it() {
     let mut case = doomed(hasty()).await;
-    let (unit, old) = (case.unit.clone(), case.old.clone());
-    case.rig.strand(WORKERS[0], &unit);
+    case.rig.strand(WORKERS[0], &case.unit);
     case.succeeded().await;
-    let why = case.rig.state(&unit, State::Fencing).await;
-    assert!(why.starts_with(&format!("машины нет на {}: ", WORKERS[0])), "{why}");
-    case.rig.state(&unit, State::Protected).await;
-    let new = case.rig.replaced(&old, &case.port, 2, case.epoch, WORKERS[1]).await;
-    case.rig.detached(&old).await;
+    let new = case.left_behind().await;
 
     // Защита — о новой машине, а не об отделённой, хотя метки защиты есть у обеих.
     case.succeeded().await;
-    case.rig.state(&unit, State::Protected).await;
+    case.rig.state(&case.unit, State::Protected).await;
     assert_eq!((case.rig.unit().machine, case.rig.unit().term), (new, 2));
-    case.rig.detached(&old).await;
-    case.rig.let_go(0, &old).await;
+    case.rig.detached(&case.old).await;
+    case.rig.let_go(0, &case.old).await;
 }
 
 /// Защита кончилась раньше, чем отделённую машину удалось удалить: сама она защитой не становится, но её всё равно удалят.
 #[tokio::test]
 async fn detached_machine_outlives_its_protection_and_is_not_taken_for_one() {
     let mut case = doomed(hasty()).await;
-    let (unit, old) = (case.unit.clone(), case.old.clone());
-    case.rig.strand(WORKERS[0], &unit);
-    case.rig.state(&unit, State::Fencing).await;
-    case.rig.state(&unit, State::Protected).await;
-    case.rig.detached(&old).await;
-    let new = case.rig.unit().machine;
+    case.rig.strand(WORKERS[0], &case.unit);
+    let new = case.left_behind().await;
     case.rig.switch_off(&new).await;
     case.rig.delete(&new).await;
-    case.rig.state(&unit, State::Unspecified).await;
+    case.rig.state(&case.unit, State::Unspecified).await;
     assert!(case.rig.alarms().last().is_some_and(|alarm| !alarm.raised), "{:?}", case.rig.alarms());
 
     case.succeeded().await;
     tokio::time::sleep(hasty().remove_within * 2).await;
     assert_eq!(case.rig.fleet.journal().units(""), []);
-    case.rig.buried(0, &old).await;
+    case.rig.buried(0, &case.old).await;
 }
 
 /// Случай перебора: что идёт, когда контроллер убивают.
