@@ -1823,7 +1823,12 @@ impl Doomed {
     async fn stuck(&mut self) -> virtax::Machine {
         *self.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
         self.rig.fake.kill_vmm(&self.unit).expect("VMM убит");
-        let made = self.rig.step(2, Step::Ports).await;
+        self.running(2).await
+    }
+
+    /// Машина поколения `term`, когда порты уже на ней, а сама она запущена.
+    async fn running(&mut self, term: u64) -> virtax::Machine {
+        let made = self.rig.step(term, Step::Ports).await;
         tokio::time::timeout(WITHIN, async {
             while self.rig.record(&made).await.phase != virtax::Phase::Running {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3918,8 +3923,10 @@ async fn machine_that_stops_in_time_is_removed_with_its_cards() {
 #[tokio::test]
 async fn new_machine_stranded_before_its_agent_answers_is_raised_again() {
     let mut case = doomed(hasty()).await;
+    *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
     let lost = case.stuck().await;
     case.rig.strand(WORKERS[1], lost.id.as_ref());
+    *case.rig.cloud.agent.refusal.lock().unwrap() = None;
     case.rig.state(&case.unit, State::Fencing).await;
     case.rig.state(&case.unit, State::Protected).await;
     let new = case.rig.replaced(&case.old.clone(), &case.port, 3, case.epoch, WORKERS[0]).await;
@@ -3927,6 +3934,37 @@ async fn new_machine_stranded_before_its_agent_answers_is_raised_again() {
     case.rig.gone(&case.old).await;
     case.rig.detached(&lost).await;
     case.rig.let_go(1, &lost).await;
+}
+
+/// Имена и метки копиям failover берёт у дисков старой машины, и второй подряд — у них же: до новой базовой точки её не
+/// удаляют, даже когда virtax уже даёт.
+#[tokio::test]
+async fn detached_machine_is_kept_until_the_new_base_point() {
+    let (arm_within, start_within) = (Duration::from_secs(2), Duration::from_millis(300));
+    let mut case = doomed(Settings { arm_within, start_within, ..hasty() }).await;
+    let (unit, old) = (case.unit.clone(), case.old.clone());
+    case.rig.strand(WORKERS[0], &unit);
+    // Пока старую не отделят, новой машины нет: молчать успеет она с первого же вопроса.
+    case.rig.state(&unit, State::Fencing).await;
+    *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
+    let lost = case.running(2).await;
+    // Пока её воркер мёртв, virtax машину отдаёт.
+    case.hosts[0] = None;
+    case.rig.killed(0, buried).await;
+    tokio::time::sleep(hasty().remove_within * 3).await;
+    assert_eq!(case.rig.record(&unit).await.shape.blocks().count(), old.shape.blocks().count());
+    for block in old.shape.blocks() {
+        case.rig.client.disk(&block.disk).get().await.expect("диск старой машины цел");
+    }
+
+    *case.rig.cloud.agent.refusal.lock().unwrap() = None;
+    case.rig.fake.kill_vmm(lost.id.as_ref()).expect("VMM убит");
+    case.rig.state(&unit, State::Fencing).await;
+    case.rig.state(&unit, State::Protected).await;
+    case.rig.replaced(&old, &case.port, 3, case.epoch, WORKERS[1]).await;
+    case.rig.becomes(|unit| unit.alarm == dead_standby(WORKERS[0])).await;
+    case.rig.gone(&old).await;
+    case.rig.gone(&lost).await;
 }
 
 impl Doomed {
