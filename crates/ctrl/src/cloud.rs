@@ -15,7 +15,7 @@ use virtax_control_api::inside::{CallRequest, CallStart, Chunk, call_request};
 
 use crate::events;
 pub use crate::events::CloudEvent;
-use crate::failover::{DECIDED, Failover, UNIT};
+use crate::failover::{DECIDED, Failover, UNIT, detached};
 use crate::fleet::lock;
 use crate::link::Inside;
 
@@ -28,7 +28,7 @@ pub(crate) const STANDBY: &str = "lazarus.standby";
 /// Воркер защищаемой машины: у остановленной virtax его уже не называет.
 pub(crate) const WORKER: &str = "lazarus.worker";
 /// Вид открытого окна без гарантии: журнал умирает вместе с контроллером, а закрыть окно должен следующий.
-const WINDOW: &str = "lazarus.window";
+pub(crate) const WINDOW: &str = "lazarus.window";
 /// Машину потеряли, когда поднимать было не из чего: слова тревоги.
 pub(crate) const FAILED: &str = "lazarus.failed";
 /// До скольких байт режем значение метки: с запасом, virtax берёт 255 знаков (замер на 0.1.18 в эмуляции).
@@ -55,7 +55,12 @@ pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
 /// Метка о самой машине: на точку, а с точки на другую машину она не переходит. Иначе машина, поднятая из точки человеком,
 /// сошла бы за защищаемую.
 pub(crate) fn own(label: &str) -> bool {
-    [STANDBY, UNIT, WINDOW, FAILED].contains(&label) || label.starts_with(DECIDED)
+    [STANDBY, UNIT, WINDOW, FAILED, PROTECT.0].contains(&label) || label.starts_with(DECIDED)
+}
+
+/// Наших меток на машине под защитой нет: `vx machine update --label` заменяет все разом.
+pub(crate) fn stripped(labels: &BTreeMap<String, String>) -> bool {
+    [STANDBY, BOOT_ID].iter().any(|label| !labels.contains_key(*label))
 }
 
 /// Слова, которые поместятся в метку.
@@ -177,9 +182,12 @@ pub trait Cloud: Inside {
     /// Даёт машине guest-сервис `lazarus-guest`, остальные её сервисы остаются.
     async fn add_guest(&self, machine: &str) -> Result<(), Failure>;
     async fn everything(&self) -> Result<Everything, Failure>;
-    /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются. `boot_id` — защита начата заново:
-    /// её загрузка, и прошлый `FAILED` снят.
-    async fn set_standby(&self, machine: &str, standby: &str, boot_id: Option<&str>) -> Result<(), Failure>;
+    /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются. `begun` — защита начата заново:
+    /// её загрузка и поколение, а прошлый `FAILED` снят.
+    async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure>;
+    /// Возвращает стёртые метки защиты; имеющиеся не меняет. `false` — нечего или нельзя: метки на месте, машины нет,
+    /// она отделена или на ней `lazarus.protect=off`.
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure>;
     /// Помечает машину потерянной без возврата; машины уже нет — успех.
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure>;
     /// Помечает машину открытым окном этого вида; `None` — окна нет.
@@ -309,16 +317,33 @@ impl Cloud for Virtax {
         Ok(Everything { points, machines, disks, ports })
     }
 
-    async fn set_standby(&self, machine: &str, standby: &str, boot_id: Option<&str>) -> Result<(), Failure> {
+    async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure> {
         let marked = self.relabel(machine, |now, labels| {
             labels.insert(STANDBY.to_owned(), standby.to_owned());
             labels.extend(now.on.as_ref().map(|on| (WORKER.to_owned(), on.to_string())));
-            if let Some(boot_id) = boot_id {
+            if let Some((boot_id, term)) = begun {
                 labels.insert(BOOT_ID.to_owned(), boot_id.to_owned());
+                labels.insert(TERM.to_owned(), term.to_string());
                 labels.remove(FAILED);
             }
         });
         if marked.await? { Ok(()) } else { Err(Failure::Refused(format!("машины {machine} нет"))) }
+    }
+
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure> {
+        let mut written = false;
+        let restored = |now: &Machine, labels: &mut BTreeMap<_, _>| {
+            // Запись перечитана: `off` мог появиться после той, по которой решили возвращать.
+            if unprotected(Some(now)).is_some() || detached(labels) || !stripped(labels) {
+                return;
+            }
+            for (key, value) in marks {
+                labels.entry((*key).to_owned()).or_insert_with(|| value.clone());
+            }
+            written = true;
+        };
+        self.relabel(machine, restored).await?;
+        Ok(written)
     }
 
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure> {

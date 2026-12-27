@@ -16,7 +16,7 @@ use contracts::lazarus::host_said::Said;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
     Alarm, Answered, CtrlSaid, EpochDone, Event, EventsRequest, FailoverStep, Heartbeat, HostSaid, OutputDirty,
-    PromoteRequest, ProtectRequest, ReleaseRequest, State, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
+    PromoteRequest, ProtectRequest, ReleaseRequest, State, SealRequest, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
     UnitsRequest, WindowKind, WindowOpened, WindowReason, Worker,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
@@ -379,9 +379,13 @@ impl Cloud for Wrapped {
         self.act("set_window", self.real.set_window(machine, kind)).await
     }
 
-    async fn set_standby(&self, machine: &str, standby: &str, boot_id: Option<&str>) -> Result<(), Failure> {
+    async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure> {
         self.together().await;
-        self.act("set_standby", self.real.set_standby(machine, standby, boot_id)).await
+        self.act("set_standby", self.real.set_standby(machine, standby, begun)).await
+    }
+
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure> {
+        self.act("restore_marks", self.real.restore_marks(machine, marks)).await
     }
 
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure> {
@@ -3173,7 +3177,7 @@ async fn machine_switched_off_by_its_label_is_stopped_and_removed_for_good() {
     assert_eq!(rig.machines().await, Vec::<String>::new());
 }
 
-/// Повтор для защищаемой и `Protect` заново: оба отказ. Подделка о самой метке событием не говорит.
+/// Повтор для защищаемой и `Protect` заново: оба отказ.
 #[tokio::test]
 async fn protect_of_a_switched_off_machine_is_refused_and_ends_the_protection() {
     let (mut rig, machine, _host) = guarded().await;
@@ -3387,6 +3391,149 @@ async fn protection_of_a_raised_machine_ends_with_nothing_left_of_the_old_one() 
     // `switch_off` заменил все метки: прежние, без `lazarus.protect`, возвращаем.
     rig.client.machine(new.as_str()).update().labels(labels).await.expect("метки");
     rig.protected(&new).await;
+}
+
+/// `lazarus.term` стёрт (`--label` заменяет все метки), а агент помнит поколение 2 и меньшее не примет.
+#[tokio::test]
+async fn new_protection_starts_from_the_term_the_agent_remembers() {
+    let mut rig = rig(settings()).await;
+    let machine = rig.machine().await;
+    rig.cloud.add_guest(&machine).await.expect("агент");
+    let seal = SealRequest { term: 2, epoch: 1 }.encode_to_vec();
+    rig.status(&machine).await;
+    rig.cloud.real.call(&machine, guard::SEAL, seal).await.expect("Seal прошлого поколения");
+    let _host = rig.host(0).await;
+    rig.protected(&machine).await;
+    assert_eq!(rig.unit().term, 2);
+    assert_eq!(rig.record(&machine).await.labels["lazarus.term"], "2");
+}
+
+/// Что служба написала в свой журнал на этом потоке, пока жив сторож.
+fn service_log() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    #[derive(Clone)]
+    struct Into(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Into {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let written: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let into = Into(written.clone());
+    let subscriber = tracing_subscriber::fmt().with_writer(move || into.clone()).finish();
+    (written, tracing::subscriber::set_default(subscriber))
+}
+
+/// Человек поставил свою метку через `--label` и стёр наши: они возвращаются по событию о машине, и новый запуск
+/// контроллера защиту находит.
+#[tokio::test]
+async fn erased_labels_come_back_and_the_next_controller_finds_the_machine() {
+    let (log, _guard) = service_log();
+    let (mut rig, machine, host) = guarded().await;
+    let before = rig.record(&machine).await.labels;
+    rig.client.machine(machine.as_str()).update().label("owner", "me").await.expect("метка");
+    let mut expected = before.clone();
+    expected.insert("owner".into(), "me".into());
+    tokio::time::timeout(WITHIN, async {
+        while rig.record(&machine).await.labels != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("метки возвращены");
+    assert!(["lazarus.standby", "lazarus.boot_id", "lazarus.term"].iter().all(|key| expected.contains_key(*key)));
+    let line = "метки защиты были стёрты: возвращены";
+    tokio::time::timeout(WITHIN, async {
+        while !String::from_utf8_lossy(&log.lock().unwrap()).contains(line) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("строка в журнале службы");
+
+    let _hosts = relieve(&mut rig, host).await;
+    rig.state(&machine, State::Protected).await;
+    assert_eq!(rig.unit().machine, machine);
+}
+
+/// У поднятой failover id защиты — не свой: без `lazarus.unit` новый запуск назвал бы защиту заново.
+#[tokio::test]
+async fn erased_labels_of_a_raised_machine_keep_its_protection_id() {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    rig.stop(&unit).await;
+    rig.failed_over(&unit).await;
+    rig.epoch(&unit).await;
+    let new = rig.unit().machine;
+    rig.client.machine(new.as_str()).update().label("owner", "me").await.expect("метка");
+    tokio::time::timeout(WITHIN, async {
+        while !rig.record(&new).await.labels.contains_key("lazarus.standby") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("метки возвращены");
+    let labels = rig.record(&new).await.labels;
+    assert_eq!((labels["lazarus.unit"].as_str(), labels["lazarus.term"].as_str()), (unit.as_str(), "2"));
+
+    let _hosts = relieve(&mut rig, hosts).await;
+    rig.state(&unit, State::Protected).await;
+    assert_eq!((rig.unit().unit, rig.unit().machine, rig.unit().term), (unit, new, 2));
+}
+
+/// `off` тоже ставится через `--label` и стирает наши метки: тут их не возвращают, а саму не трогают.
+#[tokio::test]
+async fn labels_erased_by_the_off_label_stay_erased() {
+    let (mut rig, machine, _host) = guarded().await;
+    rig.switch_off(&machine).await;
+    rig.ended(&machine).await;
+    let off = BTreeMap::from([("lazarus.protect".to_owned(), "off".to_owned())]);
+    assert_eq!(rig.record(&machine).await.labels, off);
+    // `off` мог появиться и после записи, по которой решили возвращать: запись перечитывается.
+    let marks = [("lazarus.standby", WORKERS[1].to_owned())];
+    assert!(!rig.cloud.restore_marks(&machine, &marks).await.expect("кластер"));
+    assert_eq!(rig.record(&machine).await.labels, off);
+}
+
+/// Метку поставили и убрали, контроллер её не видел, а точку успел снять: поднятая из неё машина под защитой.
+#[tokio::test]
+async fn point_does_not_carry_the_off_label_to_the_raised_machine() {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    let ours = rig.record(&unit).await.labels;
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    rig.switch_off(&unit).await;
+    // Метка `off` на машине, наши на время снимка тоже на месте: иначе точку не отличить.
+    let mut both = ours.clone();
+    both.insert("lazarus.protect".into(), "off".into());
+    rig.client.machine(unit.as_str()).update().labels(both).await.expect("метки");
+    let before = rig.unit().epoch;
+    rig.dirty(hosts[0].as_ref().expect("хост"), &unit, "while-off").await;
+    tokio::time::timeout(WITHIN, async {
+        while rig.unit().epoch == before {
+            let points = rig.cloud.points(&unit).await.expect("точки");
+            for point in points {
+                let point = point.id.to_string();
+                rig.inject(CloudEvent::PointReady { machine: unit.clone(), point }).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("точка снята с меткой на машине");
+    rig.client.machine(unit.as_str()).update().labels(ours).await.expect("метку убрали");
+    rig.cloud.deaf.store(false, Ordering::SeqCst);
+
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.inject(CloudEvent::Machine { machine: unit.clone() }).await;
+    rig.failed_over(&unit).await;
+    let new = rig.unit().machine;
+    rig.epoch(&unit).await;
+    assert!(!rig.record(&new).await.labels.contains_key("lazarus.protect"));
+    assert_eq!(rig.unit().state(), State::Protected);
 }
 
 impl Rig {
