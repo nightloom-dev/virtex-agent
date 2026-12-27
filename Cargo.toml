@@ -55,5 +55,9 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 stateright = "0.31"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 
+# Тесты гоняют gRPC и TLS через отладочные зависимости; с этим они берут в 2,5 раза меньше процессора.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 strip = true
