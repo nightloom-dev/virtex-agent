@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Та часть faults.sh, что исполняется на узле от root: приходит туда по stdin, на узел не ставится. Перезагрузка, обрыв
-# сети и поиск процесса машины проверены в эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла». host и
-# pool-* — только на подделке.
+# сети и поиск процесса машины проверены в эмуляции: docs/architecture/virtax-0.1.18.md, «Отказы изнутри узла». host,
+# pool-* и сторож эксперимента 5 (watch, unwatch, moments, catching-up) — только на подделке.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -87,6 +87,24 @@ RULES
     vmm-at) # МАШИНА
         find_vmm "$2"
         echo "${pid:--}"
+        ;;
+    watch) # PID — сторож на самом узле: ждёт конца процесса и после обрыва сети. Без $ и % в команде для systemd
+        systemctl stop lazarus-watch 2>/dev/null || true
+        rm -f /run/lazarus-gone
+        systemd-run --quiet --collect --unit=lazarus-watch \
+            sh -c "while kill -0 $2 2>/dev/null; do sleep 0.1; done; touch /run/lazarus-gone"
+        ;;
+    unwatch)
+        systemctl stop lazarus-watch 2>/dev/null || true
+        rm -f /run/lazarus-gone
+        ;;
+    moments) # две строки: когда вернулась сеть и когда кончился процесс под сторожем, мкс по часам узла; «-» — не было
+        for file in /run/lazarus-healed /run/lazarus-gone; do
+            if [[ -e $file ]]; then stat -c %.6Y "$file" | tr -d .,; else echo -; fi
+        done
+        ;;
+    catching-up) # СЕКУНДЫ_ЭПОХИ — сколько раз с этого времени virtax-worker сказал, что ещё не догнал кластер (A-42)
+        journalctl -b -u virtax-worker -o cat --since "@$2" | grep -c "view to catch up" || (($? == 1))
         ;;
     host) # поднимет его сам virtax. Догадка: сервис виден на узле процессом с именем ровно lazarus-host
         pids=$(pgrep -x lazarus-host) || fail "нет процесса lazarus-host"

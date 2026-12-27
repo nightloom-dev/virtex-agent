@@ -11,6 +11,7 @@ import unittest
 import unittest.mock
 
 import verdict as v
+from tunnel import tunnel_filter  # deploy/run, путь к нему добавил verdict
 
 MS = 1000
 SECOND = 1000 * MS
@@ -912,7 +913,10 @@ class Files(unittest.TestCase):
         ]:
             want = f"ip and src host 192.0.2.7 and not (({doors}) and tcp dst port 7601)\n"
             self.assertEqual(self.call("filter", "192.0.2.7", door), (0, want))
-        self.assertEqual(self.call("tunnel", "192.0.2.20"), (0, "udp port 6082 and src host 192.0.2.20\n"))
+
+    def test_tunnel_filter(self):
+        """AC-9 и эксперимент 5: на ingress ловится всё с этого воркера и ничего, кроме туннеля."""
+        self.assertEqual(tunnel_filter("192.0.2.20"), "udp port 6082 and src host 192.0.2.20")
 
 
 if __name__ == "__main__":
