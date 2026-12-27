@@ -26,7 +26,7 @@ The hard parts:
 
 Results on [hardware]: [N] worker failures under load, [0] acknowledged writes lost outside compaction windows, [N] lost inside them, [N] machines lost in a full compaction, [N of N] TCP connections with keepalive survived. Recovery p50 [X] s, p95 [X] s with dead_after = [X] s. Time under protection, under load: [X]%. Added latency per reply: p50 [X] ms, p99 [X] ms.
 
-Limits: oci machines only; a failure inside a compaction window loses the writes of the current generation, and inside a full compaction, about one window in twelve, the machine itself; outbound connections opened by the machine do not survive; one controller and one ingress node.
+Limits: oci machines only; a failure inside a compaction window loses the writes of the current generation, and inside a full compaction (one window in twelve, and often the first after a failover) the machine itself; outbound connections opened by the machine do not survive; one controller and one ingress node.
 
 Everything was built during the hackathon. The repository has the setup, the verifier and the raw results.
 <!-- description:end -->
