@@ -27,6 +27,8 @@ use crate::recover::{Memo, Raised, Recovery};
 /// Столько опросов запасным путём без ответа подряд — heartbeat пропал.
 const MISSED: u32 = 3;
 const REBOOTED: &str = "машина перезагрузилась: другой boot_id";
+/// Причина каждого состояния переезда. По-английски: по ней в отчёте видно, что машину переставили нарочно (A-47).
+const MOVE: &str = "planned move to a shorter disk";
 
 /// Куда ответить на `Protect`.
 pub(crate) type Reply = mpsc::Sender<Result<(), Status>>;
@@ -74,6 +76,9 @@ struct Armed {
     name: String,
     /// Сколько пакетов очередь агента потеряла до защиты.
     dropped: u32,
+    /// Эпоха точки, из которой машину подняли, и счёт записей на её диск.
+    e_last: Option<u64>,
+    writes: Option<u64>,
 }
 
 /// Чем кончилась задача.
@@ -428,7 +433,8 @@ impl Runner {
                 }
                 self.common.journal.update(&self.unit, |unit, _| unit.standby.clone_from(&self.standby));
                 self.settle(armed.worker);
-                self.apply(Event::Prepared { boot_id: armed.boot_id }, "");
+                let Armed { boot_id, e_last, writes, .. } = armed;
+                self.apply(Event::Prepared { boot_id, e_last, writes }, "");
                 if self.common.silent(&self.worker) {
                     self.apply(Event::HeartbeatLost, "");
                 }
@@ -566,6 +572,8 @@ impl Runner {
     /// остановившуюся он поднимет заново следующим поколением.
     fn restored(&mut self, Raised { machine, disks, status, epoch }: Raised) {
         let Some(failover) = self.failover.take() else { return };
+        // Переезд машину не создал: что было у старой, следующему поколению скажет он.
+        self.failover = (machine == self.id).then(|| failover.clone());
         past::join(&mut self.old, [(std::mem::replace(&mut self.id, machine), disks)]);
         self.machine.resume(self.term, epoch);
         self.marked = false;
@@ -579,11 +587,13 @@ impl Runner {
             Some(status) => {
                 self.dropped = status.dropped;
                 let why = format!("машина поднята из E_last на {}", self.worker);
-                self.apply(Event::Restored { boot_id: status.boot_id }, &why);
+                let why = if failover.planned { MOVE } else { &why };
+                self.apply(Event::Restored { boot_id: status.boot_id, writes: status.disk_writes }, why);
             }
             None => {
                 let why = format!("новая машина остановилась или пропала на {}", self.worker);
-                self.apply(Event::RestoredLost, &why);
+                let why = if failover.planned { "planned move failed: the new machine did not start" } else { &why };
+                self.apply(Event::RestoredLost, why);
             }
         }
         if self.common.silent(&self.worker) {
@@ -603,9 +613,14 @@ impl Runner {
         self.alarms.clear();
         self.missed = 0;
         self.common.journal.update(&self.unit, |unit, _| unit.term = term);
-        let to = self.choose();
+        // Переезд воркера не меняет (ADR-0023).
+        let moving = self.machine.moving();
+        let to = if moving.is_some() { self.worker.clone() } else { self.choose() };
         let standby = if to == self.worker { self.standby.clone() } else { self.worker.clone() };
-        self.fail_over(to, standby, e_last, Memo::default());
+        let boot_id = self.boot_id.clone().unwrap_or_default();
+        let clean = moving.map(|writes| Clean { unit: self.unit.clone(), boot_id, writes });
+        let memo = Memo::new(clean, self.failover.as_deref());
+        self.fail_over(to, standby, e_last, memo);
     }
 
     /// Заводит failover этого поколения из точки `E_last`; `memo` — что о нём уже известно.
@@ -622,6 +637,7 @@ impl Runner {
             epoch,
             point,
             window: self.common.journal.opened(&self.unit),
+            planned: self.machine.moving().is_some(),
             place: self.place.clone(),
             alarms: self.alarms.clone(),
             memo: Mutex::new(memo),
@@ -852,8 +868,8 @@ impl Runner {
             | Event::Status { boot_id, .. }
             | Event::Probed { boot_id, .. }
             | Event::Recounted { boot_id, .. }
-            | Event::Prepared { boot_id }
-            | Event::Restored { boot_id } => self.boot_id.as_ref() != Some(boot_id),
+            | Event::Prepared { boot_id, .. }
+            | Event::Restored { boot_id, .. } => self.boot_id.as_ref() != Some(boot_id),
             _ => false,
         };
         let released = matches!(event, Event::Released { epoch } if epoch == self.trace.epoch);
@@ -864,6 +880,7 @@ impl Runner {
         let confirmed = self.machine.e_last().map(|(epoch, _)| epoch);
         let window = self.machine.compaction();
         let busy = !self.machine.resting();
+        let moving = self.machine.moving().is_some();
         let actions = self.machine.handle(self.began.elapsed(), event);
         // Тишина считается с конца эпохи или окна.
         if busy || !self.machine.resting() {
@@ -899,6 +916,9 @@ impl Runner {
                 }
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
                 _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
+                "" if self.machine.moving().is_some() || moving && self.state() == proto::State::Protected => {
+                    MOVE.to_owned()
+                }
                 _ if self.state() == proto::State::Restoring => match &self.failover {
                     Some(failover) if failover.detached() => "старая машина не удаляется: карты у неё сняты".to_owned(),
                     _ => "старая машина удалена".to_owned(),
@@ -1189,6 +1209,10 @@ impl Runner {
         if matches!(&action, Action::RemovePoint(point) if Some(&point.0) == self.anchor.as_ref()) {
             return;
         }
+        if let Action::Stay(why) = action {
+            tracing::info!(unit = self.unit, why, "переезд на короткий диск отложен");
+            return;
+        }
         let trace = &mut self.trace;
         match &action {
             Action::Seal { epoch, .. } => {
@@ -1208,6 +1232,7 @@ impl Runner {
             | Action::Compact { .. }
             | Action::Recount { .. }
             | Action::Copy { .. }
+            | Action::Stay(_)
             | Action::Fence { .. }
             | Action::Restore { .. }
             | Action::GiveUp => {}
@@ -1271,11 +1296,11 @@ async fn recover(common: &Common, failover: &Recovery, action: Action) -> Done {
 async fn copy(common: &Common, point: PointId, clean: Clean) -> Done {
     let cloud = common.cloud.failover();
     let copying = async {
-        cloud.copy_clean(&point.0, &clean).await?;
-        cloud.drop_clean(&clean.unit, Some(&clean)).await
+        let taken = cloud.copy_clean(&point.0, &clean).await?;
+        cloud.drop_clean(&clean.unit, Some(&clean)).await.map(|()| taken)
     };
     match within(common.settings.cloud_timeout, copying).await {
-        Ok(()) => Done::Event(Event::Copied { point }),
+        Ok((term, epoch)) => Done::Event(Event::Copied { point, term, epoch }),
         Err(why) => {
             tracing::warn!(unit = clean.unit, point = point.0, ?why, "чистая копия диска не сделана");
             Done::Event(Event::Failed(Action::Copy { point, writes: clean.writes }))
@@ -1370,6 +1395,7 @@ async fn perform(
         Action::Prepare | Action::Copy { .. } | Action::Fence { .. } | Action::Restore { .. } | Action::GiveUp => {
             unreachable!("не отдельный вызов")
         }
+        Action::Stay(_) => unreachable!("не вызов"),
     };
     done.unwrap_or_else(|why| {
         tracing::warn!(machine = id, ?action, ?why, "действие не вышло");
@@ -1510,8 +1536,9 @@ async fn attempt(
         }
     }
     let epoch = taken(&cloud.points(id).await?, &status);
-    let (boot_id, dropped, name) = (status.boot_id, status.dropped, machine.name);
-    Ok(Done::Prepared(Ok(Armed { worker, boot_id, term, epoch, name, dropped })))
+    let e_last = machine.labels.get(failover::E_LAST).and_then(|epoch| epoch.parse().ok());
+    let (boot_id, dropped, writes, name) = (status.boot_id, status.dropped, status.disk_writes, machine.name);
+    Ok(Done::Prepared(Ok(Armed { worker, boot_id, term, epoch, name, dropped, e_last, writes })))
 }
 
 /// Failover создаёт машину с теми же адресами, а первый, второй и последний в своём блоке сети virtax раздаёт сам, но

@@ -211,7 +211,8 @@ fn account(unit: &mut Unit, event: &Event) {
             unit.generation = if full { 0 } else { unit.generation + 1 };
         }
         Some(What::Failover(step)) => {
-            if step.step() == failover_step::Step::Promoted {
+            // Переезд — не отказ: счётчик и по нему отчёт о нём молчат (ADR-0023).
+            if step.step() == failover_step::Step::Promoted && !step.planned {
                 counters.failovers += 1;
             }
         }

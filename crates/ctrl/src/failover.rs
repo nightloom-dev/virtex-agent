@@ -11,10 +11,10 @@ use virtax::{
     Size, Target,
 };
 
-use crate::cloud::{BOOT_ID, Failure, TERM, Virtax, fitting, found, own};
+use crate::cloud::{self, BOOT_ID, EPOCH, Failure, TERM, Virtax, fitting, found, own};
 
 /// Эпоха `E_last` на машине, поднятой из её точки.
-const E_LAST: &str = "lazarus.e_last";
+pub(crate) const E_LAST: &str = "lazarus.e_last";
 /// Решение на точке `E_last`: поколение, ради которого её выбрали. С этого же начинаются метки остального [`Decision`].
 pub(crate) const DECIDED: &str = "lazarus.failover";
 /// Из какой точки сделаны копия диска и новая машина: `term` у разных защищаемых машин совпадает.
@@ -72,6 +72,17 @@ impl Clean {
         let same = |(key, value): &(&str, String)| disk.labels.get(*key) == Some(value);
         !matches!(disk.state, DiskState::Failed { .. }) && self.labels().iter().all(same)
     }
+
+    /// Копия диска этого блока среди `disks`.
+    fn of_block<'a>(&self, disks: &'a [Disk], block: &str) -> Option<&'a Disk> {
+        let named = |disk: &&Disk| disk.labels.get(BLOCK).is_some_and(|name| name == block);
+        disks.iter().filter(|disk| self.matches(disk)).find(named)
+    }
+}
+
+/// Поколение и эпоха точки, с которой снята чистая копия, или самой точки.
+fn taken_at(labels: &BTreeMap<String, String>) -> Option<(u64, u64)> {
+    Some((cloud::term(labels), labels.get(EPOCH)?.parse().ok()?))
 }
 
 /// Чем кончился failover, если не своей базовой точкой.
@@ -170,14 +181,17 @@ pub trait Failover: Send + Sync {
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
     /// Готовые копии всех дисков точки по именам блоков. `old` — диски старой машины по тем же именам: имя и метки
     /// пользователя копия берёт у них, замороженный диск точки их не несёт.
+    /// `clean` — чистая копия с тем же содержимым: берут с неё, а чего в ней нет — с самой точки.
     async fn copy_disks(
         &self,
         point: &str,
         term: u64,
         old: &BTreeMap<String, DiskId>,
+        clean: Option<&Clean>,
     ) -> Result<BTreeMap<String, DiskId>, Failure>;
     /// Чистая копия каждого диска точки: уже сделанная или новая.
-    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(), Failure>;
+    /// Отдаёт поколение и эпоху точки, с которой снята самая поздняя из них.
+    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(u64, u64), Failure>;
     /// Удаляет чистые копии этой защиты, кроме `but`.
     async fn drop_clean(&self, unit: &str, but: Option<&Clean>) -> Result<(), Failure>;
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
@@ -268,8 +282,13 @@ impl Failover for Virtax {
         point: &str,
         term: u64,
         old: &BTreeMap<String, DiskId>,
+        clean: Option<&Clean>,
     ) -> Result<BTreeMap<String, DiskId>, Failure> {
         let kept = self.client.point(point).get().await?;
+        let short = match clean {
+            Some(clean) => self.clean(&clean.unit).await?,
+            None => Vec::new(),
+        };
         let mut copies = BTreeMap::new();
         for (number, held) in kept.disks.iter().enumerate() {
             let labels = [(TERM, term.to_string()), (FROM, point.to_owned()), (BLOCK, number.to_string())];
@@ -293,7 +312,8 @@ impl Failover for Virtax {
                     // Наши метки прошлого failover заменяются, а не копятся.
                     all.retain(|key, _| !key.starts_with("lazarus."));
                     all.extend(labels.map(|(key, value)| (key.to_owned(), value)));
-                    let mut copy = self.client.disk(&held.disk).copy();
+                    let source = clean.and_then(|clean| clean.of_block(&short, &held.name)).map(|disk| &disk.id);
+                    let mut copy = self.client.disk(source.unwrap_or(&held.disk)).copy();
                     if !before.name.is_empty() {
                         copy = copy.name(before.name);
                     }
@@ -306,22 +326,26 @@ impl Failover for Virtax {
         Ok(copies)
     }
 
-    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(), Failure> {
+    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(u64, u64), Failure> {
         let kept = self.client.point(point).get().await?;
+        let (term, epoch) =
+            taken_at(&kept.labels).ok_or_else(|| Failure::Refused(format!("на точке {point} нет меток эпохи")))?;
         let made = self.clean(&clean.unit).await?;
+        let mut latest = (0, 0);
         for held in kept.disks {
-            let known = made.iter().find(|disk| clean.matches(disk) && disk.labels.get(BLOCK) == Some(&held.name));
-            let copy = match known {
-                Some(disk) => disk.id.clone(),
+            let (copy, taken) = match clean.of_block(&made, &held.name) {
+                Some(disk) => (disk.id.clone(), taken_at(&disk.labels).unwrap_or((term, epoch))),
                 None => {
-                    let labels = clean.labels().into_iter().chain([(BLOCK, held.name)]);
+                    let mark = [(BLOCK, held.name), (TERM, term.to_string()), (EPOCH, epoch.to_string())];
+                    let labels = clean.labels().into_iter().chain(mark);
                     let copy = self.client.disk(&held.disk).copy();
-                    labels.fold(copy, |copy, (key, value)| copy.label(key, value)).await?.id
+                    (labels.fold(copy, |copy, (key, value)| copy.label(key, value)).await?.id, (term, epoch))
                 }
             };
             self.usable(&copy).await?;
+            latest = latest.max(taken);
         }
-        Ok(())
+        Ok(latest)
     }
 
     async fn drop_clean(&self, unit: &str, but: Option<&Clean>) -> Result<(), Failure> {

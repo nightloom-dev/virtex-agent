@@ -7,7 +7,7 @@
 - Устройство — исполнитель, журнал, тревоги, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
 - Что переживает рестарт контроллера и чем это проверено: `ctrl-restart.md`
 - Застрявшая машина (`running`, но не запущена): `ctrl-stuck.md`
-- Чистая копия диска, её метки и `LAZARUS_RELOCATE_EPOCHS` (без неё выключено): `ctrl-relocate.md`
+- Чистая копия диска, плановый переезд на неё и `LAZARUS_RELOCATE_EPOCHS` (без неё выключено): `ctrl-relocate.md`
 
 ## Назначение
 
