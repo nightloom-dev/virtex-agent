@@ -49,7 +49,7 @@ KVM); **на железе не запускался ни один шаг**. Чи
 3. `lazarus status --watch`, `lazarus events --follow`, `lazarus dashboard`.
 4. На control — `journalctl -u lazarus-ctrl`, `-u lazarus-raft-watch`; на воркере — `journalctl -u lazarus-layers`.
 5. Клиент не подключается — `LAZARUS_CLIENTS`: порты открыты только адресу машины, с которой идёт прогон.
-6. Тревога «старая машина осталась в кластере» — рецепт в `deploy/README.md`.
+6. Тревога «the old machine is still in the cluster» — рецепт в `deploy/README.md`.
 
 ## Чего ждать от железа, а не из эмуляции
 

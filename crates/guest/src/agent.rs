@@ -85,7 +85,7 @@ pub async fn serve(socket: &Path) -> io::Result<()> {
             Some(queue)
         }
         (queue, rule) => {
-            let why = queue.as_ref().err().map(|e| format!("очередь: {e}")).into_iter().chain(rule.err());
+            let why = queue.as_ref().err().map(|e| format!("queue: {e}")).into_iter().chain(rule.err());
             let why = why.collect::<Vec<_>>().join("; ");
             eprintln!("lazarus-guest: {why}");
             ledger.fail(why);
@@ -215,7 +215,7 @@ impl Guard for Agent {
         let mut state = self.state();
         // ADR-0016: эпоху, запечатанную другим запуском, учёт не видит.
         if ask.run != self.run && state.ledger.status().fault.is_empty() {
-            return Err(Status::failed_precondition("эпоха запечатана другим запуском агента"));
+            return Err(Status::failed_precondition("the epoch was sealed by another run of the agent"));
         }
         let verdict = state.ledger.release(ask.term, ask.epoch).map_err(|code| refused(&state, code))?;
         Self::give(&state, &verdict);

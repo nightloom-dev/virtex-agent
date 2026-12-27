@@ -1,7 +1,7 @@
 """Файл результата серии just bench — на английском (A-47): сценарии подставного стенда e2e/test_bench.py, и в
 <время>-bench.md и -bench-control.md ищется русская буква.
 
-Из проверки вынуто только то, что за контроллер говорит стенд. Нужны jq, cargo, git; без них тест падает.
+Нужны jq, cargo, git; без них тест падает.
 """
 
 import pathlib
@@ -13,12 +13,6 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "e2e"))
 import test_bench  # noqa: E402
-
-# Это пишет не обвязка, а стенд за контроллер.
-STAND_SAYS = (
-    "окно нечем закрыть: машина потеряна в окне без точек, нужен новый Protect",
-    "нет резервного воркера",
-)
 
 
 class English(test_bench.BenchRun):
@@ -34,8 +28,6 @@ class English(test_bench.BenchRun):
         with mock.patch.object(pathlib.Path, "unlink", keep):
             code, out = self.bench(stand, *more, **env)
         for name, text in files.items():
-            for said in STAND_SAYS:
-                text = text.replace(said, "")
             russian = [line for line in text.splitlines() if re.search("[а-яё]", line, re.IGNORECASE)]
             self.assertEqual(russian, [], f"{name}:\n{out}")
         return code, files["bench.md"]

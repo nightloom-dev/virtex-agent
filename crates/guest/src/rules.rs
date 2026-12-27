@@ -78,5 +78,5 @@ fn run(program: &str, action: &str, rule: &[&str]) -> Result<Output, String> {
             out => return out.map_err(|e| format!("{program}: {e}")),
         }
     }
-    Err(format!("{program}: нет ни рядом с агентом, ни в PATH"))
+    Err(format!("{program}: neither next to the agent nor in PATH"))
 }
