@@ -263,7 +263,8 @@ async fn protect_gives_up_after_the_timeout() {
     let stand = stand(states(&[State::Arming])).await;
     let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "1"]].concat()).await;
     assert!(!ok);
-    assert!(err.contains("not PROTECTED within 1 s (state: ARMING)"), "{err}");
+    let why = "not PROTECTED within 1 s (state: ARMING); the controller carries on by itself\n";
+    assert!(err.contains(why), "{err}");
 }
 
 #[tokio::test]
@@ -333,6 +334,7 @@ async fn protect_names_the_lost_link_when_the_controller_does_not_come_back() {
     let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "2"]].concat()).await;
     assert!(!ok);
     assert!(err.contains("within 2 s (state: unknown; the controller is unreachable ("), "{err}");
+    assert!(err.ends_with("; whether the protection began is unknown, see lazarus status mch_a\n"), "{err}");
 }
 
 #[tokio::test]
