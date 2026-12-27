@@ -56,6 +56,9 @@ impl Default for Settings {
 /// Цепочку не длиннее этой воркер не сливает (`longest` по умолчанию, virtax-0.1.18.md).
 const LONGEST: u32 = 8;
 
+/// Почему нет переезда, когда счёт записей у базовой точки до снимка и после него разный.
+const WRITTEN: &str = "на диск писали, пока снимали базовую точку, или агент не знает счёта записей";
+
 /// Вид окна без гарантии (SPEC §4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -94,6 +97,14 @@ pub struct Left {
     pub point: PointId,
     /// `boot_id` из ответа на `Seal` этой эпохи.
     pub boot_id: String,
+}
+
+/// Чистая копия диска: счёт записей, при котором она снята, и поколение с эпохой её точки.
+#[derive(Clone, Copy, Debug)]
+struct Clean {
+    writes: u64,
+    term: u64,
+    epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -156,10 +167,13 @@ pub enum Action {
         writes: u64,
     },
     /// Чистая копия дисков этой точки вместо прежних (ADR-0023); `writes` — счёт записей, при котором они сняты.
+    /// Копия с тем же счётом уже есть — убедиться, что цела.
     Copy {
         point: PointId,
         writes: u64,
     },
+    /// Переезжать пора, а нельзя: почему — в журнал службы. Не чаще раза на окно.
+    Stay(&'static str),
     /// Решение о failover на точке `E_last`, старая машина остановлена, порты на стоянке, машина удалена (ADR-0017).
     Fence {
         term: u64,
@@ -180,8 +194,12 @@ pub enum Action {
 pub enum Event {
     /// Наступил срок из [`Machine::deadline`].
     Tick,
+    /// `e_last` — из какой эпохи подняли эту машину, если её поднимали; `writes` здесь и дальше — счёт записей на диск,
+    /// `None` — агент его не знает.
     Prepared {
         boot_id: String,
+        e_last: Option<u64>,
+        writes: Option<u64>,
     },
     /// Машину защитить нельзя: не `oci` и тому подобное.
     Rejected,
@@ -208,7 +226,6 @@ pub enum Event {
         epoch: u64,
         point: PointId,
     },
-    /// `writes` здесь и дальше — счёт записей на диск; `None` — агент его не знает.
     Status {
         epoch: u64,
         boot_id: String,
@@ -242,9 +259,11 @@ pub enum Event {
         boot_id: String,
         writes: Option<u64>,
     },
-    /// [`Action::Copy`] выполнено.
+    /// [`Action::Copy`] выполнено; `term` и `epoch` — точки, с которой копия снята: она могла быть и раньше `point`.
     Copied {
         point: PointId,
+        term: u64,
+        epoch: u64,
     },
     /// Отказ или тайм-аут вызова.
     Failed(Action),
@@ -258,6 +277,7 @@ pub enum Event {
     /// выпущено; другой — машина перезагрузилась, и поднимать заново.
     Restored {
         boot_id: String,
+        writes: Option<u64>,
     },
     /// Поднятая машина остановилась, не дождавшись ответа агента.
     RestoredLost,
@@ -267,6 +287,7 @@ pub enum Event {
 
 /// `Ready.late` — срок вышел, а почему, ещё не знаем. `Probe` — окно открыто, но, пока машина не ответит, точки целы.
 /// `GiveUp.shown` — состояние, в котором машину потеряли: `FAILED` видно, только когда он записан.
+/// `Leave` ждёт проверки чистой копии, чтобы переехать.
 #[derive(Debug)]
 enum Step {
     Prepare,
@@ -280,6 +301,7 @@ enum Step {
     Merge { until: Duration },
     Confirm { epoch: u64, point: PointId },
     Release { epoch: u64, previous: Option<PointId> },
+    Leave,
     Fence,
     Restore,
     GiveUp { shown: State },
@@ -331,10 +353,18 @@ pub struct Machine {
     failed_points: Vec<PointId>,
     removals: Vec<PointId>,
     remove_at: Option<Duration>,
-    /// Счёт записей на диск до снимка базовой точки: его назвала машина в открытом окне.
+    /// Счёт записей на диск до снимка базовой точки: его назвала машина в открытом окне или до своей первой точки.
     writes: Option<u64>,
     /// Вызов ради чистой копии, который сейчас идёт: `Recount` или `Copy`. Не вышел — копию сделает следующее окно.
     copying: Option<Action>,
+    /// Чистая копия, какой её видели в последний раз.
+    clean: Option<Clean>,
+    /// Последняя эпоха до того, как машина оказалась на своём диске; `None` — неизвестно, а подтверждённых ещё не было.
+    since: Option<u64>,
+    /// После этой эпохи переезд, если проверка копии не найдёт, почему нельзя.
+    leaving: bool,
+    /// Нынешнее поколение начал переезд, а не отказ, и своей базовой точки ещё нет.
+    moving: bool,
 }
 
 impl Machine {
@@ -370,6 +400,10 @@ impl Machine {
             remove_at: None,
             writes: None,
             copying: None,
+            clean: None,
+            since: None,
+            leaving: false,
+            moving: false,
         }
     }
 
@@ -466,6 +500,11 @@ impl Machine {
         self.compaction
     }
 
+    /// Идёт плановый переезд: счёт записей чистой копии, на которую переезжает машина.
+    pub fn moving(&self) -> Option<u64> {
+        self.clean.filter(|_| self.moving).map(|clean| clean.writes)
+    }
+
     /// Сколько новых машин подряд потеряно до подтверждения их базовой точки.
     pub fn lost(&self) -> u32 {
         self.lost
@@ -524,12 +563,14 @@ impl Machine {
         }
         match event {
             Event::Tick => return self.tick(now),
-            Event::Prepared { boot_id } if matches!(self.step, Step::Prepare) => {
+            Event::Prepared { boot_id, e_last, writes } if matches!(self.step, Step::Prepare) => {
                 // Перезагрузилась, пока контроллера не было.
                 if let Some(lost) = self.rebooted(&boot_id) {
                     return lost;
                 }
                 self.boot_id = Some(boot_id);
+                // Больше последнего занятого — номера с тех пор начали заново.
+                (self.since, self.writes) = (e_last.filter(|epoch| *epoch <= self.taken), writes);
                 self.older.clear();
                 return self.seal();
             }
@@ -612,7 +653,7 @@ impl Machine {
                     if matches!(event, Event::ReleaseRefused { .. }) {
                         self.dirty.get_or_insert(now);
                     }
-                    let next = self.next_epoch(now);
+                    let next = self.leave(now);
                     // Открылось окно — прошлую точку удалит оно, когда машина ответит.
                     let old = old.filter(|_| self.compaction.is_none()).map(Action::RemovePoint);
                     return old.into_iter().chain(next).collect();
@@ -650,13 +691,23 @@ impl Machine {
                 if let Some(Action::Recount { point: asked, writes }) = &self.copying
                     && *asked == point
                 {
-                    let same = counted == Some(*writes);
-                    self.copying = same.then_some(Action::Copy { point, writes: *writes });
-                    return self.copying.clone().into_iter().collect();
+                    if counted != Some(*writes) {
+                        return self.checked(now, Some(WRITTEN));
+                    }
+                    let copy = Action::Copy { point, writes: *writes };
+                    self.copying = Some(copy.clone());
+                    return vec![copy];
                 }
             }
-            Event::Copied { point } => {
-                self.copying.take_if(|now| matches!(now, Action::Copy { point: copied, .. } if *copied == point));
+            Event::Copied { point, term, epoch } => {
+                if let Some(Action::Copy { point: copied, writes }) = &self.copying
+                    && *copied == point
+                {
+                    let writes = *writes;
+                    self.clean = Some(Clean { writes, term, epoch });
+                    let stays = self.stays(Some(writes));
+                    return self.checked(now, stays);
+                }
             }
             Event::Compacted { epoch } => {
                 if matches!(self.step, Step::Compact { upto } if upto == epoch) {
@@ -669,7 +720,9 @@ impl Machine {
                 }
                 self.remove_at.get_or_insert(now + self.settings.retry);
             }
-            Event::Failed(action) if self.copying.as_ref() == Some(&action) => self.copying = None,
+            Event::Failed(action) if self.copying.as_ref() == Some(&action) => {
+                return self.checked(now, Some("чистую копию не проверить: вызов не прошёл"));
+            }
             Event::Failed(action) => {
                 if self.call() == Some(action) {
                     self.retry_at = Some(now + self.settings.retry);
@@ -697,7 +750,7 @@ impl Machine {
             }
             Event::NodeDead => return self.lose_machine(),
             Event::Fenced if matches!(self.step, Step::Fence) => return self.go(Step::Restore),
-            Event::Restored { boot_id } if matches!(self.step, Step::Restore) => {
+            Event::Restored { boot_id, writes } if matches!(self.step, Step::Restore) => {
                 if self.boot_id.as_ref() != Some(&boot_id) {
                     self.doubt(boot_id);
                     return self.lose_machine();
@@ -706,8 +759,9 @@ impl Machine {
                 // кончилось и окно, в котором машину потеряли.
                 (self.base, self.compaction, self.inherited) = (None, None, false);
                 self.older.clear();
+                self.writes = writes;
                 if let Some(kept) = &self.last {
-                    (self.epoch, self.depth) = (kept.epoch.max(self.taken), kept.depth);
+                    (self.epoch, self.depth, self.since) = (kept.epoch.max(self.taken), kept.depth, Some(kept.epoch));
                 }
                 return self.seal();
             }
@@ -763,7 +817,12 @@ impl Machine {
                 return self.go(Step::GiveUp { shown });
             }
         }
-        self.raised = true;
+        self.fence(false)
+    }
+
+    /// Новое поколение: дальше поднимают из `E_last` — после отказа или ради короткого диска (`planned`).
+    fn fence(&mut self, planned: bool) -> Vec<Action> {
+        (self.raised, self.moving, self.leaving) = (true, planned, false);
         self.term += 1;
         // Молчал воркер старой машины. Окно остаётся открытым, пока не поднята новая.
         (self.silent, self.chain, self.stuck) = (None, 0, 0);
@@ -771,11 +830,48 @@ impl Machine {
         self.go(Step::Fence)
     }
 
+    /// Почему переезжать на чистую копию нельзя, когда счёт записей у базовой точки такой; `None` — можно (ADR-0023).
+    fn stays(&self, writes: Option<u64>) -> Option<&'static str> {
+        let Some(writes) = writes else { return Some(WRITTEN) };
+        let Some(clean) = self.clean else { return Some("чистой копии ещё нет") };
+        if clean.writes != writes {
+            return Some("на диск писали после чистой копии");
+        }
+        // Копия точки прежней машины годится, если нынешнюю подняли из точки не раньше.
+        let own = if clean.term == self.term { self.settings.relocate / 2 } else { 0 };
+        let late = clean.epoch > self.since.unwrap_or_default().saturating_add(own);
+        late.then_some("чистая копия снята поздно: цепочка у неё немногим короче")
+    }
+
+    /// Проверка чистой копии кончилась; `stays` — почему после неё не переехать.
+    fn checked(&mut self, now: Duration, stays: Option<&'static str>) -> Vec<Action> {
+        self.copying = None;
+        let stay = stays.filter(|_| std::mem::take(&mut self.leaving)).map(Action::Stay);
+        let next = if matches!(self.step, Step::Leave) { self.leave(now) } else { Vec::new() };
+        stay.into_iter().chain(next).collect()
+    }
+
+    /// Эпоха выпущена: переезд, если его время, или следующая. Пока чистую копию проверяют, новой эпохи нет: переезжают
+    /// из этой точки, и более поздней быть не должно.
+    fn leave(&mut self, now: Duration) -> Vec<Action> {
+        if self.leaving && self.copying.is_some() {
+            return self.go(Step::Leave);
+        }
+        if !std::mem::take(&mut self.leaving) {
+            return self.next_epoch(now);
+        }
+        if self.silent.is_some() {
+            let next = self.next_epoch(now);
+            return [Action::Stay("воркер машины молчит")].into_iter().chain(next).collect();
+        }
+        self.fence(true)
+    }
+
     /// Точка этой эпохи готова, и машина та же: она E_last. Первая без базовой — базовая, в окне она закрывает его.
     /// `counted` — счёт записей на диск после снимка.
     fn confirm(&mut self, epoch: u64, point: PointId, counted: Option<u64>) -> Vec<Action> {
         self.depth = self.depth.saturating_add(1);
-        (self.stuck, self.lost, self.raised) = (0, 0, false);
+        (self.stuck, self.lost, self.raised, self.moving) = (0, 0, false, false);
         // До снимка и после него счёт один: что на дисках точки, известно точно (ADR-0023).
         let known = self.writes.take().filter(|writes| self.settings.relocate > 0 && counted == Some(*writes));
         let recount = known.map(|writes| Action::Recount { point: point.clone(), writes });
@@ -785,6 +881,12 @@ impl Machine {
             self.base = None;
         }
         let mut actions = Vec::new();
+        let stands = epoch.saturating_sub(*self.since.get_or_insert(epoch.saturating_sub(1)));
+        if closing.is_some() && self.settings.relocate > 0 && stands >= self.settings.relocate {
+            let stays = self.stays(known);
+            self.leaving = stays.is_none();
+            actions.extend(stays.map(Action::Stay));
+        }
         if let Some(window) = closing {
             self.generations = if window.kind == Kind::Full { 0 } else { self.generations + 1 };
             // Удаление старой базовой уходит вместе с Release и его не ждёт: новая уже подтверждена.

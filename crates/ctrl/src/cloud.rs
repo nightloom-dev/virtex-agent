@@ -20,7 +20,7 @@ use crate::fleet::lock;
 use crate::link::Inside;
 
 pub(crate) const TERM: &str = "lazarus.term";
-const EPOCH: &str = "lazarus.epoch";
+pub(crate) const EPOCH: &str = "lazarus.epoch";
 /// На точке — загрузка из ответа на `Seal`, на защищаемой машине — та, которую защищают.
 pub(crate) const BOOT_ID: &str = "lazarus.boot_id";
 /// Метка защищаемой машины: по ней новый запуск находит, что защищать и где поднимать.

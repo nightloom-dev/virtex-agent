@@ -106,6 +106,8 @@ struct Wrapped {
     kill: Arc<Kill>,
     /// Столько следующих запущенных машин failover теряет: VMM убит.
     doomed: Arc<Mutex<Option<Losing>>>,
+    /// Следующий `Create` из точки кластер отклонит.
+    unraised: Arc<AtomicBool>,
     /// Следующее решение о failover доходит до кластера через столько.
     slow_decision: Arc<Mutex<Option<Duration>>>,
     /// Две правки меток машины начинаются разом.
@@ -126,6 +128,8 @@ struct Kill {
     after: Mutex<Option<Deed>>,
     done: Mutex<Vec<Deed>>,
     dead: AtomicBool,
+    /// Случается вместо смерти контроллера: он жив и ответ увидит.
+    blow: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Действия, что ещё идут: до кластера они дойдут и без контроллера.
     going: AtomicUsize,
 }
@@ -176,6 +180,10 @@ impl Wrapped {
                 if *kill.after.lock().unwrap() != Some(deed) {
                     return answer;
                 }
+                if let Some(blow) = kill.blow.lock().unwrap().take() {
+                    blow();
+                    return answer;
+                }
                 kill.dead.store(true, Ordering::SeqCst);
             }
         }
@@ -220,6 +228,9 @@ macro_rules! failover {
                 self.act("decide", self.real.decide(point, decision)).await
             }
             $(async fn $step(&self, $($name: $type),*) -> Result<$answer, Failure> {
+                if stringify!($step) == "raise" && self.unraised.swap(false, Ordering::SeqCst) {
+                    return Err(Failure::Refused("воркеру не до машин".into()));
+                }
                 self.act(stringify!($step), self.real.$step($($name),*)).await
             })*
         }
@@ -232,8 +243,9 @@ failover! {
     remove(machine: &str) -> bool;
     detach(machine: &str, unit: &str) -> ();
     remove_disk(disk: &str) -> ();
-    copy_disks(point: &str, term: u64, old: &BTreeMap<String, DiskId>) -> BTreeMap<String, DiskId>;
-    copy_clean(point: &str, clean: &Clean) -> ();
+    copy_disks(point: &str, term: u64, old: &BTreeMap<String, DiskId>, clean: Option<&Clean>)
+        -> BTreeMap<String, DiskId>;
+    copy_clean(point: &str, clean: &Clean) -> (u64, u64);
     drop_clean(unit: &str, but: Option<&Clean>) -> ();
     raise(point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> String;
     move_port(port: &PublicPort, machine: &str) -> ();
@@ -554,6 +566,7 @@ async fn rig(settings: Settings) -> Rig {
         agent: Arc::default(),
         kill: Arc::default(),
         doomed: Arc::default(),
+        unraised: Arc::default(),
         slow_decision: Arc::default(),
         together: Arc::default(),
         pool: Arc::default(),
@@ -2323,6 +2336,9 @@ fn windows(log: &[Event]) -> Vec<Seen> {
         if std::mem::replace(&mut at, event.at) >= event.at {
             base_due = None;
         }
+        if let Some(What::Failover(step)) = &event.what {
+            assert!(base_due.take().is_none() || !step.planned, "переезд до выпуска базовой эпохи: {step:?}");
+        }
         let raised = match &event.what {
             Some(What::Failover(step)) => (step.step() == Step::Promoted).then_some(step.epoch),
             Some(What::Alarm(_)) => promoted,
@@ -2487,6 +2503,127 @@ impl Rig {
     }
 }
 
+/// Базовые точки окон — у эпох 4, 7, 10, и первый срок переезда — у седьмой.
+fn moving() -> machine::Settings {
+    machine::Settings { relocate: 6, ..pairs(1000) }
+}
+
+impl Rig {
+    /// Вышел ли пакет; машине, что сейчас под защитой, ещё не отдан — отдаёт. Прежнюю могли сменить раньше, чем он попал в
+    /// её точку, и тогда клиент повторяет запрос; `asked` — кому отдан последний раз.
+    async fn passes(&self, hosts: &[Option<Host>; 2], packet: &str, asked: &Mutex<String>) -> bool {
+        let Unit { machine, worker, .. } = self.unit();
+        let before = asked.lock().unwrap().clone();
+        let has = |packets: Vec<String>| packets.iter().any(|known| known == packet);
+        if has(self.fake.sent(&before)) || has(self.fake.sent(&machine)) {
+            return true;
+        }
+        if before != machine
+            && !has(self.fake.written(&machine))
+            && let Ok(answer) = self.cloud.real.call(&machine, guard::STATUS, StatusRequest {}.encode_to_vec()).await
+            && self.fake.packet(&machine, packet).is_ok()
+        {
+            let StatusAnswer { boot_id, .. } = StatusAnswer::decode(answer.as_slice()).unwrap();
+            hosts[usize::from(worker != WORKERS[0])].as_ref().expect("хост").says_dirty(&machine, boot_id);
+            *asked.lock().unwrap() = machine;
+        }
+        false
+    }
+
+    /// Пакеты по одному через все переезды, пока не подтверждена эпоха `epoch`. Отдаёт самую длинную цепочку диска: слой у
+    /// подделки — 64 МиБ пула, копия делит слои с источником, и занятое в пуле — она и ещё не удалённое от прежней.
+    async fn serve(&self, hosts: &[Option<Host>; 2], epoch: u64, packets: &mut Vec<String>) -> u64 {
+        let mut longest = 0;
+        while self.unit().epoch < epoch {
+            let (packet, asked) = (format!("p{}", packets.len()), Mutex::default());
+            let passed = tokio::time::timeout(WITHIN, async {
+                while !self.passes(hosts, &packet, &asked).await {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            passed.await.unwrap_or_else(|_| panic!("{packet} не вышел: {:?}", self.unit()));
+            packets.push(packet);
+            longest = longest.max(self.client.pool().await.expect("пул").volumes[0].used.get() / (64 << 20));
+        }
+        longest
+    }
+}
+
+/// Настоящие поколения по 40 эпох и N = 80 (ADR-0023): цепочка не длиннее N и ещё поколения, от прежних машин ничего не
+/// остаётся, выпущенное цело. А снаружи видно, что это не отказ: `planned` на каждом шаге, причины по-английски (A-47).
+#[tokio::test]
+async fn disk_never_outgrows_the_term_and_one_more_generation_in_four_hundred_epochs() {
+    let (merge, ms) = (Duration::from_millis(30), Duration::from_millis(1));
+    let mut rig =
+        rig(brisk(machine::Settings { relocate: 80, merge, idle: Duration::MAX, ..Default::default() })).await;
+    rig.fake.set_delays(Delays { taken: ms, ready: ms, merge: ms, ..Delays::default() });
+    let (_, hosts, port) = served(&mut rig).await;
+    let (mut packets, mut longest) = (Vec::new(), 0);
+    for (term, epoch) in [(2, 83), (3, 166), (4, 249), (5, 332)] {
+        let old = rig.record(&rig.unit().machine).await;
+        longest = longest.max(rig.serve(&hosts, epoch + 2, &mut packets).await);
+        rig.step(term, Step::Promoted).await;
+        let new = rig.moved(&old, &port, term, epoch, WORKERS[0]).await;
+        let written = rig.fake.written(&new);
+        assert!(packets.iter().all(|packet| written.contains(packet)), "выпущенное потеряно");
+        assert!(rig.steps(term).iter().all(|step| step.planned) && !rig.fake.wrong_disk(&new));
+    }
+    longest = longest.max(rig.serve(&hosts, 400, &mut packets).await);
+    // Короче срока она быть не может: тогда мерили не её.
+    assert!((80..=120).contains(&longest), "{longest} слоёв");
+    let Unit { term, standby, counters, .. } = rig.unit();
+    assert_eq!((term, standby.as_str(), counters.expect("счётчики").failovers), (5, WORKERS[1], 0));
+    rig.past.extend(rig.fleet.journal().read(rig.at));
+    assert_eq!(rig.alarms(), []);
+    // Fencing, Restoring, Arming и Protected каждого переезда.
+    let why = |what: &What| matches!(what, What::State(change) if change.why == "planned move to a shorter disk");
+    assert_eq!(rig.past.iter().filter_map(|event| event.what.as_ref()).filter(|what| why(what)).count(), 16);
+}
+
+/// Диск меняли — машина остаётся, и причина в журнале службы есть у каждого окна, где ей было пора, и только там.
+#[tokio::test]
+async fn service_log_says_once_a_window_why_the_machine_stays() {
+    let (log, _guard) = service_log();
+    let mut rig = rig(brisk(moving())).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    rig.serve(&hosts, 5, &mut Vec::new()).await;
+    rig.fake.write_disk(&unit).expect("запись");
+    // Окна с базовыми точками 7, 10 и 13; у первого из них копию меняют на позднюю.
+    rig.serve(&hosts, 14, &mut Vec::new()).await;
+    assert_eq!(rig.unit().term, 1);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    let said = |what| text.matches(what).count();
+    assert_eq!((said(" отложен "), said("писали после чистой копии"), said("снята поздно")), (3, 1, 2), "{text}");
+}
+
+/// Кластер новую машину переезда не создал или она не запускается: её поднимает на резервном обычный failover из той же
+/// точки, и от неудачи ничего не остаётся.
+#[tokio::test]
+async fn move_that_does_not_raise_the_machine_ends_on_the_standby() {
+    for refused in [true, false] {
+        let mut rig = rig(Settings { start_within: Duration::from_millis(300), ..brisk(moving()) }).await;
+        let (_, hosts, port) = served(&mut rig).await;
+        let old = rig.record(&rig.unit().machine).await;
+        rig.cloud.unraised.store(refused, Ordering::SeqCst);
+        rig.fake.set_delays(Delays { start: if refused { Duration::ZERO } else { HOUR }, ..Delays::default() });
+        let mut packets = Vec::new();
+        rig.serve(&hosts, 7, &mut packets).await;
+        rig.step(3, Step::Verdict).await;
+        rig.fake.set_delays(Delays::default());
+        rig.step(3, Step::Promoted).await;
+        rig.serve(&hosts, 9, &mut packets).await;
+        let new = rig.moved(&old, &port, 3, 7, WORKERS[1]).await;
+        assert!(rig.steps(2).iter().all(|step| step.planned && step.step() < Step::Running), "{refused}");
+        assert!(rig.steps(3).iter().all(|step| !step.planned), "{refused}");
+        let written = rig.fake.written(&new);
+        assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&new), "{refused}");
+        assert_eq!(rig.unit().counters.expect("счётчики").failovers, 1);
+        let Everything { machines, disks, .. } = rig.cloud.real.everything().await.expect("кластер");
+        // Машина и стоянка; диски их и чистая копия.
+        assert_eq!((machines.len(), disks.iter().filter(|disk| !disk.frozen).count()), (2, 3), "{refused}");
+    }
+}
+
 /// Диск не меняли — копия прежняя, и через failover, и через рестарт; запись её меняет, конец защиты удаляет.
 #[tokio::test]
 async fn clean_copy_is_replaced_after_a_write_and_goes_with_the_protection() {
@@ -2529,12 +2666,15 @@ async fn write_inside_the_window_leaves_the_previous_copy_until_the_next_window(
     let (mut rig, machine, host) = brisk_guarded(machine::Settings { merge: Duration::from_secs(1), ..copied() }).await;
     rig.copied_window(&host).await;
     let first = rig.clean_with(0).await;
+    // Первая базовая точка и точка окна.
+    rig.quiet().await;
+    assert_eq!(rig.done("copy_clean"), 2);
     window_of_two(&mut rig, &host, &machine).await;
     rig.points_settle(&machine, 1).await;
     rig.fake.write_disk(&machine).expect("запись");
     assert!(rig.epoch(&machine).await.base);
     rig.quiet().await;
-    assert_eq!((rig.clean().await, rig.done("copy_clean")), (vec![(first, 0)], 1));
+    assert_eq!((rig.clean().await, rig.done("copy_clean")), (vec![(first, 0)], 2));
     rig.copied_window(&host).await;
     rig.clean_with(1).await;
 }
@@ -4395,6 +4535,14 @@ async fn detached_machine_outlives_its_protection_and_is_not_taken_for_one() {
     case.rig.buried(0, &case.old).await;
 }
 
+/// Беда вместо смерти контроллера: умирает VMM машины, её воркер или она пишет на диск.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blow {
+    Vmm,
+    Worker,
+    Write,
+}
+
 /// Случай перебора: что идёт, когда контроллер убивают.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Killed {
@@ -4410,6 +4558,8 @@ enum Killed {
     Epochs,
     /// Эпохи и два окна, между ними запись на диск: чистую копию делают и меняют.
     Copies,
+    /// Эпохи, окна и плановый переезд.
+    Moved(Option<Blow>),
     /// Эпохи и полное окно.
     Full,
     /// Эпохи и окно поколения, а пока контроллера нет, гибнет и машина.
@@ -4437,7 +4587,7 @@ struct Restarted {
 
 impl Restarted {
     /// Каждый следующий запуск убивают после своего действия из `kills`. Отдаёт сделанное первым и сколько запусков убито:
-    /// дело могло кончиться раньше.
+    /// дело могло кончиться раньше. У [`Blow`] — случилась ли она.
     async fn case(how: Killed, kills: Vec<Deed>) -> (Vec<Deed>, usize) {
         let full = matches!(how, Killed::Full | Killed::Rebooted | Killed::Emptied);
         let mut settings = brisk(pairs(if full { 1 } else { 1000 }));
@@ -4450,6 +4600,12 @@ impl Restarted {
         }
         if how == Killed::Copies {
             settings.machine.relocate = 80;
+        }
+        if let Killed::Moved(blow) = how {
+            settings.machine.relocate = moving().relocate;
+            // Запуска на мёртвом воркере переезд не ждёт.
+            settings.start_within = if blow == Some(Blow::Worker) { HOUR } else { settings.start_within };
+            settings.arm_within = if blow.is_some() { Duration::from_secs(5) } else { settings.arm_within };
         }
         if how == Killed::Stranded {
             let Settings { door, .. } = hasty();
@@ -4464,14 +4620,32 @@ impl Restarted {
         tokio::time::timeout(LOADED, armed).await.expect("первая защита");
         rig.state(&unit, State::Protected).await;
         rig.epoch(&unit).await;
+        // Первая базовая точка: её копия идёт рядом с эпохами, и счёт действий от этого менялся бы.
+        while settings.machine.relocate > 0 && rig.done("drop_clean") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let old = rig.record(&unit).await;
         let mut case = Self { how, settings, rig, unit, hosts, port, old, packets: 0 };
         case.prepare().await;
         let mut kills = kills.into_iter();
         case.rig.cloud.kill.arm(kills.next());
+        if let Killed::Moved(Some(blow)) = how {
+            let (fake, journal) = (case.rig.fake.clone(), case.rig.fleet.journal().clone());
+            *case.rig.cloud.kill.blow.lock().unwrap() = Some(Box::new(move || {
+                let machine = &journal.units("")[0].machine;
+                // Посреди переезда машины нет вовсе: беде случиться не с кем.
+                match blow {
+                    Blow::Vmm => drop(fake.kill_vmm(machine)),
+                    Blow::Worker => fake.kill_worker(WORKERS[0]),
+                    Blow::Write => drop(fake.write_disk(machine)),
+                }
+            }));
+        }
         case.run().await;
         let (done, mut killed) = case.rig.cloud.kill.spare();
-        let mut times = 0;
+        // Беда случилась, если её больше нет.
+        let blown = case.rig.cloud.kill.blow.lock().unwrap().take().is_none();
+        let mut times = usize::from(matches!(how, Killed::Moved(Some(_))) && blown);
         while killed {
             times += 1;
             let next = kills.next();
@@ -4495,7 +4669,8 @@ impl Restarted {
     }
 
     fn epochs(&self) -> bool {
-        matches!(self.how, Killed::Epochs | Killed::Copies | Killed::Full | Killed::Machine | Killed::Rebooted)
+        use Killed::{Copies, Epochs, Full, Machine, Moved, Rebooted};
+        matches!(self.how, Epochs | Copies | Moved(_) | Full | Machine | Rebooted)
     }
 
     async fn prepare(&mut self) {
@@ -4518,6 +4693,12 @@ impl Restarted {
             self.settles().await;
             return;
         }
+        if matches!(self.how, Killed::Moved(_)) {
+            // Остались — ещё одно окно. Беда бывает и на уборке: жива ли машина, скажет следующий пакет.
+            while self.sends().await && self.rig.unit().term == 1 && self.rig.unit().epoch < 11 {}
+            let _ = self.settles().await && self.sends().await && self.settles().await;
+            return;
+        }
         while self.sends().await && closed_windows(&self.rig.unit()) == 0 {}
         if self.how == Killed::Copies && !self.killed() {
             self.rig.fake.write_disk(&self.unit).expect("запись");
@@ -4527,12 +4708,11 @@ impl Restarted {
 
     /// Машина отдаёт пакет; `false` — контроллера убили раньше, чем он вышел.
     async fn sends(&mut self) -> bool {
-        let Unit { machine, worker, .. } = self.rig.unit();
-        let packet = format!("p{}", self.packets);
+        let (packet, asked) = (format!("p{}", self.packets), Mutex::default());
         self.packets += 1;
-        let host = self.hosts[usize::from(worker != WORKERS[0])].as_ref().expect("хост");
-        self.rig.dirty(host, &machine, &packet).await;
-        self.waits("пакет вышел", || async { self.rig.fake.sent(&machine).contains(&packet) }).await
+        // Первый раз — до вопроса, жив ли контроллер: иначе номер занят, а пакета у машины нет.
+        let sent = self.rig.passes(&self.hosts, &packet, &asked).await;
+        sent || self.waits("пакет вышел", || self.rig.passes(&self.hosts, &packet, &asked)).await
     }
 
     /// Ждёт, пока не станет так; `false` — контроллера убили раньше.
@@ -4645,6 +4825,10 @@ impl Restarted {
         assert_eq!(self.rig.fake.reach(&self.port), Some(Reach::Machine(unit.machine.clone())));
         assert!(!self.rig.fake.reached(&self.port).contains(&Reach::Refused), "порт был без цели");
 
+        if matches!(self.how, Killed::Moved(_)) {
+            // Ещё один переезд посреди проверки сменил бы машину.
+            self.rig.fake.write_disk(&unit.machine).expect("запись");
+        }
         // Защита не только названа: пакеты выходят и дальше.
         assert!(self.sends().await && self.sends().await);
         assert!(self.settles().await);
@@ -4676,6 +4860,9 @@ impl Restarted {
         for event in &self.rig.past {
             if let Some(What::Failover(step)) = &event.what {
                 assert!(told.insert((event.run.clone(), step.term, step.step)), "дважды {step:?}: {:?}", self.rig.past);
+                assert!(!self.rig.fake.wrong_disk(&step.machine), "чужое содержимое: {step:?}");
+                let kept = self.rig.fake.sent(&step.machine).iter().all(|packet| written.contains(packet));
+                assert!(kept || !matches!(self.how, Killed::Moved(_)), "выпущенное потеряно: {step:?}, {written:?}");
             }
         }
     }
@@ -4710,6 +4897,23 @@ async fn all(how: Killed, cases: Vec<Vec<Deed>>) -> Vec<(Vec<Deed>, usize)> {
         }
         let Some(case) = running.join_next().await else { return ended };
         ended.push(case.expect("случай"));
+    }
+}
+
+/// Контроллер, VMM и воркер гибнут после каждого действия от базовой эпохи, из которой переезжают, до конца уборки, а пишет
+/// машина после любого с самого начала. Что выпущенное цело, а содержимое — своей точки, проверяет сам случай.
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_move_survives_any_death_and_any_write_after_any_of_its_steps() {
+    let (deeds, _) = Restarted::case(Killed::Moved(None), Vec::new()).await;
+    let decided = deeds.iter().position(|(step, _)| step == "decide").expect("переезд был");
+    let sealed = deeds[..decided].iter().rposition(|(step, _)| step == "Seal").expect("базовая эпоха");
+    for (blow, from) in
+        [(None, sealed), (Some(Blow::Vmm), sealed), (Some(Blow::Worker), sealed), (Some(Blow::Write), 0)]
+    {
+        let cases = tried(&deeds).into_iter().filter(|n| *n >= from).map(|n| vec![deeds[n].clone()]).collect();
+        let hit = all(Killed::Moved(blow), cases).await.into_iter().filter(|(_, times)| *times > 0);
+        let hit: BTreeSet<_> = hit.map(|(mut kills, _)| kills.remove(0).0).collect();
+        assert!(EPOCH.iter().chain(&FAILOVER).all(|step| hit.contains(*step)), "{blow:?}: {hit:?}");
     }
 }
 
