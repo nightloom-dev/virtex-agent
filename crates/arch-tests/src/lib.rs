@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
     use std::process::Command;
 
     const CONTRACTS: &str = "contracts";
@@ -12,6 +13,10 @@ mod tests {
     /// Подделка virtax: только в [dev-dependencies] этих модулей (ADR-0015).
     const FAKE: &str = "lazarus-fake-virtax";
     const FAKE_USERS: [&str; 2] = ["lazarus-ctrl", "lazarus-host"];
+    /// Кто говорит с virtax и кто — с его Control API (ADR-0025).
+    const VIRTAX_USERS: [&str; 3] = ["lazarus-ctrl", "lazarus-host", FAKE];
+    const CONTROL_API: &str = "virtax-control-api";
+    const CONTROL_API_USERS: [&str; 2] = ["lazarus-ctrl", FAKE];
 
     const BUILT: &str = "normal,build";
     const DEV: &str = "dev";
@@ -26,6 +31,8 @@ mod tests {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
             .args(["tree", "--workspace", "--manifest-path", &manifest, "--depth", "1", "--prefix", "depth"])
+            // Без него крейт, уже показанный как чья-то зависимость, идёт корнем без своих зависимостей.
+            .arg("--no-dedupe")
             .args(["--edges", edges, "--target", "all", "--format", "{p}"])
             .output()
             .expect("cargo tree");
@@ -95,6 +102,120 @@ mod tests {
         for (m, d) in [("lazarus-cli", FAKE), ("lazarus-ctrl", "lazarus-host"), (FAKE, "lazarus-ctrl")] {
             assert_eq!(module_edges(&edge(m, d), fake_in_tests), [format!("{m} -> {d}")]);
         }
+    }
+
+    /// Рёбра к крейтам virtax от тех, кому они не положены.
+    fn virtax_edges(g: &Graph) -> Vec<String> {
+        let allowed = |m: &str, d: &str| match d == CONTROL_API {
+            true => CONTROL_API_USERS.contains(&m),
+            false => VIRTAX_USERS.contains(&m),
+        };
+        g.iter()
+            .flat_map(|(m, deps)| deps.iter().map(move |d| (m, d)))
+            .filter(|(m, d)| d.starts_with("virtax") && !allowed(m, d))
+            .map(|(m, d)| format!("{m} -> {d}"))
+            .collect()
+    }
+
+    #[test]
+    fn only_ctrl_speaks_to_the_control_api() {
+        for edges in [BUILT, DEV] {
+            let bad = virtax_edges(&graph(edges));
+            assert!(bad.is_empty(), "крейт virtax там, где с virtax не говорят: {bad:?}");
+        }
+        // Само правило, и то, что граф видит крейты virtax вообще.
+        assert!(graph(BUILT)["lazarus-ctrl"].contains(CONTROL_API));
+        let edge = |m: &str, d: &str| Graph::from([(m.to_string(), BTreeSet::from([d.to_string()]))]);
+        assert!(virtax_edges(&edge("lazarus-host", "virtax")).is_empty());
+        for (m, d) in [("lazarus-host", CONTROL_API), ("lazarus-cli", "virtax"), (CONTRACTS, "virtax-cluster-proto")] {
+            assert_eq!(virtax_edges(&edge(m, d)), [format!("{m} -> {d}")]);
+        }
+    }
+
+    /// Файлы под этими путями от корня репозитория: путь и текст без строк-комментариев. Чего нет — ошибка: ищем не там.
+    fn sources(paths: &[&str]) -> Vec<(String, String)> {
+        let here = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR: запускать через cargo test");
+        let mut paths: Vec<PathBuf> = paths.iter().map(|path| format!("{here}/../../{path}").into()).collect();
+        let mut files = Vec::new();
+        while let Some(path) = paths.pop() {
+            let name = path.display().to_string();
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+                paths.extend(entries.map(|entry| entry.expect("запись каталога").path()));
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+                files.push((name, code(&String::from_utf8_lossy(&bytes))));
+            }
+        }
+        files
+    }
+
+    fn code(text: &str) -> String {
+        let comment = |l: &&str| l.trim_start().starts_with("//") || l.trim_start().starts_with('#');
+        text.lines().filter(|l| !comment(l)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Что берут из крейта `virtax`: имена после `virtax::`, в том числе списком. Сам крейт под другим именем — «virtax».
+    fn taken_from_virtax(code: &str) -> Vec<&str> {
+        let part_of_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        let mut taken = Vec::new();
+        for (at, word) in code.match_indices("virtax") {
+            let after = &code[at + word.len()..];
+            // «virtax.cluster.…» — полное имя сообщения, а не крейт.
+            if code[..at].ends_with(part_of_name) || after.starts_with(part_of_name) || after.starts_with('.') {
+                continue;
+            }
+            match after.strip_prefix("::") {
+                None => taken.push(word),
+                Some(list) if list.starts_with('{') => {
+                    let list = list[1..].split_once('}').map_or(list, |(inside, _)| inside);
+                    taken.extend(list.split(',').map(str::trim).filter(|name| !name.is_empty()));
+                }
+                Some(path) => taken.push(path.split(|c| !part_of_name(c)).next().unwrap_or_default()),
+            }
+        }
+        taken
+    }
+
+    /// `virtax::Client` — это Control API, а с ним говорит только ctrl (ADR-0007): в host можно лишь ошибки.
+    #[test]
+    fn host_takes_only_errors_from_virtax() {
+        let foreign = |code: &str| {
+            let names = taken_from_virtax(code).into_iter().filter(|name| !["Error", "Missing"].contains(name));
+            names.map(String::from).collect::<Vec<_>>()
+        };
+        for (file, code) in sources(&["crates/host/src"]) {
+            assert_eq!(foreign(&code), [""; 0], "{file}: host берёт из virtax лишнее");
+        }
+        for text in ["use virtax::{Error, Missing};", "use virtax_cluster_proto::X;", "virtax::Error::from(e)"] {
+            assert_eq!(foreign(text), [""; 0], "{text}");
+        }
+        for (text, name) in [
+            ("use virtax::Client;", "Client"),
+            ("use virtax::{Api, Error};", "Api"),
+            ("use virtax::{\n    Error,\n    Client,\n};", "Client"),
+            ("let c = virtax::Client::new();", "Client"),
+            ("use virtax::*;", ""),
+            ("use virtax::{self as v};", "self as v"),
+            ("use virtax as v;", "virtax"),
+        ] {
+            assert_eq!(foreign(text), [name], "{text}");
+        }
+    }
+
+    /// Вывод не пускают мимо очереди и не открывают после смерти агента (ADR-0004).
+    #[test]
+    fn output_never_bypasses_the_queue() {
+        let open = |code: &str| {
+            let words = |l: &&str| ["bypass", "fail_open"].iter().any(|word| l.to_lowercase().contains(word));
+            code.lines().filter(words).map(String::from).collect::<Vec<_>>()
+        };
+        for (file, code) in sources(&["crates/guest", "deploy", "justfile"]) {
+            assert_eq!(open(&code), [""; 0], "{file}: вывод идёт мимо очереди");
+        }
+        let rule = "iptables -A POSTROUTING -j NFQUEUE --queue-num 7 --queue-bypass";
+        let text = format!("// {rule}\n  # {rule}\n  {rule}\nflags = NFQA_CFG_F_FAIL_OPEN;");
+        assert_eq!(open(&code(&text)).len(), 2);
     }
 
     #[test]

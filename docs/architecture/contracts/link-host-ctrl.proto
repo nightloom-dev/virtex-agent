@@ -2,8 +2,9 @@
 // (ADR-0007). Исходник — SPEC §3.6, дополнен ADR-0013; правда здесь, меняется только через ADR. Код — crates/contracts.
 //
 // Хост передаёт вызовы агенту: CtrlSaid{call, machine, method, request} → Hosted.Call → Answered{call, …}. method — полный путь,
-// /lazarus.v1.Guard/Seal; request и answer — сообщения из guard-guest-host-ctrl.proto. Вызовы идут одновременно, ответы — в любом
-// порядке. OutputDirty хост шлёт только о машине, которую ему назвал WhoIs. Три пропущенных heartbeat подряд — SUSPECT.
+// /lazarus.v1.Guard/Seal; request и answer — сообщения из guard-guest-host-ctrl.proto. Вызовы одной машины идут по очереди,
+// разных — одновременно; ответы — в любом порядке. OutputDirty хост шлёт только о машине, которую ему назвал WhoIs. Три
+// пропущенных heartbeat подряд — SUSPECT.
 // Чей это поток, контроллер решает по адресу, с которого пришло соединение; Heartbeat.worker — только для журнала.
 
 syntax = "proto3";

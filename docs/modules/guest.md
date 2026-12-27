@@ -2,7 +2,7 @@
 
 - Пути: `crates/guest/`
 - Контракты: `guard-guest-host-ctrl.proto`, `door-guest-host.proto`, `virtax-init-guest.proto`
-- Связанные ADR: ADR-0004, ADR-0012, ADR-0013, ADR-0016, ADR-0018, ADR-0020
+- Связанные ADR: ADR-0004, ADR-0012, ADR-0013, ADR-0016, ADR-0018, ADR-0020, ADR-0023
 
 ## Назначение
 
