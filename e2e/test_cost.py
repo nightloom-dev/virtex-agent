@@ -12,7 +12,7 @@ import unittest
 import series as s
 import test_scripts as stands
 from test_verdict import SECOND, Run
-from verdict import Broken
+from verdict import STEPS, Broken
 
 HEADER = {
     "date": ["2026-12-28T120000Z"],
@@ -47,6 +47,17 @@ def soak_report(**odd):
         "notes": [],
         **odd,
     }
+
+
+def moved(*breaks, planned=True):
+    """Журнал с двумя переездами, по 0,6 с от приговора до выпуска; breaks — что испортить в событиях второго."""
+    run = Run().protect().epochs(80).failover().epochs(80).failover()
+    steps = [e["failover"] for e in run.log if "failover" in e]
+    for step in steps:
+        step["planned"] = planned
+    for spoil in breaks:
+        spoil(run.log, steps[len(STEPS) :])
+    return run.log
 
 
 def curve_report():
@@ -103,6 +114,33 @@ class Ac13(Judged):
 
     def test_run_without_protection(self):
         self.assertRaises(Broken, s.soak, soak_report(header={**HEADER, "protected": False}), 60)
+
+    def test_planned_moves(self):
+        """Переезд раз в 80 эпох: в пуле остаются они и ещё поколение, а число переездов и их паузы — в отчёте."""
+        growth = {"pool": {"growth": 120 * SEGMENT}}
+        r = s.soak(soak_report(**growth), 60, 80, moved())
+        self.red(r)
+        self.assertIn("плановых переездов: 2", r.lines)
+        self.assertIn("паузы переезда, с: 0.6 0.6; самая долгая 0.6", r.lines)
+        self.red(s.soak(soak_report(**growth), 60), "выросло на 7680 МиБ, а поколение — 2560")
+        growth["pool"]["growth"] += 1
+        self.red(s.soak(soak_report(**growth), 60, 80, moved()), "а 80 эпох до переезда и поколение — 7680")
+
+    def test_moves_that_did_not_work(self):
+        def unfinished(log, steps):
+            log[:] = [e for e in log if e.get("failover") is not steps[-1]]
+
+        def resumed(_, steps):
+            """Новый запуск контроллера доводит переезд уже без пометки: он всё равно плановый."""
+            for step in steps[2:]:
+                step["planned"] = False
+
+        never = "плановый переезд включён, а машина ни разу не переехала"
+        self.red(s.soak(soak_report(), 60, 80, moved(planned=False)), never)
+        self.red(s.soak(soak_report(), 60, 80, moved(unfinished)), "переезд, term 3: нет шагов: PROMOTED")
+        r = s.soak(soak_report(), 60, 80, moved(resumed))
+        self.red(r)
+        self.assertIn("плановых переездов: 2", r.lines)
 
 
 class Ac14(Judged):
@@ -172,6 +210,8 @@ class Stand(stands.Stand):
         "jumps": False,  # посреди нагрузки был failover
         "vague": False,  # lazarus-bench не разобрал папку
         "slow": 0,  # столько секунд клиенты только подключаются
+        "relocates": "",  # LAZARUS_RELOCATE_EPOCHS контроллера
+        "rooted": False,  # машина пишет на диск, и переезда нет
     }
 
     def __init__(self, **odd):
@@ -181,6 +221,7 @@ class Stand(stands.Stand):
         self.since = self.took = 0  # начало нагрузки, мкс; сколько она шла, с
         self.windows_set, self.gaps, self.order = [], None, []
         self.unsaid = None  # с чем зовут нагрузку, у которой ещё нет ни одной записи
+        self.moves = self.kept = 0  # сколько было плановых переездов и сколько окон до последнего из них
 
     def sleep(self, us):
         # Опросы раз в секунду часов стенда не двигают: сколько их, зависит от того, как скоро поднялась заглушка нагрузки.
@@ -190,9 +231,21 @@ class Stand(stands.Stand):
             super().sleep(us)
         else:
             self.run.now += us
+        if self.loaded and self.relocates and not self.rooted and self.epochs() > int(self.relocates) * (self.moves + 1):
+            self.relocate()
         if self.unsaid and self.run.now >= self.since + self.slow * SECOND:
             args, self.unsaid = self.unsaid, None
             super().record(args)
+
+    def relocate(self):
+        """Плановый переезд: машина под новым id на том же воркере и на коротком диске, место в пуле вернулось."""
+        self.moves, self.kept = self.moves + 1, self.closed()
+        self.run.failover()
+        for e in self.run.log[-len(STEPS) :]:
+            e["failover"]["planned"] = True
+        self.count["machine"] += 1
+        old, self.machine = self.machine, f"mch_{self.count['machine']}"
+        self.live[self.machine] = self.live.pop(old)
 
     def record(self, args):
         if not self.slow:
@@ -214,12 +267,12 @@ class Stand(stands.Stand):
         closed = [e["time_us"] for e in self.run.log if "window_closed" in e]
         spent = sum(closed) - sum(opened[: len(closed)])
         refused = self.refuses * (self.epochs() > 1)
-        failed = {"captures_refused": refused, "points_failed": 0, "failovers": self.run.term - 1}
+        failed = {"captures_refused": refused, "points_failed": 0, "failovers": self.run.term - 1 - self.moves}
         return {"epochs": self.epochs(), "windows": len(closed), "window_us": self.heavy * spent, **failed}
 
     def used(self):
         """Занято в пуле: по сегменту на каждую эпоху поколения и то, чего не вернули окна."""
-        return SEGMENT * (self.run.last - self.run.base + 1 + self.grows * self.closed())
+        return SEGMENT * (self.run.last - self.run.base + 1 + self.grows * (self.closed() - self.kept))
 
     def fault(self, call, what, *args):
         if what == "now":
@@ -239,7 +292,7 @@ class Stand(stands.Stand):
 
     def ssh(self, call, args, line):
         if "/etc/lazarus/ctrl.env" in line and stands.host(args) == "u@control":
-            call.out(self.width)
+            call.out(self.relocates if "LAZARUS_RELOCATE_EPOCHS" in line else self.width)
         elif "ss -tinH dst pool.invalid:4420" in line and stands.host(args) == "u@worker1":
             half = self.epochs() * 3 << 20  # по 6 МиБ за эпоху в двух соединениях
             sent = f"ESTAB 0 0 a b\n\t cubic bytes_acked:{half} segs_out:9"
@@ -361,7 +414,8 @@ class Scripts(stands.Play):
     def play(self, script, stand, **env):
         """Ещё и виды файлов, которые остались в results/ рядом с .md."""
         known = {"LAZARUS_NVME_PATH": "pool.invalid:4420", "LAZARUS_CTRL_BIN": "x", "LAZARUS_CONTROL_AT": "c.invalid"}
-        code, out = super().play(script, stand, **{**known, "AC13_MINUTES": "2", **env})
+        known |= {"LAZARUS_DEMO_IMAGE": "registry.invalid/lazarus-demo:t", "AC13_MINUTES": "2"}
+        code, out = super().play(script, stand, **{**known, **env})
         beside = sorted((self.home / "results").iterdir()) if (self.home / "results").exists() else []
         for file in beside:
             file.unlink()
@@ -403,6 +457,17 @@ class Scripts(stands.Play):
         }.items():
             with self.subTest(why):
                 self.red("ac-13.sh", f"НАРУШЕНИЕ: {why}", **odd)
+
+    def test_ac13_moves(self):
+        """Каждое окно оставляет в пуле всё поколение, и место возвращает только плановый переезд."""
+        stand = Stand(grows=40, relocates="80")
+        code, out, _ = self.play("ac-13.sh", stand)
+        self.assertEqual(code, 0, out)
+        self.assertGreater(stand.moves, 2)
+        self.assertIn(f"плановых переездов: {stand.moves}", out)
+        self.red("ac-13.sh", "НАРУШЕНИЕ: занятое в пуле выросло на", grows=40)
+        self.red("ac-13.sh", "а машина ни разу не переехала", relocates="80", rooted=True)
+        self.red("ac-13.sh", "в ctrl.env не число: LAZARUS_RELOCATE_EPOCHS='x'", beside=(), relocates="x")
 
     def test_ac13_silent_controller(self):
         """Контроллер не отвечал три выборки под нагрузкой и две после: журнал в папке целый — это проверяет стенд."""

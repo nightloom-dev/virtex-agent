@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from verdict import Broken, Report
+from verdict import Broken, Report, failovers
 
 APART = ("reboot-fast", "vmm")  # после них соединения рвутся законно, критерий их не считает (A-25)
 DEATH = ("reboot", "cut")  # воркер умер или пропал и раньше dead_after не вернулся
@@ -21,7 +21,8 @@ LOADS = ("redis", "pg", "ssh")
 STAGES = ("обнаружение", "fencing", "диски", "старт", "выпуск", "первый ответ после PROMOTED", "всего")
 SLACK = {"none": 3, "google": 5}  # с сверх dead_after: железо и GCP, как их называет systemd-detect-virt
 SHARE = 0.9  # времени под гарантией
-GENERATION = 40 * 64 << 20  # байт: на столько занятое в пуле законно ходит вверх и вниз внутри поколения (ADR-0005)
+LAYER = 64 << 20  # байт: столько virtax числит в пуле за слоем диска, то есть за эпохой (A-37)
+GENERATION = 40  # эпох: внутри поколения занятое в пуле законно ходит вверх и вниз (ADR-0005)
 WINDOWS = (20, 50, 100, 250)  # мс
 
 
@@ -163,8 +164,22 @@ def intact(report, r):
     r.need(not report["unread"], f"не прочитано ключей: {report['unread']} — потери в них не видны")
 
 
-def soak(report, minutes):
-    """AC-13: столько минут под нагрузкой без отказа Capture, и почти всё это время — под гарантией."""
+def moves(log, r):
+    """Плановые переезды (ADR-0023) по журналу контроллера: каждый доведён до конца, и пауза каждого — числом."""
+    planned = {s["term"] for e in log if (s := e.get("failover")) and s.get("planned")}
+    done = [f for f in failovers(log) if f.term in planned]
+    r.say("плановых переездов", len(done))
+    r.need(done, "плановый переезд включён, а машина ни разу не переехала")
+    for f in done:
+        r.need(not f.why, f"переезд, term {f.term}: {f.why}")
+    took = [(f.at["PROMOTED"] - f.at["VERDICT"]) / 1e6 for f in done if not f.why]
+    if took:
+        r.say("паузы переезда, с", f"{' '.join(f'{t:.1f}' for t in took)}; самая долгая {max(took):.1f}")
+
+
+def soak(report, minutes, relocate=0, log=()):
+    """AC-13: столько минут под нагрузкой без отказа Capture, и почти всё это время — под гарантией. Включён плановый
+    переезд — ещё и его последствия: relocate — раз в столько эпох, log — журнал контроллера."""
     r = Report()
     protected(report)
     head(report, r)
@@ -190,8 +205,11 @@ def soak(report, minutes):
     r.need(share >= SHARE, f"доля защищённого времени {share:.3f}, а нужно {SHARE}")
     growth = report["pool"]["growth"]
     r.say("прирост занятого в пуле, МиБ", growth >> 20)
-    most = GENERATION >> 20
-    r.need(growth <= GENERATION, f"занятое в пуле выросло на {growth >> 20} МиБ, а поколение — {most}; A-37")
+    most = (relocate + GENERATION) * LAYER
+    what = f"{relocate} эпох до переезда и поколение" if relocate else "поколение"
+    r.need(growth <= most, f"занятое в пуле выросло на {growth >> 20} МиБ, а {what} — {most >> 20}; A-37")
+    if relocate:
+        moves(log, r)
     intact(report, r)
     return r
 
@@ -229,7 +247,11 @@ def main(argv):
     a7.add_argument("control", help="отчёт контрольного прогона, JSON")
     a7.add_argument("--failures", type=int, default=50, help="сколько отказов нужно")
     a7.add_argument("--each", type=int, default=10, help="сколько из них каждого вида")
-    sub.choices["AC-13"].add_argument("--minutes", type=float, default=60, help="сколько должна идти нагрузка")
+    a13 = sub.choices["AC-13"]
+    a13.add_argument("--minutes", type=float, default=60, help="сколько должна идти нагрузка")
+    a13.add_argument("--relocate", type=int, default=0, help="LAZARUS_RELOCATE_EPOCHS контроллера, 0 — выключен")
+    a13.add_argument("--events", help="журнал контроллера, строки JSON; нужен, если переезд включён")
+    a13.add_argument("--unit", help="чьи события в нём судить")
     a = p.parse_args(argv)
 
     def read(path):
@@ -240,7 +262,11 @@ def main(argv):
         if a.what == "AC-7":
             r = losses(read(a.report), read(a.control), a.failures, a.each)
         elif a.what == "AC-13":
-            r = soak(read(a.report), a.minutes)
+            log = []
+            if a.relocate:
+                with open(a.events, encoding="utf-8") as f:
+                    log = [e for line in f if (e := json.loads(line))["unit"] == a.unit]
+            r = soak(read(a.report), a.minutes, a.relocate, log)
         else:
             r = {"AC-8": links, "AC-10": recovery, "AC-14": curve}[a.what](read(a.report))
     except OSError as why:  # вердикт ложится в публичный results/: путь на машине оператора туда не пишем

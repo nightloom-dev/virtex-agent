@@ -57,7 +57,15 @@ fast = true
 # Скрипты стенда и e2e запускают руками, поэтому ошибку в них ловим здесь. Чистая ветка без скриптов — зелёная.
 [[step]]
 name = "shell"
-run = "files=$(git ls-files 'deploy/*.sh' 'e2e/*.sh'); [ -n \"$files\" ] || exit 0; if command -v shellcheck >/dev/null; then shellcheck -x $files; else echo 'longhaul:skip shellcheck не установлен'; fi"
+run = '''
+files=$(git ls-files 'deploy/*.sh' 'e2e/*.sh')
+[ -n "$files" ] || exit 0
+command -v shellcheck >/dev/null || { echo 'longhaul:skip shellcheck не установлен'; exit 0; }
+# Больше минуты на прогон, а меняются скрипты редко: зелёный ответ помним по содержимому всех файлов и версии shellcheck.
+key=$({ shellcheck --version; sha256sum $files; } | sha256sum | cut -c1-40)
+seen=$(git rev-parse --git-common-dir)/longhaul/shellcheck-$key
+[ -e "$seen" ] || { printf '%s\n' $files | xargs -P 4 -n 4 shellcheck -x && touch "$seen"; }
+'''
 fast = true
 
 # Вердикты приёмки судят живые прогоны, поэтому сами проверены на целых и сломанных данных.

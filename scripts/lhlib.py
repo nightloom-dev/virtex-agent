@@ -33,7 +33,8 @@ WORKER_PROTECTED = [
     "docs/architecture/contracts/", "MODULES", "CLAUDE.md", ".github/", ".claude/", ".longhaul/",
 ]
 HUMAN_ONLY = ["docs/spec/SPEC.md", "docs/spec/sources/"]  # agents never edit these, on any branch except human/*
-WORKER_BRANCH = re.compile(r"^(?!lead/|human/|claude/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]+-[a-z0-9]{3,}(?:\.\d+)*)$")
+# <module>/<bd-id>, or the same after a forced rebase: <module>/<bd-id>-r2.
+WORKER_BRANCH = re.compile(r"^(?!lead/|human/|claude/)([\w.-]+)/([\w-]+?-[a-z0-9]{3,}(?:\.\d+)*)(?:-r\d+)?$", re.A)
 ACTIVE = ("in_progress", "review", "approved", "merging")
 CUSTOM_STATUS = "review:wip,approved:wip,merging:wip"
 

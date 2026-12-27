@@ -20,6 +20,7 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | The controller moves a machine to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed. In one run a machine went through five worker reboots in a row with no manual step: every acknowledged Redis write was there, and all Redis and SSH connections stayed open. A worker that was cut off for nine minutes sent nothing from the old machine after it came back | the same emulated cluster, with our agent | recovery time. In another run a failure fell into a full compaction, and the machine was lost ([limits](#limits)) |
 | Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. The longest run went through 17 generations in a row, one of them with a full compaction, and virtax refused no capture | the same emulated cluster | how long a window lasts and what share of time is protected. In an earlier run the emulator crashed the worker's kernel (a data race in QEMU itself); the machine came back from the base point of that window, as designed |
 | Smaller failures: the host service crashes, both workers lose the pool, the controller is killed in the middle of a failover, the standby worker is cut off. In each run the acknowledged writes and the connections survived, and the dead standby raised an alarm | the same emulated cluster | any timing |
+| Failures that virtax does not call a dead worker: `kill -9` of the VMM, a reboot faster than `dead_after`, a power loss in the middle of a capture. Each time the machine came back from its last ready point and the acknowledged writes were there; after the fast reboot two of four client connections were reset ([limits](#limits)) | the same emulated cluster, a run or two of each | how often connections are reset |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -185,6 +186,10 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **`oci` machines only.** `efi` machines have no guest services.
 - **A worker that reboots quickly** starts its machines cold from their disks before anyone calls it dead. The data is
   restored from the last point, but connections may break.
+- **A worker that loses power in the middle of a capture and comes back quickly** leaves the old machine listed as
+  `running` for good: virtax neither starts it nor lets it be removed. Lazarus notices, takes its network away and starts
+  the machine on the other worker. The old entry stays, with an alarm, until someone puts one disk layer back by hand;
+  the steps are in `deploy/README.md`. Seen and cured once, in the emulated cluster.
 - **The wall clock inside the machine.** virtax sets it again at every capture, so under load it may step several times a
   second. Seen in an emulated cluster. The monotonic clock is not touched: measure intervals with it.
 - **One controller and one ingress node.** Losing either is not survived in this version.
