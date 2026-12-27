@@ -41,7 +41,8 @@ impl operator_server::Operator for Operator {
         self.token.check(request.metadata())?;
         let ProtectRequest { machine, standby } = request.into_inner();
         let answered = self.fleet.protect(&machine, &standby).recv().await;
-        answered.unwrap_or_else(|| Err(Status::failed_precondition("защита закончилась, причина — в журнале")))?;
+        answered
+            .unwrap_or_else(|| Err(Status::failed_precondition("protection ended, the reason is in the events")))?;
         let unit = self.fleet.journal().units(&machine).into_iter().next();
         Ok(Response::new(ProtectAnswer { unit }))
     }

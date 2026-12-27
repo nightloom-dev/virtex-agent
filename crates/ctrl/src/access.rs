@@ -34,7 +34,7 @@ impl Token {
         let given = metadata.get("authorization").and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
         match given {
             Some(given) if self.matches(given) => Ok(()),
-            _ => Err(Status::unauthenticated("нужен токен этого сервиса")),
+            _ => Err(Status::unauthenticated("this service needs its own token")),
         }
     }
 

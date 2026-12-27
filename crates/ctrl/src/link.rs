@@ -119,9 +119,9 @@ impl Link {
         let asked = self.ask(worker, machine, C::METHOD, request.encode_to_vec(), timeout);
         let answer = tokio::time::timeout(timeout, asked)
             .await
-            .map_err(|_| Status::deadline_exceeded(format!("{} на {worker}: нет ответа", C::METHOD)))??;
+            .map_err(|_| Status::deadline_exceeded(format!("{} on {worker}: no answer", C::METHOD)))??;
         <C::Answer as prost::Message>::decode(answer.as_slice())
-            .map_err(|e| Status::internal(format!("{}: ответ не разобрать: {e}", C::METHOD)))
+            .map_err(|e| Status::internal(format!("{}: cannot decode the answer: {e}", C::METHOD)))
     }
 
     /// Пойдут ли вызовы этому воркеру запасным путём: у него нет потока дольше 1 с.
@@ -164,20 +164,22 @@ impl Link {
                         request: request.clone(),
                         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
                     };
-                    open.commands.try_send(Ok(said)).map_err(|_| Status::unavailable("хост не забирает команды"))?;
+                    open.commands
+                        .try_send(Ok(said))
+                        .map_err(|_| Status::unavailable("the host does not take commands"))?;
                     // Заодно забываем тех, кто уже не ждёт.
                     open.calls.retain(|_, waiting| !waiting.is_closed());
                     open.calls.insert(call, answer);
                     Some(answered)
                 }
                 None if around => None,
-                None => return Err(Status::unavailable(format!("у {worker} нет потока"))),
+                None => return Err(Status::unavailable(format!("no stream from {worker}"))),
             }
         };
         let Some(answered) = sent else {
             return self.0.inside.call(machine, method, request).await;
         };
-        let answered = answered.await.map_err(|_| Status::unavailable("поток lazarus-host оборвался"))?;
+        let answered = answered.await.map_err(|_| Status::unavailable("the lazarus-host stream broke"))?;
         match answered.code {
             0 => Ok(answered.answer),
             code => Err(Status::new(tonic::Code::from(code as i32), answered.error)),

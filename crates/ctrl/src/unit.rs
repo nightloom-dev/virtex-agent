@@ -26,7 +26,7 @@ use crate::recover::{Memo, Raised, Recovery};
 
 /// Столько опросов запасным путём без ответа подряд — heartbeat пропал.
 const MISSED: u32 = 3;
-const REBOOTED: &str = "машина перезагрузилась: другой boot_id";
+const REBOOTED: &str = "the machine rebooted: its boot_id changed";
 /// Причина каждого состояния переезда. По-английски: по ней в отчёте видно, что машину переставили нарочно (A-47).
 const MOVE: &str = "planned move to a shorter disk";
 
@@ -249,11 +249,7 @@ pub(crate) async fn run(
         ended: None,
         giving_up: None,
     };
-    let why = if past.is_some() {
-        "защита продолжена новым запуском контроллера"
-    } else {
-        "protect"
-    };
+    let why = if past.is_some() { "protection resumed by a new controller run" } else { "protect" };
     past.into_iter().for_each(|past| runner.inherit(past));
     runner.changed(proto::State::Unspecified, why);
     // Halted-автомат событий не принимает: работа окончена, вызовы в пути обрываются.
@@ -314,7 +310,7 @@ where
 
 /// Отказ или тайм-аут вызова кластера.
 pub(crate) async fn within<T>(limit: Duration, call: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
-    let late = || Err(Failure::Retry("кластер не ответил вовремя".to_owned()));
+    let late = || Err(Failure::Retry("the cluster did not answer in time".to_owned()));
     tokio::time::timeout(limit, call).await.unwrap_or_else(|_| late())
 }
 
@@ -346,8 +342,8 @@ impl Runner {
             && (self.boot_id.is_some() || self.resumed)
         {
             let text = format!(
-                "старая машина осталась в кластере, карты у неё сняты, а удалить её virtax не даёт: {}; что делать — \
-                 deploy/README.md",
+                "the old machine is still in the cluster, its network cards are unplugged, but virtax does not remove \
+                 it: {}; what to do: deploy/README.md",
                 left.join(", ")
             );
             self.alarms.set(Cause::Detached, (!left.is_empty()).then_some(text));
@@ -364,10 +360,10 @@ impl Runner {
             }
             Input::HeartbeatLost { worker } if worker == self.worker => self.apply(Event::HeartbeatLost, ""),
             Input::HeartbeatBack { worker } if worker == self.worker => {
-                self.apply(Event::HeartbeatBack, "heartbeat вернулся");
+                self.apply(Event::HeartbeatBack, "heartbeat is back");
             }
             Input::NodeDead { worker } if worker == self.worker => {
-                let why = format!("узел {worker} мёртв");
+                let why = format!("node {worker} is dead");
                 self.apply(Event::NodeDead, &why);
             }
             Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } => {}
@@ -402,7 +398,7 @@ impl Runner {
                 // О машине прошлого поколения тревогу не трогаем, а новую проверяем заново.
                 if !past {
                     let text = parked.err().map(|(Failure::Retry(why) | Failure::Refused(why))| {
-                        format!("стоянки нет: при failover соединения оборвутся: {why}")
+                        format!("no parking machine, a failover will reset client connections: {why}")
                     });
                     self.alarms.set(Cause::Parking, text);
                 }
@@ -445,7 +441,7 @@ impl Runner {
             }
             // Есть из чего поднимать, если машина умрёт: ждём её, а не бросаем.
             Done::Prepared(Err(refusal)) if self.machine.e_last().is_some() => {
-                self.alarms.set(Cause::Agent, Some(format!("защита не продолжена: {}", refusal.message())));
+                self.alarms.set(Cause::Agent, Some(format!("protection is not resumed: {}", refusal.message())));
                 self.turn_away(&refusal);
                 self.apply(Event::Failed(Action::Prepare), "");
             }
@@ -487,7 +483,7 @@ impl Runner {
             Done::Machine(..) if self.failing_over() => {}
             // Мы машину не останавливали: остановленная потеряна.
             Done::Machine(_, Some(now)) if cloud::unprotected(Some(&now)).is_none() && now.phase == Phase::Stopped => {
-                let why = format!("машина остановилась на {}", self.worker);
+                let why = format!("the machine stopped on {}", self.worker);
                 self.apply(Event::NodeDead, &why);
             }
             Done::Machine(_, Some(now)) if cloud::unprotected(Some(&now)).is_none() => {
@@ -520,7 +516,7 @@ impl Runner {
                     self.apply(Event::Dirty { boot_id: status.boot_id }, "");
                 }
                 if same {
-                    self.apply(Event::HeartbeatBack, "агент ответил по запасному пути");
+                    self.apply(Event::HeartbeatBack, "the agent answered over the fallback path");
                 }
             }
             Done::Listened(asked, status) => {
@@ -531,7 +527,7 @@ impl Runner {
                     self.apply(Event::Dirty { boot_id: status.boot_id }, "");
                 // Пока спрашивали, мог прийти `Dirty` или начаться эпоха: тогда этот вывод уже не новость.
                 } else if status.unsealed_packets > 0 && self.machine.resting() && self.quiet_since == asked {
-                    let text = "Door молчит: у агента есть вывод, а Dirty о нём не было";
+                    let text = "Door is silent: the agent holds output, but no Dirty came for it";
                     self.alarms.set(Cause::Door, Some(text.to_owned()));
                     self.apply(Event::Dirty { boot_id: status.boot_id }, "");
                 }
@@ -587,12 +583,12 @@ impl Runner {
         match status {
             Some(status) => {
                 self.dropped = status.dropped;
-                let why = format!("машина поднята из E_last на {}", self.worker);
+                let why = format!("the machine is restored on {} from the last confirmed point", self.worker);
                 let why = if failover.planned { MOVE } else { &why };
                 self.apply(Event::Restored { boot_id: status.boot_id, writes: status.disk_writes }, why);
             }
             None => {
-                let why = format!("новая машина остановилась или пропала на {}", self.worker);
+                let why = format!("the new machine stopped or disappeared on {}", self.worker);
                 let why = if failover.planned { "planned move failed: the new machine did not start" } else { &why };
                 self.apply(Event::RestoredLost, why);
             }
@@ -654,7 +650,7 @@ impl Runner {
         let found = both.into_iter().find(heard).or_else(|| both.into_iter().find(|w| self.common.alive(w)));
         if found.is_none() {
             let (standby, worker) = (&self.standby, &self.worker);
-            let text = format!("воркеры {standby} и {worker} мертвы: ждём резервный {standby}");
+            let text = format!("workers {standby} and {worker} are dead: waiting for standby {standby}");
             self.alarms.set(Cause::Workers, Some(text));
         }
         found.unwrap_or(&self.standby).clone()
@@ -667,7 +663,7 @@ impl Runner {
         match &self.giving_up {
             Some((_, words)) if self.machine.state() == State::Failed => self.alarms.last(words.clone()),
             _ => {
-                let repeated = (lost >= 2).then(|| format!("новую машину теряем раз за разом: {lost}"));
+                let repeated = (lost >= 2).then(|| format!("the new machine is lost again and again: {lost}"));
                 self.alarms.set(Cause::Attempts, repeated);
             }
         }
@@ -677,15 +673,16 @@ impl Runner {
     fn last_words(&self, why: &str) -> String {
         match self.machine.e_last() {
             Some((epoch, point)) => format!(
-                "новую машину теряем раз за разом: {}; больше не поднимаем: поднимайте руками из точки {} (эпоха {epoch})",
+                "the new machine is lost again and again: {}; giving up: restore it by hand from point {} (epoch {epoch})",
                 self.machine.lost(),
                 point.0
             ),
             // Окно закроет базовая точка следующей защиты.
             None if self.machine.compaction().is_some() => {
-                "окно нечем закрыть: машина потеряна в окне без точек, нужен новый Protect".to_owned()
+                "the window cannot be closed: the machine was lost in it with no points left; protect it again"
+                    .to_owned()
             }
-            None => format!("машина потеряна раньше первой точки: {why}; нужен новый Protect"),
+            None => format!("the machine was lost before its first point: {why}; protect it again"),
         }
     }
 
@@ -733,7 +730,7 @@ impl Runner {
         tracing::info!(unit = self.unit, machine = self.id, ?from, why, "защита окончена");
         self.tell(What::State(proto::StateChanged { from: from.into(), to: to.into(), why: why.to_owned() }));
         self.common.journal.forget(&self.unit);
-        self.turn_away(&Status::failed_precondition(format!("защита окончена: {why}")));
+        self.turn_away(&Status::failed_precondition(format!("protection ended: {why}")));
     }
 
     /// Отвечает отказом всем ждущим `Protect`; прочее пришедшее пропадает.
@@ -761,7 +758,7 @@ impl Runner {
     fn refuse(&mut self, refusal: &Status) {
         self.inbox.close();
         let why = refusal.message();
-        self.giving_up = Some((why.to_owned(), format!("защита не начата: {why}")));
+        self.giving_up = Some((why.to_owned(), format!("protection did not start: {why}")));
         self.apply(Event::Rejected, "");
         self.turn_away(refusal);
     }
@@ -788,7 +785,8 @@ impl Runner {
             // `Status`: с шага CREATED это уже будущий резервный.
             if self.failing_over() {
                 let shown = self.common.journal.unit(&self.unit).is_some_and(|unit| unit.standby == standby);
-                let refusal = Status::failed_precondition("идёт failover: резервный воркер уже не сменить");
+                let refusal =
+                    Status::failed_precondition("failover in progress: too late to change the standby worker");
                 let _ = reply.try_send(if shown { Ok(()) } else { Err(refusal) });
                 continue;
             }
@@ -809,7 +807,7 @@ impl Runner {
                 };
                 let fit = within(limit, marked).await.map_err(|why| match why {
                     Failure::Refused(why) => Status::failed_precondition(why),
-                    Failure::Retry(why) => Status::unavailable(format!("резервный воркер не записан: {why}")),
+                    Failure::Retry(why) => Status::unavailable(format!("the standby worker is not saved: {why}")),
                 });
                 Done::Standby(id, fit)
             });
@@ -824,9 +822,11 @@ impl Runner {
         }
         let standby = &self.standby;
         let text = if *standby == self.worker {
-            Some(format!("резервный воркер {standby} — тот же, где машина: защита только от смерти VMM"))
+            Some(format!("standby worker {standby} is where the machine runs: protected only from a VMM crash"))
         } else {
-            self.common.gone(standby).then(|| format!("резервный воркер {standby} мёртв: подниматься будет негде"))
+            self.common
+                .gone(standby)
+                .then(|| format!("standby worker {standby} is dead: nowhere to restore the machine"))
         };
         self.alarms.set(Cause::Standby, text);
 
@@ -840,8 +840,8 @@ impl Runner {
         // Сколько осталось сейчас, в тексте нет: каждое новое число было бы новой тревогой.
         let text = self.cramped.then(|| {
             format!(
-                "место в пуле кончается: у воркера {} было меньше {} ГиБ сверх запаса, тревогу снимут {} ГиБ; на запасе \
-                 запись на диски встанет, и машина с ней",
+                "the pool is running out of space: worker {} had less than {} GiB above the reserve, the alarm clears \
+                 above {} GiB; at the reserve, disk writes stop, and the machine with them",
                 self.worker,
                 low >> 30,
                 enough >> 30
@@ -916,17 +916,19 @@ impl Runner {
                     self.giving_up.take().map(|(why, _)| why).unwrap_or_default()
                 }
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
-                _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
+                _ if self.state() == proto::State::Suspect => format!("heartbeat of {} is lost", self.worker),
                 "" if self.machine.moving().is_some() || moving && self.state() == proto::State::Protected => {
                     MOVE.to_owned()
                 }
                 _ if self.state() == proto::State::Restoring => match &self.failover {
-                    Some(failover) if failover.detached() => "старая машина не удаляется: карты у неё сняты".to_owned(),
-                    _ => "старая машина удалена".to_owned(),
+                    Some(failover) if failover.detached() => {
+                        "the old machine cannot be removed: its network cards are unplugged".to_owned()
+                    }
+                    _ => "the old machine is removed".to_owned(),
                 },
-                _ if self.state() == proto::State::Compacting && why.is_empty() => "окно компактификации".to_owned(),
+                _ if self.state() == proto::State::Compacting && why.is_empty() => "compaction window".to_owned(),
                 _ if rebooted => REBOOTED.to_owned(),
-                "" => "базовая точка подтверждена".to_owned(),
+                "" => "base point confirmed".to_owned(),
                 why => why.to_owned(),
             };
             self.changed(state, &why);
@@ -972,7 +974,7 @@ impl Runner {
             }
             // Вид в журнале уже не сменить: `WindowClosed` обязан назвать тот же. Правду говорят `Status` и тревога.
             (Some(now), Some(_), _) if before.is_some_and(|before| before.kind != now.kind) => {
-                let text = "окно поколения стало полной компактификацией: отказ теряет память".to_owned();
+                let text = "the generation window became a full compaction: a failure now loses memory".to_owned();
                 self.alarms.set(Cause::Full, Some(text));
                 self.common.journal.update(&self.unit, |unit, _| {
                     if let Some(open) = &mut unit.window {
@@ -1012,7 +1014,7 @@ impl Runner {
                 let waiting = now.as_ref().and_then(|now| now.waiting.clone()).filter(|why| why.contains(&point.0));
                 self.done(self.machine.term(), Done::Machine(self.id.clone(), now));
                 let layers = waiting.as_ref().is_some_and(|why| why.contains(cloud::LAYERS));
-                let why = waiting.is_none().then(|| "кластер не говорит почему".to_owned());
+                let why = waiting.is_none().then(|| "the cluster does not say why".to_owned());
                 (why, Event::Explained { point: point.clone(), layers })
             }
         };
@@ -1020,11 +1022,11 @@ impl Runner {
         if self.ended.is_some() || self.machine.awaited() != Some(&point) {
             return;
         }
-        self.point_failed(self.trace.epoch, &point, "не готова за срок".to_owned());
+        self.point_failed(self.trace.epoch, &point, "not ready in time".to_owned());
         // Названное кластером уже в тревоге.
         if let Some(why) = why {
             let ready = self.common.settings.machine.ready;
-            self.alarms.set(Cause::Capture, Some(format!("точка {} не готова за {ready:?}: {why}", point.0)));
+            self.alarms.set(Cause::Capture, Some(format!("point {} is not ready after {ready:?}: {why}", point.0)));
         }
         self.apply(event, "");
     }
@@ -1181,7 +1183,7 @@ impl Runner {
             self.missed = 0;
             // Пропажу, найденную опросом, `Link` не видел и возврата не пришлёт: первый поток воркера пропажи не знал.
             if self.machine.silent() && !self.common.silent(&self.worker) {
-                self.apply(Event::HeartbeatBack, "поток хоста появился");
+                self.apply(Event::HeartbeatBack, "the host stream is open");
             }
         }
         let quiet = self.machine.resting() && self.quiet_since.elapsed() >= settings.door;
@@ -1319,7 +1321,7 @@ async fn give_up(common: &Common, alarms: &Alarms, id: &str, decided: Option<(St
     };
     let Err(Failure::Retry(why) | Failure::Refused(why)) = written else { return Done::Event(Event::GivenUp) };
     tracing::warn!(machine = id, why, "конец защиты не записан");
-    alarms.set(Cause::Failover, Some(format!("конец защиты не записан: {why}")));
+    alarms.set(Cause::Failover, Some(format!("the end of protection is not saved: {why}")));
     Done::Event(Event::Failed(Action::GiveUp))
 }
 
@@ -1451,7 +1453,7 @@ fn said(status: Status) -> Failure {
 /// защиту начал прошлый запуск: тогда ищем, не потеряна ли машина, а метки и резервный не трогаем — негодный только тревога.
 async fn prepare(common: &Common, id: &str, standby: &str, resumed: bool) -> Done {
     let refused = |why: String| Done::Prepared(Err(Status::failed_precondition(why)));
-    let mut last = "кластер не ответил".to_owned();
+    let mut last = "the cluster did not answer".to_owned();
     let (mut absence, mut led) = (Absence::default(), None);
     let trying = async {
         loop {
@@ -1465,7 +1467,7 @@ async fn prepare(common: &Common, id: &str, standby: &str, resumed: bool) -> Don
     };
     let limit = common.settings.arm_within;
     let done = tokio::time::timeout(limit, trying).await;
-    done.unwrap_or_else(|_| refused(format!("не готова за {limit:?}: {last}")))
+    done.unwrap_or_else(|_| refused(format!("the machine is not ready after {limit:?}: {last}")))
 }
 
 /// Резервным может быть только воркер кластера.
@@ -1473,7 +1475,7 @@ async fn known_worker(common: &Common, name: &str) -> Result<(), Failure> {
     if common.read_nodes().await?.iter().any(|node| node.name == name) {
         return Ok(());
     }
-    Err(Failure::Refused(format!("резервного воркера {name} нет")))
+    Err(Failure::Refused(format!("no such standby worker: {name}")))
 }
 
 /// Одна попытка подготовки. `led` — вели ли машину раньше. Решает первая попытка, до своей метки, а прочие помнят: они
@@ -1493,26 +1495,26 @@ async fn attempt(
         return Ok(Done::Unprotected(why));
     }
     let Some(machine) = machine else {
-        return Ok(Done::Prepared(Err(Status::not_found(format!("машины {id} нет")))));
+        return Ok(Done::Prepared(Err(Status::not_found(format!("no such machine: {id}")))));
     };
     let led = *led.get_or_insert_with(|| resumed || machine.labels.contains_key(TERM));
     if resumed {
         common.read_nodes().await?;
         if machine.phase == Phase::Stopped {
-            return Ok(Done::Lost("машина остановилась без контроллера".to_owned()));
+            return Ok(Done::Lost("the machine stopped while no controller was running".to_owned()));
         }
         if let Some(worker) = machine.on.as_ref().filter(|on| !common.alive(on.as_ref())) {
-            return Ok(Done::Lost(format!("узел {worker} мёртв")));
+            return Ok(Done::Lost(format!("node {worker} is dead")));
         }
     }
     if let Some(why) = cloud::unprotected(Some(&machine)) {
-        return refused(format!("{why}: защита этой машины окончена"));
+        return refused(format!("{why}: protection of this machine has ended"));
     }
     if machine.shape.kind != virtax::Kind::Oci {
-        return refused("машина не oci: агенту в ней не жить".to_owned());
+        return refused("not an oci machine: the agent cannot run in it".to_owned());
     }
     let (Phase::Running, Some(worker)) = (machine.phase, &machine.on) else {
-        return refused("машина не работает".to_owned());
+        return refused("the machine is not running".to_owned());
     };
     let worker = worker.to_string();
     if !resumed {
@@ -1526,9 +1528,9 @@ async fn attempt(
     if let Some(why) = absence.lost(&worker, common.settings.agent_gone).filter(|_| resumed) {
         return Ok(Done::Lost(why));
     }
-    let status = asked.map_err(|e| Failure::Retry(format!("агент молчит: {}", e.message())))?;
+    let status = asked.map_err(|e| Failure::Retry(format!("the agent does not answer: {}", e.message())))?;
     if !status.fault.is_empty() {
-        return refused(format!("агент не держит вывод: {}", status.fault));
+        return refused(format!("the agent does not hold output: {}", status.fault));
     }
     let marked = cloud::term(&machine.labels);
     // Метку новой защиты могли стереть, а агент прежний `term` помнит и меньший не примет.
@@ -1556,8 +1558,9 @@ async fn nameable(common: &Common, machine: &virtax::Machine) -> Result<(), Fail
         let Some(range) = common.cloud.range(net.network.as_ref()).await? else { continue };
         if let Some(address) = net.address.as_deref().filter(|address| reserved(&range, address)) {
             return Err(Failure::Refused(format!(
-                "адрес {address} карты {} — первый, второй или последний в сети {range}: назвать его при Create virtax не \
-                 даст, и failover машину не поднимет. Создайте машину с явным адресом или возьмите сеть без range",
+                "address {address} of card {} is the first, second or last one in network {range}: virtax does not let \
+                 Create name it, so a failover could not restore the machine. Create the machine with an explicit \
+                 address or use a network without a range",
                 net.name
             )));
         }

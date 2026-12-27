@@ -139,7 +139,7 @@ impl Recovery {
         let nets: Vec<_> = ports.iter().filter_map(|port| port.to.as_ref()).map(|to| to.net.clone()).collect();
         let moved = async {
             let Some(parking) = within(limit, cloud.parked(&nets)).await? else {
-                return Err(Failure::Refused("стоянки нет".to_owned()));
+                return Err(Failure::Refused("no parking machine".to_owned()));
             };
             for port in ports {
                 within(limit, cloud.move_port(port, &parking)).await?;
@@ -147,7 +147,7 @@ impl Recovery {
             Ok(())
         };
         if let Err(Failure::Retry(why) | Failure::Refused(why)) = moved.await {
-            let text = format!("порты без стоянки, соединения оборвутся: {why}");
+            let text = format!("ports are not parked, client connections will be reset: {why}");
             self.alarms.set(Cause::Parking, Some(text));
         }
     }
@@ -201,7 +201,7 @@ impl Recovery {
         }
         let since = *lock(&self.memo).lingers.get_or_insert_with(Instant::now);
         if since.elapsed() < common.settings.remove_within {
-            return Err(Failure::Retry("старая машина ещё не остановилась".to_owned()));
+            return Err(Failure::Retry("the old machine has not stopped yet".to_owned()));
         }
         within(limit, cloud.detach(machine, &self.unit)).await?;
         common.detached.notify_one();
@@ -247,7 +247,7 @@ impl Recovery {
     pub(crate) async fn restore(&self, common: &Common) -> Result<Raised, Failure> {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let record = lock(&self.memo).record.clone();
-        let record = record.ok_or_else(|| Failure::Refused("подъём без решения о failover".to_owned()))?;
+        let record = record.ok_or_else(|| Failure::Refused("restore without a failover decision".to_owned()))?;
         // Старую машину мог удалить прошлый запуск, не успев об этом сказать.
         self.tell(common, Step::Fenced);
         let clean = lock(&self.memo).clean.take();
@@ -362,13 +362,15 @@ impl Recovery {
 
     /// Даёт новой машине агента и дожидается его ответа. `None` — на воркере её нет (ADR-0022).
     async fn agent(&self, common: &Common, machine: &str) -> Result<Option<StatusAnswer>, Failure> {
-        let mut last = "кластер не ответил".to_owned();
+        let mut last = "the cluster did not answer".to_owned();
         let answered = async {
             loop {
                 let tried = async {
                     common.cloud.add_guest(machine).await?;
                     let asked = ask(common, &self.alarms, &self.to, machine, &StatusRequest {}).await;
-                    asked.map_err(|e| Failure::Retry(format!("агент новой машины молчит: {}", e.message())))
+                    asked.map_err(|e| {
+                        Failure::Retry(format!("the agent of the new machine does not answer: {}", e.message()))
+                    })
                 };
                 match tried.await {
                     Ok(status) => return Some(status),
@@ -389,7 +391,7 @@ impl Recovery {
     /// другим `boot_id`: машина успела перезагрузиться.
     async fn promote(&self, common: &Common, machine: &str) -> Result<Option<StatusAnswer>, Failure> {
         let asked = PromoteRequest { term: self.term, epoch: self.epoch };
-        let failed = |status: Status| Failure::Retry(format!("Promote не прошёл: {}", status.message()));
+        let failed = |status: Status| Failure::Retry(format!("Promote failed: {}", status.message()));
         match ask(common, &self.alarms, &self.to, machine, &asked).await {
             Ok(_) => Ok(None),
             Err(refusal) if refusal.code() == Code::FailedPrecondition => {
