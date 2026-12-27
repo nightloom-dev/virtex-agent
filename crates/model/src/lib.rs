@@ -63,6 +63,8 @@ pub struct Rules {
     /// Рестарт посреди failover помнит и вторую готовую точку той же эпохи: точку с решением мог снять опоздавший `Capture`
     /// после перезагрузки (ADR-0026).
     pub twin_of_decision: bool,
+    /// Failover начинает новое поколение (ADR-0006).
+    pub term_per_failover: bool,
 }
 
 impl Rules {
@@ -74,6 +76,7 @@ impl Rules {
         window_keeps_epoch: true,
         skips_epoch: true,
         twin_of_decision: true,
+        term_per_failover: true,
     };
 
     /// Правила самого агента целы: по ним и видно, какие вызовы он уже не исполнит.
@@ -102,8 +105,10 @@ impl Protocol {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Machine {
-    /// Поколение, в котором её подняли: в нём она одна.
+    /// Номер создания: по нему, а не по поколению, судят, кто выпустил пакет.
     pub id: u8,
+    /// Поколение, в котором её подняли. Что машина в нём одна, проверяет инвариант 2.
+    pub term: u8,
     pub alive: bool,
     /// Доходит ли до неё связь. Отрезанную кластер может счесть мёртвой, а вызов до неё ещё дойдёт — с опозданием.
     pub linked: bool,
@@ -182,6 +187,8 @@ pub struct World {
     pub seen: u8,
     /// Последняя — нынешняя, до неё отрезанные старые.
     pub machines: Vec<Machine>,
+    /// Сколько машин создано.
+    pub created: u8,
     pub points: Vec<Point>,
     pub ctrl: Ctrl,
     /// Вызовы прошлых шагов. Потерянный — тот, что не дойдёт никогда, дубль — дошедший ещё раз.
@@ -240,7 +247,7 @@ pub enum Action {
 
 impl World {
     fn current(&self) -> Option<usize> {
-        self.machines.iter().rposition(|machine| machine.id == self.ctrl.term)
+        self.machines.iter().rposition(|machine| machine.term == self.ctrl.term)
     }
 
     fn emit(&mut self, machine: usize, term: u8, out: guest::Output) {
@@ -292,7 +299,7 @@ impl World {
 
     /// Кластер снимает машину. Точек одной эпохи бывает две: по вызову и по его повтору.
     fn snapshot(&mut self, rules: &Rules, mark: Mark, hook: bool) -> Option<()> {
-        let machine = self.machines.iter_mut().find(|machine| machine.id == mark.term && machine.alive)?;
+        let machine = self.machines.iter_mut().rfind(|machine| machine.term == mark.term && machine.alive)?;
         if hook {
             machine.guest.close(machine.guest.sealed + 1);
         }
@@ -315,7 +322,7 @@ impl World {
         });
         self.late.drain(..self.late.len().saturating_sub(model.limits.calls));
         // Машина, которую уже решено менять, без вызова в пути ничего не выпустит.
-        self.machines.retain(|machine| machine.id == term || self.late.iter().any(|(to, _)| *to == machine.id));
+        self.machines.retain(|machine| machine.term == term || self.late.iter().any(|(to, _)| *to == machine.id));
 
         let Ctrl { step, epoch: now, base, last, .. } = self.ctrl;
         let current = self.current().map(|at| &self.machines[at]).filter(|machine| machine.alive);
@@ -332,7 +339,7 @@ impl World {
             let older = unsound && point.key < last;
             used || older || needed(point.key.1)
         });
-        self.captures.retain(|mark| current.is_some_and(|machine| machine.id == mark.term) && needed(mark.epoch));
+        self.captures.retain(|mark| current.is_some_and(|machine| machine.term == mark.term) && needed(mark.epoch));
         self.captures.drain(..self.captures.len().saturating_sub(model.limits.captures));
     }
 
@@ -352,10 +359,11 @@ impl Model for Protocol {
 
     fn init_states(&self) -> Vec<World> {
         // Первая машина под защитой: базовой точки ещё нет.
-        let machine = Machine { id: 1, alive: true, linked: true, promoted: true, guest: Guest::default() };
+        let machine = Machine { id: 1, term: 1, alive: true, linked: true, promoted: true, guest: Guest::default() };
         vec![World {
             seen: 0,
             machines: vec![machine],
+            created: 1,
             points: Vec::new(),
             ctrl: Ctrl::arming(),
             late: Vec::new(),
@@ -442,7 +450,7 @@ impl Model for Protocol {
                 if !lost || matches!(world.ctrl.step, Step::Raise | Step::Failed) {
                     return None;
                 }
-                world.lose();
+                world.lose(self);
             }
             Action::Capture { late: None, hook } => {
                 // Повтор: точка с такими метками уже есть, и вторую не снимают.
@@ -478,15 +486,15 @@ impl Model for Protocol {
             }
             Action::WorkerDies(at) => {
                 world.faults += 1;
-                let id = world.machines[at].id;
+                let Machine { id, term, .. } = world.machines[at];
                 world.machines[at] =
-                    Machine { id, alive: false, linked: false, promoted: false, guest: Guest::default() };
+                    Machine { id, term, alive: false, linked: false, promoted: false, guest: Guest::default() };
             }
             Action::WorkerCutOff(at) => {
                 world.faults += 1;
                 world.machines[at].linked = false;
                 if current == Some(at) && !matches!(world.ctrl.step, Step::Raise | Step::Failed) {
-                    world.lose();
+                    world.lose(self);
                 }
             }
             Action::CtrlRestarts { swap } => {

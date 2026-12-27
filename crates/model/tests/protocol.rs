@@ -110,3 +110,11 @@ fn forgotten_twin_of_decision_loses_seen_output() {
     let limits = Limits { epochs: 2, requests: 1, faults: 3, calls: 0, ..MAIN };
     breaks("после рестарта забыт двойник точки с решением", limits, rules, SYNCHRONY);
 }
+
+/// Две машины одного поколения: опоздавший вызов старой, отрезанной, агент исполнит, и пакеты выпустят обе (ADR-0006).
+#[test]
+fn failover_without_new_term_has_two_writers() {
+    let rules = Rules { term_per_failover: false, ..Rules::LAZARUS };
+    let limits = Limits { epochs: 2, requests: 1, faults: 1, calls: 1, captures: 0 };
+    breaks("failover без нового поколения", limits, rules, ONE_WRITER);
+}

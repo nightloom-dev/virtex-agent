@@ -92,12 +92,9 @@ impl Ctrl {
 impl World {
     /// Следующий шаг. Копия прежнего вызова остаётся в пути.
     fn go(&mut self, step: Step) {
-        if let Some(call) = self.ctrl.call().filter(|call| *call != Call::Status) {
-            let late = (self.ctrl.term, call);
-            if !self.late.contains(&late) {
-                self.late.push(late);
-            }
-        }
+        let to = self.current().map(|at| self.machines[at].id);
+        let late = to.zip(self.ctrl.call().filter(|call| *call != Call::Status));
+        self.late.extend(late.filter(|late| !self.late.contains(late)));
         if self.ctrl.step == Step::Capture {
             self.captures.push(self.ctrl.mark());
         }
@@ -125,7 +122,7 @@ impl World {
             | (Step::Prepare | Step::Confirm(_) | Step::Probe(_), Answer::Status { boot, .. })
                 if boot != own =>
             {
-                self.lose();
+                self.lose(model);
             }
             (Step::Seal, Answer::Sealed { held, run, .. }) => {
                 self.ctrl.run = run;
@@ -150,13 +147,13 @@ impl World {
                 (self.ctrl.window, self.ctrl.base, self.ctrl.last) = (Some(kind), base, base);
                 self.next_epoch(model);
             }
-            (Step::Greet, Answer::Status { boot, .. }) if boot != own => self.doubt(boot),
+            (Step::Greet, Answer::Status { boot, .. }) if boot != own => self.doubt(model, boot),
             (Step::Greet, Answer::Status { sealed, .. }) => {
                 self.ctrl.epoch = self.known(sealed);
                 self.skip(model);
                 self.go(Step::Promote);
             }
-            (Step::Promote, Answer::Promoted(false)) => self.lose(),
+            (Step::Promote, Answer::Promoted(false)) => self.lose(model),
             (Step::Promote, Answer::Promoted(true)) => {
                 // Своей базовой точки ещё нет, `E_last` прежняя: новый отказ снова поднимет из неё.
                 (self.ctrl.base, self.ctrl.window, self.ctrl.doubts, self.ctrl.wrong) = (NONE, None, false, 0);
@@ -193,7 +190,9 @@ impl World {
     /// Новая машина из `E_last`; `Stop` и `Remove` до отрезанной старой не дошли, и она живёт дальше.
     pub(crate) fn raise(&mut self) -> Option<()> {
         let from = self.points.iter().find(|point| point.key == self.ctrl.last && self.ctrl.step == Step::Raise)?;
-        let new = Machine { id: self.ctrl.term, alive: true, linked: true, promoted: false, guest: from.guest };
+        self.created += 1;
+        let (id, term, guest) = (self.created, self.ctrl.term, from.guest);
+        let new = Machine { id, term, alive: true, linked: true, promoted: false, guest };
         self.machines.retain(|machine| machine.alive && !machine.linked);
         self.machines.iter_mut().for_each(|machine| machine.promoted = false);
         self.machines.push(new);
@@ -221,7 +220,7 @@ impl World {
 
     /// Поднятая машина назвала чужой `boot`. Дважды один и тот же — он в памяти точки: её сняли после перезагрузки, и
     /// годится только предыдущая. Нет её — попытки кончатся ничем.
-    fn doubt(&mut self, boot: u8) {
+    fn doubt(&mut self, model: &Protocol, boot: u8) {
         if self.ctrl.wrong == boot {
             let older = self.points.iter().filter(|point| point.stage == Stage::Ready && point.key < self.ctrl.last);
             let Some(point) = older.max_by_key(|point| point.key).filter(|_| self.ctrl.doubts) else {
@@ -230,16 +229,16 @@ impl World {
             (self.ctrl.last, self.ctrl.boot, self.fell_back) = (point.key, point.boot, true);
         }
         self.ctrl.wrong = boot;
-        self.lose();
+        self.lose(model);
     }
 
     /// Памяти машины больше нет: новое поколение из `E_last` (ADR-0006).
-    pub(crate) fn lose(&mut self) {
+    pub(crate) fn lose(&mut self, model: &Protocol) {
         if self.ctrl.last == NONE {
             return self.go(Step::Failed);
         }
         self.go(Step::Raise);
-        self.ctrl.term += 1;
+        self.ctrl.term += u8::from(model.rules.term_per_failover);
         (self.ctrl.epoch, self.ctrl.window_epoch) = (self.ctrl.last.1, 0);
         let (last, term) = (self.ctrl.last, self.ctrl.term);
         // Точка новее, ставшая готовой позже решения, не используется.
@@ -273,7 +272,7 @@ impl World {
         let ready = |point: &&Point| point.stage == Stage::Ready;
         let decision = self.points.iter().filter(|point| point.decided > 0).max_by_key(|point| point.decided).cloned();
         let midway = decision.filter(|made| !self.points.iter().filter(ready).any(|point| point.key.0 == made.decided));
-        let machine = self.machines.last().map_or(0, |machine| machine.id);
+        let machine = self.machines.last().map_or(0, |machine| machine.term);
         let mut ctrl =
             Ctrl { step: Step::Prepare, epoch: 0, run: 0, base: NONE, doubts: true, wrong: 0, ..self.ctrl.clone() };
         if let Some(made) = midway {
