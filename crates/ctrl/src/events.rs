@@ -98,7 +98,7 @@ async fn subscription(
 
 #[cfg(test)]
 mod tests {
-    use virtax_control_api::cluster::{Changed, NodeHealth};
+    use virtax_control_api::cluster::{Changed, MachineMoved, MachineRemoved, NodeHealth, NodeJoined, NodeLeft};
 
     use super::*;
 
@@ -116,6 +116,22 @@ mod tests {
         };
         assert_eq!(changed(Of::Machine), Some(CloudEvent::Machine { machine: "m".to_owned() }));
         assert_eq!(changed(Of::Port), None);
+    }
+
+    // Поломка: в `read` нет строки одного из этих событий. Проверено на каждой из четырёх: тест красный.
+    #[test]
+    fn removed_and_moved_machines_and_nodes_that_come_and_go_are_told() {
+        let (machine, node) = ("m".to_owned(), "worker-3".to_owned());
+        let (from, to) = ("worker-1".to_owned(), "worker-2".to_owned());
+        let of_machine = CloudEvent::Machine { machine: machine.clone() };
+        for (what, told) in [
+            (What::MachineRemoved(MachineRemoved { machine: machine.clone() }), of_machine.clone()),
+            (What::MachineMoved(MachineMoved { machine, from, to }), of_machine),
+            (What::NodeJoined(NodeJoined { node: node.clone() }), CloudEvent::Nodes),
+            (What::NodeLeft(NodeLeft { node }), CloudEvent::Nodes),
+        ] {
+            assert_eq!(read(Event { at: 1, time: None, what: Some(what.clone()) }), Some(told), "{what:?}");
+        }
     }
 
     #[test]

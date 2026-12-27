@@ -626,6 +626,24 @@ impl Rig {
         host
     }
 
+    /// Ждёт, пока разводке не скажут о heartbeat воркера `n`: пропал (`lost`) или вернулся.
+    async fn beat_told(&self, n: usize, lost: bool) {
+        tokio::time::timeout(WITHIN, async {
+            while !self.cloud.beats.lock().unwrap().contains(&(WORKERS[n].into(), lost)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("весть о heartbeat");
+    }
+
+    /// Хост воркера `n` замолкает, поток открыт, и разводка об этом уже знает.
+    async fn hushes(&self, n: usize, host: &Host) {
+        self.sharp(n);
+        host.beat.abort();
+        self.beat_told(n, true).await;
+    }
+
     async fn quiet(&mut self) {
         let seen = tokio::time::timeout(Duration::from_millis(300), self.next()).await;
         assert!(seen.is_err(), "{seen:?}");
@@ -3577,7 +3595,8 @@ async fn protect_makes_one_parking_for_two_ports_of_one_card() {
 
 #[tokio::test]
 async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
-    // Диск готов позже срока обеих попыток: первой и той, что вызовет смерть узла.
+    // Диск готов позже срока трёх попыток: первой, той, что зовёт подтверждённая базовая точка, и той, что вызовет смерть
+    // узла. Запас до готовности — около 1 с: меняешь `cloud_timeout` — считай три срока.
     let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(3), ..settings() }).await;
     let unit = rig.machine().await;
     let _host = rig.host(0).await;
@@ -3593,8 +3612,11 @@ async fn parking_that_did_not_come_in_time_is_made_after_the_node_is_back() {
     assert!(alarm.raised && alarm.text.contains("стоянки нет: при failover соединения оборвутся"), "{alarm:?}");
 
     rig.fake.kill_worker(WORKERS[1]);
+    assert!(rig.alarm().await.text.contains(&dead_standby(WORKERS[1])), "{:?}", rig.alarms());
     let disks = rig.client.disks().list().label("lazarus", "parking").await.expect("диски");
     rig.client.disk(&disks[0].id).ready().await.expect("диск готов");
+    // Лишняя попытка завела бы стоянку не сразу, а чуть позже готовности диска.
+    rig.quiet().await;
     assert_eq!(rig.parkings().await, 0, "без событий узлов не повторяем");
     rig.fake.return_worker(WORKERS[1]);
     rig.parked().await;
@@ -3724,18 +3746,10 @@ async fn worker_whose_heartbeat_came_back_is_not_silent_for_a_new_protection() {
     let mut rig = rig(settings()).await;
     let machine = rig.machine().await;
     let host = rig.mute_host(0).await;
-    let told = |rig: &Rig, lost: bool| {
-        let beats = rig.cloud.beats.clone();
-        tokio::time::timeout(WITHIN, async move {
-            while !beats.lock().unwrap().contains(&(WORKERS[0].into(), lost)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-    };
-    told(&rig, true).await.expect("пропажа");
+    rig.beat_told(0, true).await;
     drop(host);
     let _host = rig.host(0).await;
-    told(&rig, false).await.expect("возврат");
+    rig.beat_told(0, false).await;
     // Дальше молчание не проверяется.
     rig.cloud.sharp.lock().unwrap().clear();
 
@@ -3743,6 +3757,45 @@ async fn worker_whose_heartbeat_came_back_is_not_silent_for_a_new_protection() {
     let suspected =
         rig.past.iter().any(|event| matches!(&event.what, Some(What::State(change)) if change.to() == State::Suspect));
     assert!(!suspected, "{:#?}", rig.past);
+}
+
+// Поломка: `HeartbeatBack` не доходит до исполнителя — в `route_link` нет его `tell_worker`. Проверено: с такой правкой
+// машина остаётся в `SUSPECT`, тест красный.
+#[tokio::test]
+async fn heartbeat_back_on_the_same_stream_ends_the_suspicion() {
+    // Опросов нет: они вернули бы машину и сами, по другой причине.
+    let (mut rig, machine, host) = guarded_with(Settings { poll: HOUR, ..settings() }).await;
+    rig.hushes(0, &host).await;
+    rig.state(&machine, State::Suspect).await;
+    let heartbeat = Heartbeat { worker: WORKERS[0].into(), sequence: 0 };
+    host.say.send(Ok(HostSaid { said: Some(Said::Heartbeat(heartbeat)) })).unwrap();
+    assert_eq!(rig.state(&machine, State::Protected).await, "heartbeat вернулся");
+}
+
+// Поломка: `Runner::restored` не смотрит, молчит ли воркер поднятой машины. Проверено: с такой правкой машина сразу
+// `PROTECTED`, тест красный.
+#[tokio::test]
+async fn worker_that_fell_silent_during_the_failover_suspects_the_raised_machine() {
+    let mut case = doomed(settings()).await;
+    case.stuck().await;
+    // Весть о молчании исполнителю ни к чему: машина для него ещё на прежнем воркере.
+    case.rig.hushes(1, case.hosts[1].as_ref().expect("хост")).await;
+    case.answers();
+    case.rig.state(&case.unit, State::Arming).await;
+    let why = case.rig.state(&case.unit, State::Suspect).await;
+    assert_eq!(why, format!("heartbeat {} пропал", WORKERS[1]));
+}
+
+// Поломка: `Runner::choose` смотрит только на открытый поток резервного, а не на его молчание. Проверено: с такой
+// правкой машину поднимают на резервном, тест красный.
+#[tokio::test]
+async fn standby_with_an_open_but_silent_stream_is_passed_over() {
+    let mut case = doomed(settings()).await;
+    case.rig.hushes(1, case.hosts[1].as_ref().expect("хост")).await;
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    case.rig.failed_over(&case.unit).await;
+    assert!(case.rig.fleet.workers().iter().all(|worker| worker.linked), "{:?}", case.rig.fleet.workers());
+    case.left_home().await;
 }
 
 // Поломка: проваленную точку пишут на каждое слово о ней — убрана проверка `trace.failed` в `Runner::point_failed`.
@@ -3957,14 +4010,7 @@ async fn three_unanswered_polls_on_the_fallback_path_suspect_until_the_agent_ans
     // Два молчания и отказ самого агента сколько угодно раз состояния не меняют.
     for refusal in [(Code::Unavailable, 2), (Code::FailedPrecondition, 20), (Code::NotFound, 2)] {
         *rig.cloud.agent.refusal.lock().unwrap() = Some(refusal);
-        let asked = rig.asked();
-        tokio::time::timeout(WITHIN, async {
-            while rig.asked() < asked + refusal.1 + 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("опросы идут");
+        asked_more(&rig, refusal.1 + 2).await;
         rig.quiet().await;
     }
     for code in [Code::Unavailable, Code::NotFound] {
@@ -4015,6 +4061,29 @@ async fn first_stream_of_a_worker_ends_the_suspicion_raised_by_the_polls() {
     rig.fake.packet(&machine, "back").expect("пакет");
     rig.released(&machine).await;
     assert_eq!(rig.fake.sent(&machine), ["back"]);
+}
+
+// Поломка: `Runner::poll` вместо `Machine::silent` смотрит на состояние `SUSPECT`, а в `ARMING` молчания в нём не видно.
+// Проверено: с такой правкой срок точки не идёт, тревоги о ней нет, тест красный.
+#[tokio::test]
+async fn first_stream_of_the_new_worker_ends_the_silence_of_arming() {
+    let ready = Duration::from_secs(2);
+    let machine = machine::Settings { ready, idle: Duration::MAX, ..Default::default() };
+    let (mut rig, unit, host) = guarded_with(Settings { machine, ..settings() }).await;
+    // Базовая точка поднятой машины готовой не станет: о ней скажет только срок.
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    drop(host);
+    rig.fake.kill_worker(WORKERS[0]);
+    rig.state(&unit, State::Arming).await;
+    *rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
+    // К четвёртому опросу исполнитель уже разобрал три отказа: heartbeat пропал.
+    asked_more(&rig, 4).await;
+    let _host = rig.host(1).await;
+    // Опрос, начатый до потока, тоже получит отказ: молчание снимет не ответ агента, а сам поток.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    *rig.cloud.agent.refusal.lock().unwrap() = None;
+    rig.becomes(|unit| unit.alarm.contains("не готова за 2s")).await;
+    assert_eq!((rig.unit().state(), rig.unit().term), (State::Arming, 2));
 }
 
 #[tokio::test]

@@ -74,7 +74,7 @@ failover успех только для того, что сейчас в `Status
 
 ## Действия failover — `lazarus_ctrl::failover`
 
-`Inside/Call` и `NodeHealth` подделка не изображает (есть модульные тесты). Порядок failover (ADR-0017) — в `recover`.
+`Inside/Call` (ответ — одним куском) и `NodeHealth` подделка изображает. Порядок failover (ADR-0017) — в `recover`.
 *В эмуляции* 24.12 прошли `decide`, `stop`, `remove`, `copy_disks`, `raise`, `move_port` (1ddd8f4); прочее, и имя с
 метками в `copy_disks`, — только *на подделке*.
 
