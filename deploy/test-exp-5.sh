@@ -154,6 +154,11 @@ made=$(<"$copy/state/created")
 # Сначала запись и сторож, потом обрыв.
 order=$(grep -nxE 'tcpdump|watch 4242|cut' "$copy/state/calls" | head -n 3 | cut -d: -f2 | paste -sd,)
 [[ $order == 'tcpdump,watch 4242,cut' ]] || fail "порядок: $order"
+[[ ${made%%redis-server*} == *tcp_rto_max_ms*tcp_retries2* ]] || fail "Redis запущен раньше пределов TCP: $made"
+# После обрыва: дождались dead, остановили силой, удалили.
+order=$(sed -n '/^cut$/,$p' "$copy/state/calls" | grep -oE '^vx (node list|machine stop .*--force|machine remove)' |
+    awk '{ print $3 }' | uniq | head -n 3 | paste -sd,)
+[[ $order == 'list,stop,remove' ]] || fail "порядок после обрыва: $order"
 
 exp EXP5_RUNS=3 STUB_GONE_US=- STUB_AFTER=3
 has "**нет** — прогон 1: машина работает (pid 4242 на worker1)"
@@ -182,6 +187,9 @@ has "Служба lazarus-raft-watch на control: inactive — не работ�
 
 exp
 has "**не доказано**, прогонов с «да» 1 из 3"
+
+exp EXP5_CUT_S=191
+[[ $code != 0 && $(<"$copy/state/out") == *"больше 190 с нельзя"* ]] || fail "слишком долгий обрыв принят"
 
 exp LAZARUS_FAULT_NODES='worker1 other'
 ((code != 0)) || fail "чужой узел в списке принят"

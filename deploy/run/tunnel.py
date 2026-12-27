@@ -45,7 +45,7 @@ def complete(printed, log):
 def tunnelled(lines, log, machine):
     """Времена пакетов машины, дошедших до ingress с одного воркера, в микросекундах по часам ingress.
 
-    Вход — `tcpdump --immediate-mode -s 256 -B 32768 -n -tt -x -i any "$(verdict.py tunnel <воркер>)"`: чья машина,
+    Вход — `tcpdump --immediate-mode -s 256 -B 32768 -n -tt -x -i any "$(tunnel.py filter <воркер>)"`: чья машина,
     видно только внутри туннеля. Внутри Geneve (RFC 8926) — кадр Ethernet или сразу IP.
     """
     found = []

@@ -194,6 +194,9 @@ result_cleanup exp5_cleanup # раньше уборки машин
 machine_init
 dead=$(dead_after)
 ((EXP5_CUT_S > dead + 30)) || die "EXP5_CUT_S=$EXP5_CUT_S: нужно больше dead_after ($dead с) хотя бы на 30 с"
+# Повторы раз в секунду, их 255: старая машина молчала бы и живая.
+((EXP5_CUT_S <= 250 - PLAN_WAIT_S)) ||
+    die "EXP5_CUT_S=$EXP5_CUT_S: больше $((250 - PLAN_WAIT_S)) с нельзя, соединение машины с клиентом не дожило бы до возврата"
 AGENT_SERVICE=() # машина без агента
 ALL=$SECRETS/runs/${RUN_LABEL#*=}
 mkdir -p "$ALL"

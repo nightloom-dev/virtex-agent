@@ -234,6 +234,8 @@ class Stand:
                 self.wire, self.wire_at, self.tunnel = call, host(args), " -x " in line
                 if self.tunnel != (self.wire_at == "u@control"):
                     self.wrong.append(f"tcpdump не там: {line}")
+                if self.tunnel and "udp port 6082 and src host worker1.invalid" not in line:
+                    self.wrong.append(f"tcpdump ловит не с отрезанного воркера: {line}")
                 call.say("2", "listening on any")
             elif self.shut or args[0] == "ssh" and not self.shell():
                 call.say("2", "lazarus-bench: не подключились: timed out")
