@@ -19,6 +19,7 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | Agent, host service and controller together: waiting output starts an epoch, and nothing leaves the machine before the point is ready, also when the agent is killed or its queue overflows. A packet capture on the worker was compared with the controller's journal | real virtax 0.1.18, three emulated nodes without KVM | any timing, load |
 | The controller moves a machine to another worker with its address and its TCP connections after the worker loses power, its network is cut or the VMM is killed. In one run a machine went through five worker reboots in a row with no manual step: every acknowledged Redis write was there, and all Redis and SSH connections stayed open. A worker that was cut off for nine minutes sent nothing from the old machine after it came back | the same emulated cluster, with our agent | recovery time. In another run a failure fell into a full compaction, and the machine was lost ([limits](#limits)) |
 | Compaction windows: the controller drops old points by itself, the memory layers merge, and the machine keeps going past the 64-layer limit. The longest run went through 17 generations in a row, one of them with a full compaction, and virtax refused no capture | the same emulated cluster | how long a window lasts and what share of time is protected. In an earlier run the emulator crashed the worker's kernel (a data race in QEMU itself); the machine came back from the base point of that window, as designed |
+| Smaller failures: the host service crashes, both workers lose the pool, the controller is killed in the middle of a failover, the standby worker is cut off. In each run the acknowledged writes and the connections survived, and the dead standby raised an alarm | the same emulated cluster | any timing |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
@@ -53,7 +54,8 @@ sequenceDiagram
   point with the same address on another worker, points the ports at it and lets it speak. The guest kernel still has
   the TCP state, so connections carry on.
 - **Split brain.** An isolated worker keeps running the old machine, but nothing leaves it: output needs a release from
-  the controller, and the old machine never gets another one.
+  the controller, and the old machine never gets another one. Removing the old machine from the cluster is not enough: in
+  two emulated runs without the agent, a worker that came back let 4 packets and 1 packet out before it ended the machine.
 
 | Part | Where it runs | What it does |
 | --- | --- | --- |
