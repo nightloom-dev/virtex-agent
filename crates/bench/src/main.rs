@@ -51,6 +51,13 @@ enum Command {
         #[arg(long)]
         out: String,
     },
+    /// Cost of protection, one run folder per point: BASE.json, BASE.md, BASE.svg.
+    Curve {
+        #[arg(required = true)]
+        folders: Vec<PathBuf>,
+        #[arg(long)]
+        out: String,
+    },
 }
 
 #[tokio::main]
@@ -63,6 +70,12 @@ async fn main() -> ExitCode {
         Command::Report { folders, out } => summarize(&folders, &out),
         Command::Soak { folder: dir, out } => folder(&dir)
             .and_then(|f| cost::soak(&f).map_err(|e| anyhow!("{e}")))
+            .and_then(|r| publish(&out, &r, r.markdown(), Some(r.svg()), r.broken())),
+        Command::Curve { folders, out } => folders
+            .iter()
+            .map(|d| folder(d))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|f| cost::curve(&f).map_err(|e| anyhow!("{e}")))
             .and_then(|r| publish(&out, &r, r.markdown(), Some(r.svg()), r.broken())),
     };
     done.unwrap_or_else(|e| {

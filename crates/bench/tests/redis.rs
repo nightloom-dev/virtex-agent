@@ -248,7 +248,7 @@ fn no_server_is_an_error() {
 }
 
 #[test]
-fn a_real_run_without_controller_gives_soak() {
+fn a_real_run_without_controller_gives_soak_and_curve() {
     let redis = Redis::fresh();
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-real-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
@@ -271,18 +271,18 @@ fn a_real_run_without_controller_gives_soak() {
     std::fs::write(folder.join("load-redis-1.json"), summary.to_string()).unwrap();
     std::fs::copy(history, folder.join("history-redis-1.jsonl")).unwrap();
 
-    for command in ["soak"] {
+    for command in ["soak", "curve"] {
         let base = folder.join(command);
         let mut run = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"));
         assert!(run.arg(command).arg(&folder).arg("--out").arg(&base).status().unwrap().success(), "{command}");
         let read = |kind| std::fs::read_to_string(base.with_extension(kind)).unwrap();
         assert!(!read("md").is_empty() && read("svg").starts_with("<svg"), "{command}");
         let report: Value = serde_json::from_str(&read("json")).unwrap();
-        let got = &report["loads"][0];
+        let got = if command == "soak" { &report["loads"][0] } else { &report["points"][0] };
         for key in ["rps", "p50_us", "p99_us"] {
             assert_eq!(got[key], summary[key], "{command}: {key}");
         }
-        let seconds = &report["seconds"];
+        let seconds = if command == "soak" { &report["seconds"] } else { &got["seconds"] };
         let gap = seconds.as_f64().unwrap() - summary["seconds"].as_f64().unwrap();
         assert!(gap.abs() < 0.5, "{command}: {seconds} и {}", summary["seconds"]);
         assert_eq!(report["violations"], json!([]));

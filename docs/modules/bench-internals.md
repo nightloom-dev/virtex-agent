@@ -63,7 +63,7 @@
 - доля защищённого (A-30) — окна по широким краям ошибки часов против времени от первой до последней операции клиентов;
 - из `events.jsonl` берётся машина, чьи события идут во время нагрузок папки; нет такой или несколько — код 2.
 
-## `soak`
+## `soak` и `curve`
 
 `cost.rs` (числа) и `plot.rs` (SVG своим кодом). Шапка, нарушения, `unread`, доля защищённого времени (A-30) и заметки об
 окнах — `report::build` на той же папке. Ненулевой `faults.jsonl` — код 2.
@@ -78,3 +78,9 @@
 `soak`: `seconds`, `epochs`, `captures_refused`, `points_failed`, `failovers`, `windows {count, us}`, `chain_max`,
 `protected_share`, `pool {first, last, growth}` (байт), `pauses_ms {n, p50, p95, p99, max}`, `loads[] {name, rps, p50_us,
 p95_us, p99_us}`, `epoch_ms[] {minute, n, p50, p95}`, `violations`, `unread`, `notes`.
+
+`curve`: `points[]` по возрастанию окна, первая — без защиты: `{protected, window_ms, memory_mib, seconds, rps, p50_us,
+p99_us, epochs, epochs_per_s, pool_mib_s, epoch_mib}`. Скорости — по времени между крайними выборками; `pool_mib_s` — по
+первой и последней с числом, их меньше двух или число убывало — `null` и строка в `notes`. Нагрузок в папке несколько —
+`rps` складываются, задержки — худшие. Папки сходятся в `commit`, `virtax`, `hardware`, `dead_after_s`, `layout`,
+`memory_mib` и видах нагрузки, точки не повторяются, иначе код 2.

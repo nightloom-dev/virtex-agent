@@ -1,4 +1,4 @@
-//! Soak по папке прогона (AC-13) — чистая логика: на входе тексты файлов, на выходе только числа,
+//! Цена защиты и soak по папкам прогонов (AC-13, AC-14) — чистая логика: на входе тексты файлов, на выходе только числа,
 //! порогов здесь нет. Что в папке и как считается каждое поле — docs/modules/bench-internals.md. Вывод — английский (A-47).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,11 +14,19 @@ use crate::summary::percentile;
 const MINUTE_US: i64 = 60_000_000;
 const MIB: f64 = (1u64 << 20) as f64;
 
+/// Поля `meta.json`, которые `report` не читает.
+#[derive(Deserialize)]
+struct Extra {
+    window_ms: Option<u64>,
+    memory_mib: Option<u64>,
+}
+
 #[derive(Deserialize)]
 struct Sample {
     at_us: i64,
     status: Option<Status>,
     pool_used: u64,
+    pool_sent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -108,13 +116,39 @@ pub struct Soak {
     closed: Vec<f64>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Point {
+    pub protected: bool,
+    pub window_ms: Option<u64>,
+    pub memory_mib: u64,
+    pub seconds: f64,
+    pub rps: f64,
+    pub p50_us: Option<i64>,
+    pub p99_us: Option<i64>,
+    pub epochs: u64,
+    pub epochs_per_s: f64,
+    pub pool_mib_s: Option<f64>,
+    pub epoch_mib: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Curve {
+    pub header: Header,
+    pub points: Vec<Point>,
+    pub violations: Vec<Found>,
+    pub unread: usize,
+    pub notes: Vec<String>,
+}
+
 /// То, что из одной папки нужно обоим отчётам.
 struct Run {
     base: report::Report,
+    extra: Extra,
     /// От первой до последней операции клиентов, часы bench.
     from: i64,
     to: i64,
     loads: Vec<Load>,
+    kinds: BTreeSet<String>,
     /// Выборки внутри нагрузки, по времени; их не меньше двух.
     samples: Vec<Sample>,
     /// Счётчики: разность первой и последней выборки; без защиты — нули.
@@ -130,6 +164,8 @@ fn run(folder: &Folder) -> Result<Run, String> {
     if !base.faults.is_empty() {
         return Err("faults.jsonl: a cost run must have no faults".into());
     }
+    let meta = folder.get("meta.json").ok_or("no meta.json")?;
+    let extra: Extra = serde_json::from_str(meta).map_err(|e| format!("meta.json: {e}"))?;
     let loads = report::loads(folder)?;
     let (from, to) = report::span(&loads);
     if from >= to {
@@ -171,6 +207,7 @@ fn run(folder: &Folder) -> Result<Run, String> {
         let lives: Vec<(i64, i64)> = loads.iter().filter_map(|l| l.life).collect();
         events = report::one_unit(report::lines(folder, "events.jsonl")?, offset, &lives)?;
     }
+    let kinds = loads.iter().map(|l| report::kind_of(l.name).to_owned()).collect();
     let loads = loads
         .iter()
         .map(|l| {
@@ -178,7 +215,7 @@ fn run(folder: &Folder) -> Result<Run, String> {
             Load { name: l.name.to_owned(), rps: s.rps, p50_us: s.p50_us, p95_us: s.p95_us, p99_us: s.p99_us }
         })
         .collect();
-    Ok(Run { base, from, to, loads, samples, counted, offset, events })
+    Ok(Run { base, extra, from, to, loads, kinds, samples, counted, offset, events })
 }
 
 fn seconds(us: i64) -> f64 {
@@ -282,6 +319,94 @@ pub fn soak(folder: &Folder) -> Result<Soak, String> {
     })
 }
 
+/// МиБ/с в пул по первой и последней выборке, где он известен. Число стало меньше — соединение сменилось.
+fn pool_rate(samples: &[Sample]) -> Result<f64, &'static str> {
+    let sent: Vec<(i64, u64)> = samples.iter().filter_map(|s| Some((s.at_us, s.pool_sent?))).collect();
+    if sent.windows(2).any(|w| w[1].1 < w[0].1) {
+        return Err("pool_sent went down (the pool connection was replaced)");
+    }
+    match (sent.first(), sent.last()) {
+        (Some(a), Some(b)) if b.0 > a.0 => Ok((b.1 - a.1) as f64 / MIB / seconds(b.0 - a.0)),
+        _ => Err("fewer than two samples with pool_sent"),
+    }
+}
+
+pub fn curve(folders: &[Folder]) -> Result<Curve, String> {
+    let mut header = Header::default();
+    let (mut points, mut violations, mut unread, mut notes) = (Vec::new(), Vec::new(), 0, Vec::new());
+    let mut same = None;
+    for (i, folder) in folders.iter().enumerate() {
+        let number = i + 1;
+        let of_folder = |e: String| format!("folder {number}: {e}");
+        let run = run(folder).map_err(of_folder)?;
+        let h = run.base.header;
+        let memory_mib = run.extra.memory_mib.ok_or_else(|| of_folder("meta.json: no memory_mib".into()))?;
+        let window_ms = match (h.protected, run.extra.window_ms) {
+            (false, _) => None,
+            (true, Some(ms)) => Some(ms),
+            (true, None) => return Err(of_folder("meta.json: protected run without window_ms".into())),
+        };
+        let shared = [
+            ("commit", h.commit.clone()),
+            ("virtax", h.virtax.clone()),
+            ("hardware", h.hardware.clone()),
+            ("dead_after_s", h.dead_after_s.clone()),
+            ("layout", h.layout.clone()),
+            ("memory_mib", BTreeSet::from([memory_mib.to_string()])),
+            ("load kind", run.kinds),
+        ];
+        let expected = same.get_or_insert_with(|| shared.clone());
+        if let Some(((name, _), _)) = shared.iter().zip(expected.iter()).find(|(a, b)| a != b) {
+            return Err(of_folder(format!("{name} differs from folder 1: not points of one curve")));
+        }
+        header.date.extend(h.date);
+        header.commit = h.commit;
+        header.virtax = h.virtax;
+        header.hardware = h.hardware;
+        header.dead_after_s = h.dead_after_s;
+        header.layout = h.layout;
+        header.protected |= h.protected;
+
+        if points.iter().any(|p: &Point| p.window_ms == window_ms) {
+            return Err(of_folder(format!("a second folder for the point \"{}\"", label(window_ms))));
+        }
+        let (a, b) = (&run.samples[0], &run.samples[run.samples.len() - 1]);
+        let epochs_per_s = run.counted.epochs as f64 / seconds(b.at_us - a.at_us).max(f64::MIN_POSITIVE);
+        let pool_mib_s = match pool_rate(&run.samples) {
+            Ok(rate) => Some(rate),
+            Err(why) => {
+                notes.push(format!("{}: no pool traffic number: {why}", label(window_ms)));
+                None
+            }
+        };
+        if run.loads.len() > 1 {
+            notes.push(format!("{}: several loads, rps is their sum, latencies the worst", label(window_ms)));
+        }
+        points.push(Point {
+            protected: h.protected,
+            window_ms,
+            memory_mib,
+            seconds: seconds(run.to - run.from),
+            rps: run.loads.iter().map(|l| l.rps).sum(),
+            p50_us: run.loads.iter().filter_map(|l| l.p50_us).max(),
+            p99_us: run.loads.iter().filter_map(|l| l.p99_us).max(),
+            epochs: run.counted.epochs,
+            epochs_per_s,
+            pool_mib_s,
+            epoch_mib: pool_mib_s.filter(|_| epochs_per_s > 0.0).map(|rate| rate / epochs_per_s),
+        });
+        unread += run.base.losses.unread;
+        violations.extend(run.base.violations.into_iter().map(|f| Found { folder: number, ..f }));
+        notes.extend(run.base.notes.into_iter().map(|n| format!("{}: {n}", label(window_ms))));
+    }
+    points.sort_by_key(|p| p.window_ms);
+    Ok(Curve { header, points, violations, unread, notes })
+}
+
+fn label(window_ms: Option<u64>) -> String {
+    window_ms.map_or_else(|| "no protection".into(), |ms| format!("{ms} ms"))
+}
+
 fn head(out: &mut String, title: &str, h: &Header) -> std::fmt::Result {
     writeln!(out, "# {title}\n")?;
     h.list(out, ["date", "commit", "virtax", "hardware", "dead_after, s", "layout"])
@@ -356,5 +481,51 @@ impl Soak {
     pub fn svg(&self) -> String {
         let epochs: Vec<(f64, f64)> = self.epoch_ms.iter().map(|m| (m.minute as f64 + 0.5, m.p50)).collect();
         plot::soak(self.seconds / 60.0, &self.used, &epochs, &self.closed)
+    }
+}
+
+impl Text for Curve {
+    fn found(&self) -> &[Found] {
+        &self.violations
+    }
+
+    fn write(&self, out: &mut String) -> std::fmt::Result {
+        head(out, "Cost of protection", &self.header)?;
+        writeln!(
+            out,
+            "\n| coalescing window | time, s | requests/s | p50, ms | p99, ms | epochs/s | to pool, MiB/s | per epoch, MiB | \
+             machine memory, MiB |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        )?;
+        for p in &self.points {
+            writeln!(
+                out,
+                "| {} | {:.0} | {:.0} | {} | {} | {:.2} | {} | {} | {} |",
+                label(p.window_ms),
+                p.seconds,
+                p.rps,
+                cell(ms(p.p50_us), 1),
+                cell(ms(p.p99_us), 1),
+                p.epochs_per_s,
+                cell(p.pool_mib_s, 1),
+                cell(p.epoch_mib, 2),
+                p.memory_mib
+            )?;
+        }
+        tail(out, &self.violations, self.unread, &self.notes)
+    }
+}
+
+impl Curve {
+    pub fn svg(&self) -> String {
+        let bars = self.points.iter().map(|p| plot::Category {
+            name: label(p.window_ms),
+            bare: !p.protected,
+            rps: p.rps,
+            p50_ms: ms(p.p50_us),
+            p99_ms: ms(p.p99_us),
+            sent: p.pool_mib_s.filter(|_| p.protected),
+            whole: p.protected.then_some(p.memory_mib as f64 * p.epochs_per_s),
+        });
+        plot::curve(&bars.collect::<Vec<_>>())
     }
 }

@@ -46,8 +46,9 @@
   идёт в `losses.in_window` (у кончившихся раньше остаётся в `unread`), отказ в `faults[]` — `lost: true`, оборванное им —
   в `connections.*.lost`, а не в `closed`.
 
-- `lazarus-bench soak ПАПКА --out БАЗА` — soak (AC-13): БАЗА.json, .md и .svg, вывод английский (A-47). Только числа,
-  порогов нет. Коды как у `report`; поля и расчёт — `bench-internals.md`.
+- `lazarus-bench soak ПАПКА --out БАЗА` и `lazarus-bench curve ПАПКА… --out БАЗА` — soak (AC-13) и цена защиты (AC-14):
+  БАЗА.json, .md и .svg, вывод английский (A-47). Только числа, порогов нет. Коды как у `report`. Папка `curve` — одна
+  точка; поля и расчёт — `bench-internals.md`.
 
 Группы (ADR-0018): `plain` — keepalive 1 с; `capped` — ещё `TCP_RTO_MAX_MS` и `TCP_USER_TIMEOUT`; `--clients` делится
 пополам. Ядро без `TCP_RTO_MAX_MS` — причина в `capped_refused`.
@@ -65,7 +66,7 @@
   контрольного прогона (`protected: false`) не читаются.
 - `faults.jsonl` — `{"kind","node","from_us","to_us"}` по часам bench.
 
-Для `soak` (`faults.jsonl` пуст) ещё:
+Для `soak` и `curve` (`faults.jsonl` пуст): в `meta.json` ещё `window_ms` (без защиты `null`) и `memory_mib`;
 `samples.jsonl` — `{"at_us","status": ответ lazarus status --json МАШИНА | null,"pool_used","pool_sent": байт | null}`;
 `gaps.txt` (может не быть) — остановки машины, мс, по числу в строке.
 

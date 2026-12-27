@@ -1,12 +1,25 @@
-//! Рисунок `soak`: SVG своим кодом, без скриптов и подсказок. На каждом поле одна ось Y.
+//! Рисунки `soak` и `curve`: SVG своим кодом, без скриптов и подсказок. На каждом поле одна ось Y.
 
 use std::fmt::Write as _;
 
 const FIRST: &str = "#257de0";
+const SECOND: &str = "#f47230";
+const BARE: &str = "#c2c2c2";
 const INK: &str = "#191919";
 const MUTED: &str = "#666666";
 const GRID: &str = "#e7e7e7";
 const AXIS: &str = "#c2c2c2";
+
+/// Точка кривой; `None` не рисуется.
+pub(crate) struct Category {
+    pub name: String,
+    pub bare: bool,
+    pub rps: f64,
+    pub p50_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub sent: Option<f64>,
+    pub whole: Option<f64>,
+}
 
 /// Область графика внутри рисунка и её ось Y: от `low` до `high`, у логарифмической — в десятичных логарифмах.
 struct Panel {
@@ -56,6 +69,11 @@ impl Svg {
 
     fn title(&mut self, x: f64, y: f64, text: &str) {
         self.put(format_args!("<text x=\"{x:.1}\" y=\"{y:.1}\" font-size=\"13\" fill=\"{INK}\">{text}</text>"));
+    }
+
+    fn legend(&mut self, x: f64, y: f64, color: &str, text: &str) {
+        self.put(format_args!("<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"4\" fill=\"{color}\"/>", x + 4.0, y - 4.0));
+        self.text(x + 12.0, y, "start", INK, text);
     }
 
     fn line(&mut self, from: (f64, f64), to: (f64, f64), color: &str) {
@@ -183,4 +201,84 @@ pub(crate) fn soak(minutes: f64, used: &[(f64, f64)], epochs: &[(f64, f64)], clo
     }
     svg.text(left + width / 2.0, top + height + 32.0, "middle", MUTED, "minutes under load");
     svg.end()
+}
+
+pub(crate) fn curve(points: &[Category]) -> String {
+    let (top, width, height) = (70.0, 240.0, 220.0);
+    let mut svg = Svg::new(960, 340);
+    let slot = width / points.len().max(1) as f64;
+    let x_of = |panel: &Panel, i: usize| panel.x + slot * (i as f64 + 0.5);
+    let categories = |svg: &mut Svg, panel: &Panel| {
+        for (i, point) in points.iter().enumerate() {
+            // «no protection» в одну строку не помещается.
+            for (row, word) in point.name.splitn(if point.bare { 2 } else { 1 }, ' ').enumerate() {
+                svg.text(x_of(panel, i), top + height + 16.0 + 13.0 * row as f64, "middle", MUTED, word);
+            }
+        }
+    };
+
+    let (panel, ticks) = linear(56.0, top, width, height, points.iter().map(|p| p.rps));
+    svg.title(20.0, 24.0, "Throughput, requests/s");
+    svg.frame(&panel, &ticks);
+    for (i, point) in points.iter().enumerate() {
+        let color = if point.bare { BARE } else { FIRST };
+        svg.bar(&panel, x_of(&panel, i), (slot - 8.0).clamp(1.0, 24.0), point.rps, color);
+        svg.text(x_of(&panel, i), panel.y_of(point.rps) - 4.0, "middle", INK, &format!("{:.0}", point.rps));
+    }
+    categories(&mut svg, &panel);
+
+    let values = points.iter().flat_map(|p| [p.p50_ms, p.p99_ms]).flatten();
+    let (panel, ticks) = linear(370.0, top, width, height, values);
+    svg.title(334.0, 24.0, "Latency, ms");
+    svg.legend(334.0, 44.0, FIRST, "p50");
+    svg.legend(384.0, 44.0, SECOND, "p99");
+    svg.frame(&panel, &ticks);
+    let series = |of: fn(&Category) -> Option<f64>| -> Vec<(usize, f64)> {
+        points.iter().enumerate().filter_map(|(i, p)| Some((i, of(p)?))).collect()
+    };
+    let pair = [(series(|p| p.p50_ms), FIRST), (series(|p| p.p99_ms), SECOND)];
+    for (values, color) in &pair {
+        let line: Vec<(f64, f64)> = values.iter().map(|&(i, v)| (x_of(&panel, i), panel.y_of(v))).collect();
+        svg.path(&panel, &line, color, false);
+        for (x, y) in line {
+            svg.dot(x, y, color);
+        }
+    }
+    end_labels(&mut svg, &panel, &pair, x_of(&panel, points.len().saturating_sub(1)));
+    categories(&mut svg, &panel);
+
+    let pair = [(series(|p| p.sent.filter(|v| *v > 0.0)), FIRST), (series(|p| p.whole.filter(|v| *v > 0.0)), SECOND)];
+    let all = || pair.iter().flat_map(|(values, _)| values.iter().map(|v| v.1));
+    let low = all().fold(f64::INFINITY, f64::min);
+    let low = if low.is_finite() { low.log10().floor() } else { 0.0 };
+    let high = all().fold(0.0, f64::max).log10().ceil().max(low + 1.0);
+    let panel = Panel { x: 690.0, y: top, w: width, h: height, low, high, log: true };
+    let ticks: Vec<f64> = (low as i32..=high as i32).map(|e| 10f64.powi(e)).collect();
+    svg.title(654.0, 24.0, "Sent to the pool, MiB/s (log scale)");
+    svg.legend(654.0, 44.0, FIRST, "sent");
+    svg.legend(714.0, 44.0, SECOND, "if all memory were copied each epoch");
+    svg.frame(&panel, &ticks);
+    for (values, color) in &pair {
+        for &(i, v) in values {
+            svg.dot(x_of(&panel, i), panel.y_of(v), color);
+        }
+    }
+    end_labels(&mut svg, &panel, &pair, x_of(&panel, points.len().saturating_sub(1)));
+    categories(&mut svg, &panel);
+    svg.end()
+}
+
+/// Числа у последних точек двух рядов, не ближе строки друг к другу.
+fn end_labels(svg: &mut Svg, panel: &Panel, pair: &[(Vec<(usize, f64)>, &str); 2], x: f64) {
+    let mut ends: Vec<(f64, f64)> =
+        pair.iter().filter_map(|(values, _)| values.last()).map(|&(_, v)| (panel.y_of(v), v)).collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if let [upper, lower] = ends.as_mut_slice() {
+        let short_of = (13.0 - (lower.0 - upper.0)).max(0.0);
+        upper.0 -= short_of / 2.0;
+        lower.0 += short_of / 2.0;
+    }
+    for (y, value) in ends {
+        svg.text(x + 9.0, y + 4.0, "start", INK, &short(value));
+    }
 }

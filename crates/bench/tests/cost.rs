@@ -1,4 +1,4 @@
-//! `lazarus-bench soak` на папках прогонов, написанных руками: каждое число известно заранее.
+//! `lazarus-bench soak` и `curve` на папках прогонов, написанных руками: каждое число известно заранее.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,9 +72,7 @@ impl Dir {
         let folder = Self(self.0.join(name));
         fs::create_dir_all(&folder.0).unwrap();
         let protected = window.is_some();
-        let meta = json!({"date": "2026-12-28", "commit": "abc", "virtax": "0.1.18", "hardware": ["cpu 4"], "dead_after_s": 5,
-            "layout": "cluster", "protected": window.is_some()});
-        folder.put("meta.json", &meta.to_string());
+        folder.meta(window, "cpu 4", "2026-12-28");
         let write = |key: &str, call: i64, ret: i64| {
             json!({"client": 1, "conn": 1, "op": "write", "value": key, "key": key, "call_us": call * SECOND,
                 "return_us": ret * SECOND, "outcome": "ok"})
@@ -104,6 +102,12 @@ impl Dir {
                 .put("gaps.txt", "3.0\n9.5\n7.0\n100.0\n1.0\n");
         }
         folder.0.clone()
+    }
+
+    fn meta(&self, window: Option<u64>, hardware: &str, date: &str) {
+        let meta = json!({"date": date, "commit": "abc", "virtax": "0.1.18", "hardware": [hardware], "dead_after_s": 5,
+            "layout": "cluster", "protected": window.is_some(), "window_ms": window, "memory_mib": 512});
+        self.put("meta.json", &meta.to_string());
     }
 }
 
@@ -180,19 +184,55 @@ fn soak_takes_numbers_from_samples_inside_the_load() {
 }
 
 #[test]
+fn curve_has_a_point_per_folder_and_the_bare_one_first() {
+    let dir = Dir::new("curve");
+    let (slow, bare, fast) = (dir.run("a", Some(100)), dir.run("b", None), dir.run("c", Some(20)));
+    let done = bench("curve", &[&slow, &bare, &fast], &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    let point = |protected: bool, window: Value, epochs: u64, per_s: f64, epoch_mib: Value| {
+        json!({"protected": protected, "window_ms": window, "memory_mib": 512, "seconds": 120.0, "rps": 250.5,
+            "p50_us": 1500, "p99_us": 9000, "epochs": epochs, "epochs_per_s": per_s, "pool_mib_s": 1.0,
+            "epoch_mib": epoch_mib})
+    };
+    let want = json!([
+        point(false, Value::Null, 0, 0.0, Value::Null),
+        point(true, json!(20), 3, 0.025, json!(40.0)),
+        point(true, json!(100), 3, 0.025, json!(40.0)),
+    ]);
+    assert_eq!(done.json["points"], want);
+    assert_eq!(done.json["header"]["protected"], json!(true));
+    let row = "| 20 ms | 120 | 250 | 1.5 | 9.0 | 0.03 | 1.0 | 40.00 | 512 |";
+    assert!(done.md.contains(row), "{}", done.md);
+    let drawn = texts(&done.svg);
+    // Столбики RPS, концы линий задержки, последние точки трафика: 1 МиБ/с и 512 × 0,025.
+    for label in ["250", "1.5", "9", "1", "12.8", "no", "protection", "20 ms", "Sent to the pool, MiB/s (log scale)"] {
+        assert!(drawn.contains(&label), "нет «{label}» среди {drawn:?}");
+    }
+    // Без защиты в третьем поле пусто: по две точки на ряд, а на задержке по три.
+    assert_eq!(done.svg.matches("r=\"5\"").count(), 3 + 3 + 2 + 2);
+    english(&done);
+}
+
+#[test]
 fn folders_that_do_not_make_a_report_are_refused_with_a_reason() {
     let dir = Dir::new("refused");
-    let guarded = dir.run("guarded", Some(20));
+    let (bare, guarded) = (dir.run("bare", None), dir.run("guarded", Some(20)));
     let refused = |command: &str, folders: &[&PathBuf], why: &str| {
         let done = bench(command, folders, &dir);
         assert_eq!(done.code, 2, "{why}: {}", done.errors);
         assert!(done.errors.contains(why), "нет «{why}» в {}", done.errors);
         assert!(done.md.is_empty() && done.svg.is_empty() && done.json.is_null(), "{why}: файлы записаны");
     };
+    let other = dir.run("other", Some(50));
+    Dir(other.clone()).meta(Some(50), "cpu 8", "2026-12-28");
+    refused("curve", &[&bare, &other], "hardware differs");
+    Dir(other.clone()).meta(Some(20), "cpu 4", "2026-12-29");
+    refused("curve", &[&guarded, &other], "a second folder for the point \"20 ms\"");
     let mut restarted = samples(true);
     restarted[4]["status"]["run"] = json!("r2");
     Dir(guarded.clone()).put("samples.jsonl", &lines(&restarted));
     refused("soak", &[&guarded], "the controller run changed");
+    refused("curve", &[&guarded], "the controller run changed");
     Dir(guarded.clone()).put("samples.jsonl", &lines(&samples(true)[..2]));
     refused("soak", &[&guarded], "fewer than two samples");
 }
@@ -205,4 +245,17 @@ fn missing_numbers_are_null_with_a_note() {
     let done = bench("soak", &[&folder], &dir);
     assert_eq!((done.code, &done.json["pauses_ms"]), (0, &Value::Null), "{}", done.errors);
     assert_eq!(done.json["notes"], json!(["no gaps.txt: machine pauses are unknown"]));
+
+    let mut unseen = samples(true);
+    unseen.iter_mut().for_each(|s| s["pool_sent"] = Value::Null);
+    let mut replaced = samples(true);
+    replaced[3]["pool_sent"] = json!(0);
+    for (rows, why) in [(unseen, "fewer than two samples with pool_sent"), (replaced, "pool_sent went down")] {
+        Dir(folder.clone()).put("samples.jsonl", &lines(&rows));
+        let done = bench("curve", &[&folder], &dir);
+        let point = &done.json["points"][0];
+        assert_eq!((done.code, &point["pool_mib_s"], &point["epoch_mib"]), (0, &Value::Null, &Value::Null), "{why}");
+        assert!(done.json["notes"][0].as_str().unwrap().contains(why), "{}", done.json["notes"]);
+        assert!(done.md.contains("| — | — | 512 |"), "{}", done.md);
+    }
 }
