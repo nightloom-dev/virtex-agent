@@ -223,10 +223,6 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
         if r.outcome == Outcome::Ok && r.return_us.is_none() {
             return Err(format!("ключ {}: операция ok без времени ответа", r.key));
         }
-        // Часы нагрузки монотонные: такой строки она не пишет, файл испорчен.
-        if r.return_us.is_some_and(|at| at < r.call_us) {
-            return Err(format!("ключ {}: ответ раньше вызова в {}", r.key, r.call_us));
-        }
         keys.entry(&r.key).or_default().push(r);
     }
     let faults = failures.faults.iter().map(|f| failures.class(*f)).collect();

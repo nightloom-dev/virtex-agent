@@ -321,6 +321,11 @@ fn history_lines_round_trip_and_broken_lines_are_errors() {
     assert!(text.starts_with(r#"{"client":1,"conn":1,"op":"write","value":"1","key":"k","#), "{text}");
     assert_eq!(parse(&text).unwrap(), h);
     assert!(parse(&text[..text.len() - 5]).unwrap_err().starts_with("строка 6"));
+    let last = |call, ret| {
+        let line = serde_json::to_string(&rec(w("2"), call, ret, Outcome::Fail)).unwrap();
+        parse(&(text.clone() + &line)).map(|all| all.len())
+    };
+    assert_eq!((last(7, 7), last(7, 6)), (Ok(7), Err("строка 7: ответ раньше вызова".into())));
 }
 
 #[test]
@@ -331,8 +336,6 @@ fn malformed_histories_are_refused() {
     let mut h = seq(vec![w("1")]);
     h[0].return_us = None;
     assert!(check(&h, none).is_err());
-    let at = |call, ret| check(&[rec(w("1"), call, ret, Outcome::Fail)], none).map(|_| ());
-    assert_eq!((at(7, 7), at(7, 6)), (Ok(()), Err("ключ k: ответ раньше вызова в 7".into())));
 }
 
 fn at(t: i64) -> Fault {

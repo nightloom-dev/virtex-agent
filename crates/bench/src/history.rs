@@ -47,9 +47,14 @@ pub struct Record {
     pub outcome: Outcome,
 }
 
-/// Разбор файла истории. Битая строка, в том числе оборванная последняя, — ошибка, а не пропуск.
+/// Разбор файла истории. Битая строка, в том числе оборванная последняя, — ошибка, а не пропуск. Ответ раньше вызова —
+/// тоже: часы нагрузки монотонные, она такого не пишет.
 pub fn parse(text: &str) -> Result<Vec<Record>, String> {
-    jsonl(text)
+    let history: Vec<Record> = jsonl(text)?;
+    match history.iter().position(|r| r.return_us.is_some_and(|at| at < r.call_us)) {
+        Some(n) => Err(format!("строка {}: ответ раньше вызова", n + 1)),
+        None => Ok(history),
+    }
 }
 
 /// То же для любого построчного JSON прогона.
