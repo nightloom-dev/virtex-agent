@@ -13,7 +13,7 @@ use virtax::{DiskId, Phase, PublicPort};
 
 use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Failure, STANDBY, WORKER};
-use crate::failover::{Decision, Raise, UNIT};
+use crate::failover::{Clean, Decision, Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
 use crate::past::Midway;
 use crate::unit::{ask, taken, within};
@@ -35,6 +35,9 @@ pub(crate) struct Recovery {
     pub(crate) point: String,
     /// Незакрытое окно, в котором потеряли машину.
     pub(crate) window: Option<WindowKind>,
+    /// Плановый переезд (ADR-0023), а не отказ: прежний воркер, и поднимают на нём один раз. Не вышло — машина потеряна, и
+    /// следующее поколение идёт по ADR-0006.
+    pub(crate) planned: bool,
     pub(crate) place: Arc<Mutex<Place>>,
     pub(crate) alarms: Alarms,
     pub(crate) memo: Mutex<Memo>,
@@ -54,6 +57,8 @@ pub(crate) struct Memo {
     lingers: Option<Instant>,
     /// Старая машина не удалена, а отделена (ADR-0022).
     detached: bool,
+    /// Чистая копия с содержимым этой точки. Только на первую попытку: дальше диски самой точки, они верны всегда.
+    clean: Option<Clean>,
 }
 
 impl Memo {
@@ -63,6 +68,13 @@ impl Memo {
         let record = Record { disks: midway.disks, ports: midway.ports };
         let told = if midway.fenced { Step::Verdict } else { Step::Unspecified };
         Self { record: Some(record), told: told.into(), detached: midway.detached, ..Self::default() }
+    }
+
+    /// Переезд на чистую копию `clean`; `before` — прошлый, который новую машину так и не создал: старой уже нет, и что
+    /// у неё было, помнит он.
+    pub(crate) fn new(clean: Option<Clean>, before: Option<&Recovery>) -> Self {
+        let record = before.and_then(|before| lock(&before.memo).record.clone());
+        Self { clean, record, ..Self::default() }
     }
 }
 
@@ -77,6 +89,7 @@ struct Record {
 pub(crate) struct Raised {
     pub(crate) machine: String,
     /// Диски машины, на смену которой она поднята; отделённая удаляется вместе со своими, и здесь их нет.
+    /// Не создана, и `machine` прежняя — копии, что для неё сделали.
     pub(crate) disks: Vec<DiskId>,
     /// Ответ её агента; `None` — машина остановилась или пропала, не дождавшись его.
     pub(crate) status: Option<StatusAnswer>,
@@ -93,7 +106,8 @@ impl Recovery {
         }
         memo.told = step as i32;
         let machine = if step >= Step::Created { memo.made.clone() } else { String::new() };
-        let told = FailoverStep { step: step.into(), term: self.term, epoch: self.epoch, machine, planned: false };
+        let told =
+            FailoverStep { step: step.into(), term: self.term, epoch: self.epoch, machine, planned: self.planned };
         common.journal.record(&self.unit, What::Failover(told));
     }
 
@@ -215,12 +229,22 @@ impl Recovery {
         let record = record.ok_or_else(|| Failure::Refused("подъём без решения о failover".to_owned()))?;
         // Старую машину мог удалить прошлый запуск, не успев об этом сказать.
         self.tell(common, Step::Fenced);
-        let copies = within(limit, cloud.copy_disks(&self.point, self.term, &record.disks)).await?;
+        let clean = lock(&self.memo).clean.take();
+        let copying = cloud.copy_disks(&self.point, self.term, &record.disks, clean.as_ref());
+        let copies = within(limit, copying).await?;
         self.tell(common, Step::Disks);
         let marks = [(STANDBY, self.standby.as_str()), (WORKER, self.to.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
         let raised = cloud.raise(&self.point, &copies, &how);
-        let machine = within(limit, raised).await?;
+        let machine = match within(limit, raised).await {
+            Err(Failure::Refused(why)) if self.planned => {
+                tracing::warn!(unit = self.unit, why, "переезд: новую машину не создать");
+                // Копии остались без машины: уйдут вместе с дисками старой.
+                let disks = copies.into_values().collect();
+                return Ok(Raised { machine: self.old.clone(), disks, status: None, epoch: 0 });
+            }
+            made => made?,
+        };
         lock(&self.memo).made.clone_from(&machine);
         lock(&self.place).machine.clone_from(&machine);
         // В `Status` машина, её воркер и будущий резервный меняются вместе (ADR-0006).
@@ -238,12 +262,21 @@ impl Recovery {
             let disks = record.disks.values().filter(|_| !self.detached()).cloned().collect();
             Raised { machine: machine.clone(), disks, status, epoch }
         };
-        if !self.start(common, &machine, &record.ports).await? {
+        let up = async {
+            match self.start(common, &machine, &record.ports).await? {
+                true => self.agent(common, &machine).await,
+                false => Ok(None),
+            }
+        };
+        let up = tokio::select! {
+            up = up => up,
+            () = self.dies(common) => Ok(None),
+        };
+        if let (Err(why), true) = (&up, self.planned) {
+            tracing::warn!(unit = self.unit, machine, ?why, "переезд: новую машину не поднять");
             return Ok(raised(None, 0));
         }
-        let Some(status) = self.agent(common, &machine).await? else {
-            return Ok(raised(None, 0));
-        };
+        let Some(status) = up? else { return Ok(raised(None, 0)) };
         if status.boot_id != self.boot_id {
             return Ok(raised(Some(status), 0));
         }
@@ -263,6 +296,10 @@ impl Recovery {
         let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
         let start_within = common.settings.start_within;
         let started = within(start_within + limit, cloud.running(machine, start_within)).await;
+        // Машину переезда не удаляем: по её записи следующее поколение узнаёт, что защиту не кончили.
+        if self.planned {
+            return started.map(|()| true);
+        }
         let why = started.as_ref().err().map(|(Failure::Retry(why) | Failure::Refused(why))| why.clone());
         // Срок уже выждан: тревога сразу.
         if why.is_some() {
@@ -280,6 +317,13 @@ impl Recovery {
             }
         }
         started.map(|()| true)
+    }
+
+    /// Кончается, когда кластер счёл мёртвым воркер, на котором поднимают машину переезда.
+    async fn dies(&self, common: &Common) {
+        while !self.planned || !common.gone(&self.to) {
+            tokio::time::sleep(common.settings.poll).await;
+        }
     }
 
     /// Даёт новой машине агента и дожидается его ответа. `None` — на воркере её нет (ADR-0022).
