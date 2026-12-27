@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1419,6 +1420,7 @@ async fn attempt(
     let worker = worker.to_string();
     if !resumed {
         known_worker(common, standby).await?;
+        nameable(common, &machine).await?;
     }
     cloud.add_guest(id).await?;
     let began = Instant::now();
@@ -1442,6 +1444,34 @@ async fn attempt(
     let epoch = taken(&cloud.points(id).await?, &status);
     let (boot_id, dropped, name) = (status.boot_id, status.dropped, machine.name);
     Ok(Done::Prepared(Ok(Armed { worker, boot_id, term, epoch, name, dropped })))
+}
+
+/// Failover создаёт машину с теми же адресами, а первый, второй и последний в своём блоке сети virtax раздаёт сам, но
+/// назвать при `Create` не даёт (A-44): защита такой машины была бы ложной.
+async fn nameable(common: &Common, machine: &virtax::Machine) -> Result<(), Failure> {
+    for device in &machine.shape.devices {
+        let virtax::Device::Net(net) = device else { continue };
+        let Some(range) = common.cloud.range(net.network.as_ref()).await? else { continue };
+        if let Some(address) = net.address.as_deref().filter(|address| reserved(&range, address)) {
+            return Err(Failure::Refused(format!(
+                "адрес {address} карты {} — первый, второй или последний в сети {range}: назвать его при Create virtax не \
+                 даст, и failover машину не поднимет. Создайте машину с явным адресом или возьмите сеть без range",
+                net.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Первый, второй или последний адрес блока `a.b.c.d/n`.
+fn reserved(range: &str, address: &str) -> bool {
+    let parsed = || {
+        let (base, prefix) = range.split_once('/')?;
+        let host = u32::MAX.checked_shr(prefix.parse().ok()?).unwrap_or(0);
+        let first = u32::from(base.parse::<Ipv4Addr>().ok()?) & !host;
+        Some([first, first.saturating_add(1), first | host].contains(&address.parse::<Ipv4Addr>().ok()?.into()))
+    };
+    parsed().unwrap_or(false)
 }
 
 /// Последний занятый номер эпохи: её уже запечатал агент или для неё снимали точку (ADR-0016).
