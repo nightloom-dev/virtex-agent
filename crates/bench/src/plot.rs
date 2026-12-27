@@ -249,13 +249,16 @@ pub(crate) fn curve(points: &[Category]) -> String {
     };
     let pair = [(series(|p| p.p50_ms), FIRST), (series(|p| p.p99_ms), SECOND)];
     for (values, color) in &pair {
-        let line: Vec<(f64, f64)> = values.iter().map(|&(i, v)| (x_of(&panel, i), panel.y_of(v))).collect();
-        svg.path(&panel, &line, color, false);
-        for (x, y) in line {
-            svg.dot(x, y, color);
+        // Точки без числа в ряду нет: на ней линия рвётся.
+        for run in values.chunk_by(|a, b| a.0 + 1 == b.0) {
+            let line: Vec<(f64, f64)> = run.iter().map(|&(i, v)| (x_of(&panel, i), panel.y_of(v))).collect();
+            svg.path(&panel, &line, color, false);
+            for (x, y) in line {
+                svg.dot(x, y, color);
+            }
         }
     }
-    end_labels(&mut svg, &panel, &pair, x_of(&panel, points.len().saturating_sub(1)));
+    end_labels(&mut svg, &panel, &pair, |i| x_of(&panel, i));
     categories(&mut svg, &panel);
 
     let pair = [(series(|p| p.sent.filter(|v| *v > 0.0)), FIRST), (series(|p| p.whole.filter(|v| *v > 0.0)), SECOND)];
@@ -274,22 +277,24 @@ pub(crate) fn curve(points: &[Category]) -> String {
             svg.dot(x_of(&panel, i), panel.y_of(v), color);
         }
     }
-    end_labels(&mut svg, &panel, &pair, x_of(&panel, points.len().saturating_sub(1)));
+    end_labels(&mut svg, &panel, &pair, |i| x_of(&panel, i));
     categories(&mut svg, &panel);
     svg.end()
 }
 
-/// Числа у последних точек двух рядов, не ближе строки друг к другу.
-fn end_labels(svg: &mut Svg, panel: &Panel, pair: &[(Vec<(usize, f64)>, &str); 2], x: f64) {
-    let mut ends: Vec<(f64, f64)> =
-        pair.iter().filter_map(|(values, _)| values.last()).map(|&(_, v)| (panel.y_of(v), v)).collect();
-    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if let [upper, lower] = ends.as_mut_slice() {
-        let short_of = (13.0 - (lower.0 - upper.0)).max(0.0);
-        upper.0 -= short_of / 2.0;
-        lower.0 += short_of / 2.0;
+/// Числа у последних точек двух рядов, каждое у своей точки; в одном столбце — не ближе строки друг к другу.
+fn end_labels(svg: &mut Svg, panel: &Panel, pair: &[(Vec<(usize, f64)>, &str); 2], x_of: impl Fn(usize) -> f64) {
+    let mut ends: Vec<(usize, f64, f64)> =
+        pair.iter().filter_map(|(values, _)| values.last()).map(|&(i, v)| (i, panel.y_of(v), v)).collect();
+    ends.sort_by(|a, b| a.1.total_cmp(&b.1));
+    if let [upper, lower] = ends.as_mut_slice()
+        && upper.0 == lower.0
+    {
+        let short_of = (13.0 - (lower.1 - upper.1)).max(0.0);
+        upper.1 -= short_of / 2.0;
+        lower.1 += short_of / 2.0;
     }
-    for (y, value) in ends {
-        svg.text(x + 9.0, y + 4.0, "start", INK, &short(value));
+    for (i, y, value) in ends {
+        svg.text(x_of(i) + 9.0, y + 4.0, "start", INK, &short(value));
     }
 }

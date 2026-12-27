@@ -214,6 +214,32 @@ fn curve_has_a_point_per_folder_and_the_bare_one_first() {
 }
 
 #[test]
+fn a_curve_point_without_a_number_has_no_label_and_breaks_the_line() {
+    let dir = Dir::new("curve-gap");
+    let folders = [dir.run("bare", None), dir.run("a", Some(20)), dir.run("b", Some(50)), dir.run("c", Some(100))];
+    // У 20 мс нет задержки, у 100 мс — трафика: соединение с пулом сменилось.
+    let load = folders[1].join("load-redis-1.json");
+    let mut summary: Value = serde_json::from_str(&fs::read_to_string(&load).unwrap()).unwrap();
+    (summary["p50_us"], summary["p99_us"]) = (Value::Null, Value::Null);
+    fs::write(&load, summary.to_string()).unwrap();
+    let mut replaced = samples(true);
+    replaced[3]["pool_sent"] = json!(0);
+    Dir(folders[3].clone()).put("samples.jsonl", &lines(&replaced));
+    let done = bench("curve", &folders.each_ref(), &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    assert_eq!(done.json["points"][3]["pool_mib_s"], Value::Null);
+    // Третье поле начинается с x = 690, столбец — 60: подпись «sent» — у 50 мс, «if all…» — у 100 мс.
+    let label = |x: f64, text: &str| {
+        done.svg.lines().any(|l| l.starts_with(&format!("<text x=\"{x:.1}\"")) && l.contains(&format!(">{text}<")))
+    };
+    assert!(label(690.0 + 60.0 * 2.5 + 9.0, "1") && label(690.0 + 60.0 * 3.5 + 9.0, "12.8"), "{}", done.svg);
+    assert!(!label(690.0 + 60.0 * 3.5 + 9.0, "1"), "{}", done.svg);
+    // Задержка: на 20 мс линия рвётся, по два отрезка на ряд; точек по три, у трафика — две и три.
+    assert_eq!(done.svg.matches("<polyline").count(), 2 * 2);
+    assert_eq!(done.svg.matches("r=\"5\"").count(), 3 + 3 + 2 + 3);
+}
+
+#[test]
 fn folders_that_do_not_make_a_report_are_refused_with_a_reason() {
     let dir = Dir::new("refused");
     let (bare, guarded) = (dir.run("bare", None), dir.run("guarded", Some(20)));
