@@ -3808,6 +3808,314 @@ async fn protection_of_a_raised_machine_ends_with_nothing_left_of_the_old_one() 
     rig.protected(&new).await;
 }
 
+/// Когда меняют контроллер: до метки `off` или после неё.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relieved {
+    Never,
+    Before,
+    After,
+}
+
+const RELIEVED: [Relieved; 3] = [Relieved::Never, Relieved::Before, Relieved::After];
+
+impl Doomed {
+    /// Человек кончает защиту: метка, `stop` и, если `remove`, удаление; контроллер по дороге могут сменить на такой же с
+    /// этими сроками. Ни машины, ни точки сверх того не остаётся, а сама защита уходит из `Status`.
+    async fn called_off(&mut self, machine: &str, remove: bool, relieved: Relieved, settings: Settings) {
+        let anew = |case: &mut Self| {
+            case.hosts = [None, None];
+            (case.rig.link, case.rig.fleet) = fleet_of(&case.rig.cloud, settings);
+            case.rig.at = 0;
+        };
+        if relieved == Relieved::Before {
+            anew(self);
+            self.rig.becomes_any(1).await;
+        }
+        self.rig.cloud.deaf.store(relieved == Relieved::After, Ordering::SeqCst);
+        self.rig.switch_off(machine).await;
+        self.rig.stop(machine).await;
+        if relieved == Relieved::After {
+            self.rig.cloud.deaf.store(false, Ordering::SeqCst);
+            anew(self);
+            // Дальше он знает о машине сам: удалённую раньше, чем он её прочёл, он поднял бы ещё раз.
+            self.rig.pointless().await;
+        }
+        if remove {
+            self.rig.client.machine(machine).remove().await.expect("удаление");
+        }
+        if relieved != Relieved::After {
+            self.rig.state(&self.unit, State::Unspecified).await;
+        }
+        self.rig.becomes_any(0).await;
+        self.rig.pointless().await;
+        tokio::time::sleep(settings.machine.retry * 3).await;
+        let left = if remove { Vec::new() } else { vec![machine.to_owned()] };
+        assert_eq!(self.rig.machines().await, left, "лишних машин нет");
+        assert!(self.rig.fleet.journal().units("").is_empty());
+    }
+}
+
+impl Rig {
+    /// Ждёт, пока в `Status` не станет столько защит.
+    async fn becomes_any(&self, units: usize) {
+        tokio::time::timeout(WITHIN, async {
+            while self.fleet.journal().units("").len() != units {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{:?}", self.fleet.journal().units("")));
+    }
+
+    /// Ждёт, пока в кластере не останется ни одной точки.
+    async fn pointless(&self) {
+        tokio::time::timeout(WITHIN, async {
+            while !self.client.points().list().await.expect("точки").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("точек не осталось");
+    }
+
+    /// Диски, которые удалит уже не точка: замороженные уходят с ней.
+    async fn own_disks(&self) -> usize {
+        self.client.disks().list().await.expect("диски").iter().filter(|disk| !disk.frozen).count()
+    }
+}
+
+/// Из `FAILED` защиту тоже снимают: точка, из которой велели поднимать руками, больше не нужна.
+// Поломки: `failed()` не читает машину; новый запуск не слушает `FAILED`; `made()` не ищет машину по дискам. Проверено.
+#[tokio::test]
+async fn given_up_protection_ends_by_the_label_on_its_last_machine() {
+    for relieved in RELIEVED {
+        let mut case = doomed(settings()).await;
+        let failed = case.given_up().await;
+        case.called_off(&failed.machine, false, relieved, settings()).await;
+        case.rig.client.machine(failed.machine.as_str()).remove().await.expect("удаление");
+        let alarms = case.rig.alarms();
+        assert!(relieved == Relieved::After || alarms.last().is_some_and(|alarm| !alarm.raised), "{alarms:?}");
+        // Стоянка и диск машины: их удаляет тот, кто удалил её. От прочих попыток не осталось ничего.
+        tokio::time::timeout(WITHIN, async { while case.rig.own_disks().await != 2 {} }).await.expect("диски попыток");
+    }
+}
+
+/// Точки нет, и из `FAILED` поднимать не из чего: защиту кончает и метка, и удаление машины без неё. Старый запуск её
+/// бросил или новый — всё равно.
+#[tokio::test]
+async fn protection_failed_without_a_point_ends_with_its_machine() {
+    for (label, anew) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut rig = rig(settings()).await;
+        let (unit, _hosts, _port) = placed(&mut rig).await;
+        rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+        rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+        rig.fake.kill_vmm(&unit).expect("VMM убит");
+        rig.state(&unit, State::Failed).await;
+        if anew {
+            restart(&mut rig).await;
+            rig.state(&unit, State::Failed).await;
+        }
+        if label {
+            rig.switch_off(&unit).await;
+        } else {
+            rig.client.machine(unit.as_str()).remove().await.expect("удаление");
+        }
+        rig.ended(&unit).await;
+    }
+}
+
+/// Метку поставили, а событие о ней прошло мимо: машину теряют раньше первой точки или пятой подряд. Это конец защиты, а не
+/// `FAILED`.
+#[tokio::test]
+async fn machine_switched_off_before_it_is_given_up_is_not_failed() {
+    let mut rig = rig(settings()).await;
+    let (unit, _hosts, _port) = placed(&mut rig).await;
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    rig.cloud.deaf.store(true, Ordering::SeqCst);
+    rig.switch_off(&unit).await;
+    rig.fake.kill_worker(WORKERS[0]);
+    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+    assert!(rig.ended(&unit).await.contains("lazarus.protect=off"));
+
+    let mut case = doomed(settings()).await;
+    lose_new_machines(&mut case, 5).await;
+    let Unit { machine, worker, .. } = case.rig.unit();
+    case.rig.cloud.deaf.store(true, Ordering::SeqCst);
+    case.rig.switch_off(&machine).await;
+    case.rig.fake.kill_worker(&worker);
+    case.rig.inject(CloudEvent::NodeHealth { node: worker, alive: false }).await;
+    let ended = loop {
+        if let Some(What::State(change)) = case.rig.next().await.what
+            && matches!(change.to(), State::Failed | State::Unspecified)
+        {
+            break change;
+        }
+    };
+    assert!(ended.to() == State::Unspecified && ended.why.contains("lazarus.protect=off"), "{ended:?}");
+    case.rig.pointless().await;
+}
+
+/// Агент новой машины молчит, и шаг подъёма повторяется раз в столько.
+fn stubborn() -> Settings {
+    Settings { arm_within: Duration::from_millis(500), ..settings() }
+}
+
+/// Защиту снимают с новой машины посреди подъёма, двадцать раз подряд в каждом порядке и в разные миги шага: ни второй
+/// машины на тех же дисках, ни третьей.
+// Поломки: `recover` не зовёт `called_off`; `Midway.made` всегда `None`; `made()` не ищет машину по дискам. Проверено.
+#[tokio::test(flavor = "multi_thread")]
+async fn label_on_the_new_machine_ends_the_protection_in_the_middle_of_the_failover() {
+    let cases = (0..20).flat_map(|n| RELIEVED.map(|relieved| [(n, false, relieved), (n, true, relieved)])).flatten();
+    let (mut cases, mut running) = (cases, JoinSet::new());
+    loop {
+        while running.len() < 8
+            && let Some((n, remove, relieved)) = cases.next()
+        {
+            running.spawn(async move {
+                let mut case = doomed(stubborn()).await;
+                let made = case.stuck().await.id.to_string();
+                tokio::time::sleep(Duration::from_millis(30 * n)).await;
+                case.called_off(&made, remove, relieved, stubborn()).await;
+                assert!(case.rig.steps(3).is_empty(), "{:?}", case.rig.steps(3));
+            });
+        }
+        let Some(case) = running.join_next().await else { return };
+        case.expect("случай");
+    }
+}
+
+/// Метки новой машины заменили своими посреди подъёма: она та же, и защита кончается на ней, а не на второй такой.
+#[tokio::test]
+async fn new_machine_with_erased_labels_is_still_the_one_being_raised() {
+    for anew in [false, true] {
+        let mut case = doomed(stubborn()).await;
+        let made = case.stuck().await.id.to_string();
+        case.rig.erase(&made).await;
+        if anew {
+            case.restarted().await;
+        } else {
+            tokio::time::sleep(stubborn().arm_within * 2).await;
+        }
+        case.answers();
+        case.rig.state(&case.unit, State::Protected).await;
+        assert_eq!((case.rig.unit().machine, case.rig.machines().await), (made.clone(), vec![made.clone()]));
+        case.rig.labels_back(&made).await;
+        case.rig.gone(&case.old).await;
+    }
+}
+
+/// Старт отменил кластер, и машину мы удалили сами: это не человек снял защиту, поднимаем следующую. А снятую с защиты, чей
+/// старт отменён, не трогаем.
+#[tokio::test]
+async fn machine_removed_after_its_start_was_called_off_is_not_the_end_of_protection() {
+    for off in [false, true] {
+        let mut case = doomed(settings()).await;
+        case.rig.fake.set_delays(Delays { start: HOUR, ..Delays::default() });
+        case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+        let first = case.rig.step(2, Step::Ports).await;
+        case.rig.fake.set_delays(Delays::default());
+        if off {
+            case.rig.switch_off(&first).await;
+        }
+        case.rig.fake.call_off_start(&first, "no room on the worker").expect("отмена");
+        if off {
+            assert!(case.rig.state(&case.unit, State::Unspecified).await.contains("lazarus.protect=off"));
+            assert_eq!(case.rig.machines().await, [first]);
+        } else {
+            case.rig.state(&case.unit, State::Protected).await;
+            let now = case.rig.unit();
+            assert_eq!((now.term, case.rig.machines().await), (2, vec![now.machine.clone()]));
+            assert_ne!(now.machine, first);
+        }
+    }
+}
+
+impl Doomed {
+    /// Старую машину сменила новая, а диск старой занят: его держит чужая машина. Отдаёт её id.
+    async fn busy(&mut self) -> String {
+        self.stuck().await;
+        let disk = self.old.shape.blocks().next().expect("диск").disk.clone();
+        let create = self.rig.client.machines().create_oci(&disk, Size::default()).on(WORKERS[1]);
+        let holder = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+        self.answers();
+        self.rig.state(&self.unit, State::Protected).await;
+        holder.machine().id.to_string()
+    }
+}
+
+/// Сколько раз за это время пробуют удалить диск.
+async fn attempts(rig: &Rig) -> usize {
+    let before = rig.done("remove_disk");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.done("remove_disk") - before
+}
+
+/// Старый диск занят: сколько бы базовых точек ни прошло, уборка у старой машины одна, а снять защиту она не мешает.
+// Поломки: `clean` не помнит, кого убирают; `retire` сам ждёт старых. Проверено.
+#[tokio::test]
+async fn busy_disk_of_the_old_machine_is_tried_by_one_cleanup_and_does_not_hold_the_end() {
+    let mut case = doomed(brisk(pairs(1000))).await;
+    let holder = case.busy().await;
+    let first = attempts(&case.rig).await;
+    assert!(first >= 5, "уборка идёт: {first}");
+    let machine = case.rig.unit().machine;
+    let host = case.hosts[1].take().expect("хост");
+    while closed_windows(&case.rig.unit()) < 5 {
+        case.rig.dirty(&host, &machine, "p").await;
+        case.rig.released(&case.unit).await;
+    }
+    let later = attempts(&case.rig).await;
+    assert!(later <= first * 2, "{first} за секунду после failover, {later} после пяти окон");
+
+    let asked = tokio::time::Instant::now();
+    case.rig.switch_off(&machine).await;
+    case.rig.delete(&machine).await;
+    case.rig.state(&case.unit, State::Unspecified).await;
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    assert!(case.rig.cloud.points(&machine).await.expect("точки").is_empty());
+    assert_eq!(case.rig.fleet.journal().units(""), []);
+    assert!(!case.rig.cloud.points(&case.unit).await.expect("точки").is_empty(), "очередь до точек старой не дошла");
+    case.rig.delete(&holder).await;
+    case.rig.gone(&case.old).await;
+}
+
+/// Точку с решением держит занятый диск, а дальше — рестарт: снятую защиту, чью машину уже удалили, он не поднимает.
+// Поломка: `retire` не кончает решений. Проверено.
+#[tokio::test]
+async fn new_controller_does_not_raise_an_ended_protection_whose_old_disk_is_busy() {
+    let mut case = doomed(settings()).await;
+    let holder = case.busy().await;
+    let machine = case.rig.unit().machine;
+    case.rig.switch_off(&machine).await;
+    case.rig.state(&case.unit, State::Unspecified).await;
+    case.rig.delete(&machine).await;
+    case.restarted().await;
+    // Чей диск, решает теперь та, что его держит.
+    case.rig.points_settle(&case.unit, 0).await;
+    assert_eq!((case.rig.fleet.journal().units(""), case.rig.machines().await), (vec![], vec![holder]));
+}
+
+/// То же решение, а машину с тех пор сменила ещё одна: новый запуск ведёт её, а не поднимает из давней точки.
+// Поломка: `midway` не смотрит на машину более позднего поколения. Проверено.
+#[tokio::test]
+async fn new_controller_keeps_the_last_machine_while_the_disk_of_the_first_is_busy() {
+    let mut case = doomed(settings()).await;
+    let holder = case.busy().await;
+    let second = case.rig.unit().machine;
+    let old = case.rig.record(&second).await;
+    case.rig.fake.kill_vmm(&second).expect("VMM убит");
+    case.rig.failed_over(&case.unit).await;
+    case.rig.gone(&old).await;
+    let third = case.rig.unit();
+    case.restarted().await;
+    case.rig.state(&case.unit, State::Protected).await;
+    let now = case.rig.unit();
+    assert_eq!((&now.machine, now.term), (&third.machine, 3));
+    case.rig.points_settle(&case.unit, 0).await;
+    assert_eq!(BTreeSet::from_iter(case.rig.machines().await), BTreeSet::from([holder, third.machine]));
+}
+
 /// `lazarus.term` стёрт (`--label` заменяет все метки), а агент помнит поколение 2 и меньшее не примет.
 #[tokio::test]
 async fn new_protection_starts_from_the_term_the_agent_remembers() {

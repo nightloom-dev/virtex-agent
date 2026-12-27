@@ -50,6 +50,8 @@ pub(crate) struct Memo {
     record: Option<Record>,
     /// Новая машина.
     made: String,
+    /// Её старт отменил кластер, и удаляем её мы: пропажа — не конец защиты.
+    removing: bool,
     /// Последний записанный в журнал шаг.
     told: i32,
     /// С какого момента шаг не выходит.
@@ -70,8 +72,8 @@ impl Memo {
     pub(crate) fn of(midway: Midway) -> Self {
         let record = Record { disks: midway.disks, ports: midway.ports };
         let told = if midway.fenced { Step::Verdict } else { Step::Unspecified };
-        let detached = midway.detached;
-        Self { record: Some(record), told: told.into(), detached, inherited: true, ..Self::default() }
+        let (detached, made) = (midway.detached, midway.made.unwrap_or_default());
+        Self { record: Some(record), told: told.into(), made, detached, inherited: true, ..Self::default() }
     }
 
     /// Переезд на чистую копию `clean`; `before` — прошлый, который новую машину так и не создал: старой уже нет, и что
@@ -242,6 +244,23 @@ impl Recovery {
         cloud.decide(&self.point, &Decision { window: None, ..self.decision(&record.ports) }).await
     }
 
+    /// Новая машина, если её уже создали.
+    pub(crate) fn made(&self) -> Option<String> {
+        Some(lock(&self.memo).made.clone()).filter(|made| !made.is_empty())
+    }
+
+    /// Почему поднимать больше незачем: новую машину человек снял с защиты или удалил (ADR-0021).
+    pub(crate) async fn called_off(&self, common: &Common) -> Result<Option<&'static str>, Failure> {
+        let Some(made) = self.made() else { return Ok(None) };
+        let now = within(common.settings.cloud_timeout, common.cloud.machine(&made)).await?;
+        let mut memo = lock(&self.memo);
+        if now.is_none() && std::mem::take(&mut memo.removing) {
+            memo.made.clear();
+            return Ok(None);
+        }
+        Ok(cloud::unprotected(now.as_ref()))
+    }
+
     /// Диски, машина, порты, агент, `Promote`. Поднятая машина, потерянная до конца, тоже результат: что с ней делать,
     /// решает автомат.
     pub(crate) async fn restore(&self, common: &Common) -> Result<Raised, Failure> {
@@ -263,8 +282,14 @@ impl Recovery {
         }
         let marks = [(STANDBY, self.standby.as_str()), (WORKER, self.to.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
-        let raised = cloud.raise(&self.point, &copies, &how);
-        let machine = match within(limit, raised).await {
+        // Созданную узнаём по id: метки, по которым её нашёл бы кластер, человек мог заменить.
+        let raised = async {
+            match self.made() {
+                Some(made) => Ok(made),
+                None => within(limit, cloud.raise(&self.point, &copies, &how)).await,
+            }
+        };
+        let machine = match raised.await {
             Err(why) if self.abandons(common, &why) => {
                 tracing::warn!(unit = self.unit, ?why, "переезд: новую машину не создать");
                 // Она могла и появиться, а пропал только ответ.
@@ -340,9 +365,14 @@ impl Recovery {
             self.alarms.set(Cause::Failover, why);
         }
         if matches!(started, Err(Failure::Refused(_))) {
-            // Удаление сняло бы у портов цель.
-            self.park(common, ports).await;
-            within(limit, cloud.remove(machine)).await?;
+            // Снятую с защиты или удалённую человеком увидит повтор шага.
+            let now = within(limit, common.cloud.machine(machine)).await?;
+            if cloud::unprotected(now.as_ref()).is_none() {
+                lock(&self.memo).removing = true;
+                // Удаление сняло бы у портов цель.
+                self.park(common, ports).await;
+                within(limit, cloud.remove(machine)).await?;
+            }
         } else if started.is_err() {
             // Ещё не запущенная тоже `stopped`, но хотят от неё `running`.
             let now = within(limit, common.cloud.machine(machine)).await?;

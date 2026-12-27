@@ -39,6 +39,8 @@ pub(crate) struct Past {
 /// Failover, который не довели.
 pub(crate) struct Midway {
     pub(crate) decision: Decision,
+    /// Уже созданная новая машина.
+    pub(crate) made: Option<String>,
     /// Старой машины уже нет, или она отделена.
     pub(crate) fenced: bool,
     /// `disks` держит отделённая машина: с ней они и уйдут.
@@ -52,10 +54,7 @@ pub(crate) struct Midway {
 
 /// Защиты и то, что осталось от законченных.
 pub(crate) fn read(all: &Everything) -> (Vec<Past>, Vec<Gone>) {
-    let marked: Vec<_> = all.points.iter().filter_map(|point| Some((point, Mark::read(&point.labels)?))).collect();
-    let mut decisions: Vec<_> = all.points.iter().filter_map(|p| Some((p, Decision::read(p)?))).collect();
-    decisions.sort_by_key(|(_, decision)| decision.term);
-    let seen = Seen { all, marked, decisions };
+    let seen = Seen::of(all);
     // У каждой защиты действует последнее решение.
     let latest: BTreeMap<_, _> = seen.decisions.iter().map(|(point, d)| (d.unit.as_str(), (*point, d))).collect();
 
@@ -92,6 +91,11 @@ pub(crate) fn stray_copies(all: &Everything, units: &[Past]) -> BTreeSet<String>
     owners.filter(|owner| !units.iter().any(|past| past.unit == **owner)).cloned().collect()
 }
 
+/// Что осталось в кластере от прошлых поколений этой защиты; диски поколения `term` — нынешней машины.
+pub(crate) fn leftovers(all: &Everything, unit: &str, term: u64) -> Vec<Gone> {
+    Seen::of(all).old(unit, term)
+}
+
 struct Seen<'a> {
     all: &'a Everything,
     marked: Vec<(&'a Point, Mark)>,
@@ -99,17 +103,27 @@ struct Seen<'a> {
     decisions: Vec<(&'a Point, Decision)>,
 }
 
-impl Seen<'_> {
+impl<'a> Seen<'a> {
+    fn of(all: &'a Everything) -> Self {
+        let marked = all.points.iter().filter_map(|point| Some((point, Mark::read(&point.labels)?))).collect();
+        let mut decisions: Vec<_> = all.points.iter().filter_map(|p| Some((p, Decision::read(p)?))).collect();
+        decisions.sort_by_key(|(_, decision)| decision.term);
+        Self { all, marked, decisions }
+    }
+
     fn machine(&self, id: &str) -> Option<&Machine> {
         self.all.machines.iter().find(|machine| machine.id.as_ref() == id)
     }
 
-    /// Машина, поднятая по этому решению.
+    /// Машина, поднятая по этому решению. Метки человек мог заменить своими, а копии дисков под ней помечены сами.
     fn made(&self, point: &Point, term: u64) -> Option<&Machine> {
-        let from = |machine: &&Machine| {
-            raised_from(&machine.labels, point) && cloud::term(&machine.labels) == term && is_marked(machine)
+        let ours = |labels: &BTreeMap<String, String>| raised_from(labels, point) && cloud::term(labels) == term;
+        let copies: HashSet<_> = self.all.disks.iter().filter(|disk| ours(&disk.labels)).map(|disk| &disk.id).collect();
+        let made = |machine: &&Machine| {
+            ours(&machine.labels) && is_marked(machine)
+                || !detached(&machine.labels) && machine.shape.blocks().any(|block| copies.contains(&block.disk))
         };
-        self.all.machines.iter().find(from)
+        self.all.machines.iter().find(made)
     }
 
     /// Готовые точки машины от старых к новым.
@@ -120,10 +134,13 @@ impl Seen<'_> {
         ready
     }
 
-    /// Failover, не доведённый до своей базовой точки или брошенный; `None` — доведён или новую машину удалил человек.
+    /// Failover, не доведённый до своей базовой точки или брошенный; `None` — доведён или защиту сняли с новой машины.
     fn midway(&self, point: &Point, decision: &Decision) -> Option<Past> {
         let term = decision.term;
         let made = self.made(point, term);
+        if made.is_some_and(|made| cloud::unprotected(Some(made)).is_some()) {
+            return None;
+        }
         match &decision.end {
             // Последнюю машину человек мог и удалить, и поднять из точки другую: из FAILED это не выводит.
             Some(End::Failed(words)) => return self.failed(point, decision, made, words),
@@ -135,7 +152,11 @@ impl Seen<'_> {
             Some(made) => cloud::window(&made.labels).is_some() || !self.ready(made.id.as_ref()).is_empty(),
             None => self.marked.iter().any(|(p, mark)| mark.term == term && raised_from(&p.labels, point)),
         };
-        if done {
+        // Точку мог пережить и более поздний failover: её машину кластер не даёт убрать.
+        let newer = |m: &Machine| {
+            is_marked(m) && !detached(&m.labels) && unit(m) == decision.unit && cloud::term(&m.labels) > term
+        };
+        if done || self.all.machines.iter().any(newer) {
             return None;
         }
         let (of, mark) = (point.of.to_string(), Mark::read(&point.labels)?);
@@ -175,6 +196,7 @@ impl Seen<'_> {
             failed: None,
             midway: Some(Midway {
                 decision: decision.clone(),
+                made: made.map(|made| made.id.to_string()),
                 fenced: old.is_none_or(|old| detached(&old.labels)),
                 detached: old.or_else(|| self.machine(point.of.as_ref())).is_some_and(|old| detached(&old.labels)),
                 lost: u32::try_from(term.saturating_sub(mark.term + 1)).unwrap_or(u32::MAX),
@@ -268,7 +290,11 @@ pub(crate) fn unit(machine: &Machine) -> String {
 pub(crate) fn join(all: &mut Vec<Gone>, more: impl IntoIterator<Item = Gone>) {
     for (id, disks) in more {
         match all.iter_mut().find(|(known, _)| *known == id) {
-            Some((_, known)) => known.extend(disks),
+            Some((_, known)) => disks.into_iter().for_each(|disk| {
+                if !known.contains(&disk) {
+                    known.push(disk);
+                }
+            }),
             None => all.push((id, disks)),
         }
     }
