@@ -332,8 +332,8 @@ impl Runner {
             && (self.boot_id.is_some() || self.resumed)
         {
             let text = format!(
-                "старая машина осталась в кластере, карты у неё сняты, а удалить её virtax не даёт: {}; поможет \
-                 перезагрузка её воркера",
+                "старая машина осталась в кластере, карты у неё сняты, а удалить её virtax не даёт: {}; что делать — \
+                 deploy/README.md",
                 left.join(", ")
             );
             self.alarms.set(Cause::Detached, (!left.is_empty()).then_some(text));
