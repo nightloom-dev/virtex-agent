@@ -12,9 +12,12 @@ use tonic::transport::{Identity, ServerTlsConfig};
 
 /// TLS сервера из файлов PEM. Сертификат выписан на имя `lazarus-ctrl` (ADR-0014).
 pub fn server_tls(cert: &Path, key: &Path) -> io::Result<ServerTlsConfig> {
-    let read =
-        |path: &Path| std::fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())));
-    Ok(ServerTlsConfig::new().identity(Identity::from_pem(read(cert)?, read(key)?)))
+    // Пути в отказе нет: вместо него в переменную могли положить сам PEM, то есть закрытый ключ.
+    let read = |name: &str, path: &Path| {
+        std::fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{name}: файл не читается: {e}")))
+    };
+    Ok(ServerTlsConfig::new()
+        .identity(Identity::from_pem(read("LAZARUS_TLS_CERT", cert)?, read("LAZARUS_TLS_KEY", key)?)))
 }
 
 /// Токен одного сервиса. `Debug` нет нарочно: в журнал он не попадает.
@@ -53,26 +56,25 @@ impl Workers {
     /// `nodes` — имя и `at` каждого воркера из `Cluster/Nodes`. `table` — `LAZARUS_WORKER_ADDRS` вида
     /// `worker-0=10.0.0.20,worker-1=10.0.0.21`: воркер из таблицы сверяется только по ней, остальные — по `at`.
     pub fn new(table: &str, nodes: &[(String, String)]) -> Result<Self, String> {
-        let mut listed = Vec::new();
-        for entry in table.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let (name, address) = entry.split_once('=').ok_or_else(|| format!("«{entry}»: нужно имя=адрес"))?;
-            let name = name.trim();
+        let listed = entries(table)?;
+        for (i, &(name, _)) in listed.iter().enumerate() {
             if !nodes.iter().any(|(node, _)| node == name) {
-                return Err(format!("«{entry}»: такого воркера в кластере нет"));
+                return Err(refused(i, "такого воркера в кластере нет"));
             }
-            if listed.iter().any(|&(other, _)| other == name) {
-                return Err(format!("«{entry}»: воркер {name} записан дважды"));
+            if listed[..i].iter().any(|&(other, _)| other == name) {
+                return Err(refused(i, &format!("воркер {name} записан дважды")));
             }
-            listed.push((name, address.trim()));
         }
         let rest: Vec<_> = nodes
             .iter()
             .filter(|(node, _)| !listed.iter().any(|(name, _)| name == node))
-            .map(|(node, at)| (node.as_str(), at.as_str()))
-            .collect();
+            .map(|(node, at)| match at.parse::<IpAddr>() {
+                Ok(ip) => Ok((node.as_str(), ip)),
+                Err(_) => Err(format!("воркер {node}: «{at}» — не IP-адрес")),
+            })
+            .collect::<Result<_, _>>()?;
         let mut workers = HashMap::new();
-        for (name, address) in listed.into_iter().chain(rest) {
-            let ip: IpAddr = address.parse().map_err(|_| format!("воркер {name}: «{address}» — не IP-адрес"))?;
+        for (name, ip) in listed.into_iter().chain(rest) {
             if let Some(other) = workers.insert(ip.to_canonical(), name.to_owned())
                 && other != name
             {
@@ -82,7 +84,30 @@ impl Workers {
         Ok(Self(workers))
     }
 
+    /// Вид `LAZARUS_WORKER_ADDRS` — то, что проверяется до чтения узлов.
+    pub fn check(table: &str) -> Result<(), String> {
+        entries(table).map(drop)
+    }
+
     pub fn at(&self, address: IpAddr) -> Option<&str> {
         self.0.get(&address.to_canonical()).map(String::as_str)
     }
+}
+
+/// Пары «имя, адрес» из `LAZARUS_WORKER_ADDRS`.
+fn entries(table: &str) -> Result<Vec<(&str, IpAddr)>, String> {
+    let listed = table.split(',').map(str::trim).filter(|e| !e.is_empty());
+    listed
+        .enumerate()
+        .map(|(i, entry)| {
+            let (name, address) = entry.split_once('=').ok_or_else(|| refused(i, "нужно имя=адрес"))?;
+            let ip = address.trim().parse().map_err(|_| refused(i, "после «=» не IP-адрес"))?;
+            Ok((name.trim(), ip))
+        })
+        .collect()
+}
+
+/// Самой записи в отказе нет: в таблицу по ошибке мог попасть токен.
+fn refused(entry: usize, why: &str) -> String {
+    format!("LAZARUS_WORKER_ADDRS, запись {}: {why}", entry + 1)
 }

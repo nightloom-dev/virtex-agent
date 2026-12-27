@@ -17,8 +17,12 @@ use common::{WITHIN, machine, signed};
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
-use contracts::lazarus::{Heartbeat, HostSaid, ProtectRequest, State, Unit, UnitsRequest};
+use contracts::lazarus::{
+    Answered, CtrlSaid, Heartbeat, HostSaid, OutputDirty, ProtectRequest, ReleaseAnswer, SealAnswer, State,
+    StatusAnswer, Unit, UnitsRequest,
+};
 use contracts::{CTRL_NAME, CTRL_PORT};
+use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -240,6 +244,94 @@ async fn unit(channel: &Channel, process: &Process, what: impl Fn(&Unit) -> bool
     }
 }
 
+/// Ответ агента на вызов контроллера: очередь пуста, так что после базовой точки эпоха кончается на `Seal`.
+fn agent(command: &CtrlSaid) -> Vec<u8> {
+    let boot_id = || "boot-1".to_owned();
+    match command.method.rsplit('/').next() {
+        Some("Status") => StatusAnswer { boot_id: boot_id(), ..Default::default() }.encode_to_vec(),
+        Some("Seal") => SealAnswer { held: 0, boot_id: boot_id(), run: "run-1".into() }.encode_to_vec(),
+        Some("Release") => ReleaseAnswer::default().encode_to_vec(),
+        _ => panic!("неожиданный вызов {}", command.method),
+    }
+}
+
+/// Свой процесс контроллера и своя подделка, хост и агент — сам тест. Отдаёт, сколько раз за разом прошло от
+/// `OutputDirty` до `Seal`, и всё напечатанное процессом. `windows` — `LAZARUS_WINDOW_MS` и `LAZARUS_MERGE_MS`.
+async fn dirty_to_seal(dir: &Path, ca: &str, windows: Option<(&str, &str)>) -> (Vec<Duration>, String) {
+    let sockets = dir.join(windows.map_or("default", |(window, _)| window));
+    std::fs::create_dir_all(&sockets).expect("папка");
+    let (_fake, api) = fake(&sockets).await;
+    let client =
+        Client::connect(&api.parse().expect("адрес API"), API_KEY.parse::<virtax::ApiKey>().expect("ключ")).await;
+    let id = machine(&client.expect("клиент")).await;
+    let mut environment = environment(dir, &api);
+    if let Some((window, merge)) = windows {
+        environment.extend([("LAZARUS_WINDOW_MS", window.into()), ("LAZARUS_MERGE_MS", merge.into())]);
+    }
+    let mut process = ctrl(&environment);
+    let channel = connect(&process, ca).await;
+
+    let (say, said) = mpsc::channel(16);
+    let heartbeat = Heartbeat { worker: "worker-1".into(), sequence: 1 };
+    let heartbeat = HostSaid { said: Some(Said::Heartbeat(heartbeat)) };
+    let until = Instant::now() + WITHIN;
+    let mut commands = loop {
+        let (retry, heard) = mpsc::channel(16);
+        retry.send(heartbeat.clone()).await.expect("канал");
+        let request = signed(ReceiverStream::new(heard), HOST);
+        match LinkClient::new(channel.clone()).attach(request).await {
+            Ok(commands) => {
+                // Всё дальнейшее идёт в этот же поток.
+                let mut said = said;
+                tokio::spawn(async move {
+                    while let Some(next) = said.recv().await {
+                        if retry.send(next).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                break commands.into_inner();
+            }
+            Err(e) => assert!(Instant::now() < until, "{e}; {}", process.said()),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut serving = JoinSet::new();
+    let beating = say.clone();
+    serving.spawn(async move {
+        while beating.send(heartbeat.clone()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let (sealed, mut seals) = mpsc::unbounded_channel();
+    let answering = say.clone();
+    serving.spawn(async move {
+        while let Ok(Some(command)) = commands.message().await {
+            if command.method.ends_with("/Seal") {
+                sealed.send(Instant::now()).expect("тест ждёт");
+            }
+            let answered = Answered { call: command.call, answer: agent(&command), ..Default::default() };
+            if answering.send(HostSaid { said: Some(Said::Answered(answered)) }).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let protect = ProtectRequest { machine: id.clone(), standby: STANDBY.into() };
+    OperatorClient::new(channel.clone()).protect(signed(protect, OPERATOR)).await.expect("Protect");
+    unit(&channel, &process, |unit| unit.state() == State::Protected).await;
+    seals.recv().await.expect("Seal базовой эпохи");
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let dirty = OutputDirty { machine: id.clone(), held: 1, boot_id: "boot-1".into() };
+        let asked = Instant::now();
+        say.send(HostSaid { said: Some(Said::Dirty(dirty)) }).await.expect("поток хоста");
+        let seal = tokio::time::timeout(WITHIN, seals.recv()).await.expect("Seal вовремя").expect("поток");
+        waits.push(seal - asked);
+    }
+    (waits, process.kill())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     let dir = Dir(std::env::temp_dir().join(format!("lazarus-ctrl-{}", std::process::id())));
@@ -250,7 +342,9 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     std::fs::write(dir.0.join("ctrl.key"), &key).expect("ключ");
     let (_fake, api) = fake(&dir.0).await;
     let good = environment(&dir.0, &api);
-    let secrets = [HOST, OPERATOR, API_KEY, MISPLACED, key.lines().nth(1).expect("тело ключа")];
+    let body = |pem: &str| pem.lines().nth(1).expect("тело PEM").to_owned();
+    let (key_body, ca_body) = (body(&key), body(&ca));
+    let secrets = [HOST, OPERATOR, API_KEY, MISPLACED, &key_body, &ca_body];
     let mut outputs = Vec::new();
 
     // Порт занят тестом: отказ по окружению должен случиться раньше, чем процесс до него дойдёт.
@@ -264,7 +358,21 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     let mut refused: Vec<_> = good[..6].iter().map(|(name, _)| (without(name), *name)).collect();
     refused.push((with("LAZARUS_OPERATOR_TOKEN", HOST), "одинаковы"));
     refused.push((with("VIRTAX_API", MISPLACED), "без порта"));
-    refused.push((with("LAZARUS_TLS_KEY", "/нет/такого"), "/нет/такого"));
+    refused.push((with("LAZARUS_TLS_KEY", "/нет/такого"), "LAZARUS_TLS_KEY: файл не читается"));
+    // Сам PEM вместо пути и токен вместо таблицы: названы переменная и причина, значения нет (проверка `secrets`).
+    refused.push((with("LAZARUS_TLS_KEY", &key), "LAZARUS_TLS_KEY: файл не читается"));
+    refused.push((with("LAZARUS_TLS_CERT", &ca), "LAZARUS_TLS_CERT: файл не читается"));
+    refused.push((with("LAZARUS_WORKER_ADDRS", HOST), "LAZARUS_WORKER_ADDRS, запись 1: нужно имя=адрес"));
+    let token_as_address = format!("worker-1={HOST}");
+    refused.push((with("LAZARUS_WORKER_ADDRS", &token_as_address), "LAZARUS_WORKER_ADDRS, запись 1: после «=»"));
+    for value in ["abc", "0", "1001"] {
+        refused
+            .push((with("LAZARUS_WINDOW_MS", value), "LAZARUS_WINDOW_MS: нужно целое число миллисекунд от 1 до 1000"));
+    }
+    for value in ["abc", "10001"] {
+        refused
+            .push((with("LAZARUS_MERGE_MS", value), "LAZARUS_MERGE_MS: нужно целое число миллисекунд от 0 до 10000"));
+    }
     refused.push((with("LAZARUS_TLS_CERT", &good[1].1), "TLS"));
     for (environment, why) in refused {
         let (exit, said) = ctrl(&environment).end();
@@ -274,6 +382,17 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     let (exit, said) = ctrl(&good).end();
     assert!(!exit.success() && said.contains("порт 0.0.0.0:7600"), "{exit}: {said}");
     drop(taken);
+
+    // Окно коалесцинга у настоящего процесса. Без переменной — прежние 20 мс: сверху граница с запасом на занятую машину.
+    let (waits, said) = dirty_to_seal(&dir.0, &ca, None).await;
+    assert!(said.contains("LAZARUS_WINDOW_MS=20 LAZARUS_MERGE_MS=2000"), "{said}");
+    let shortest = waits.iter().min().expect("замеры");
+    assert!((Duration::from_millis(20)..Duration::from_millis(250)).contains(shortest), "{waits:?}");
+    outputs.push(said);
+    let (waits, said) = dirty_to_seal(&dir.0, &ca, Some(("250", "0"))).await;
+    assert!(said.contains("LAZARUS_WINDOW_MS=250 LAZARUS_MERGE_MS=0"), "{said}");
+    assert!(waits.iter().all(|wait| *wait >= Duration::from_millis(250)), "{waits:?}");
+    outputs.push(said);
 
     let key_of_api = API_KEY.parse::<virtax::ApiKey>().expect("ключ");
     let client = Client::connect(&api.parse().expect("адрес API"), key_of_api).await.expect("клиент");

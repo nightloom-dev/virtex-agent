@@ -576,6 +576,10 @@ impl Machine {
                 {
                     let base = self.base.as_ref().map(|kept| &kept.point);
                     let old = previous.take().filter(|p| Some(p) != base);
+                    // Отказ: запечатанное так и заперто, а `Dirty` о нём агент не повторит. Следующую эпоху начинаем сами.
+                    if matches!(event, Event::ReleaseRefused { .. }) {
+                        self.dirty.get_or_insert(now);
+                    }
                     let next = self.next_epoch(now);
                     // Открылось окно — прошлую точку удалит оно, когда машина ответит.
                     let old = old.filter(|_| self.compaction.is_none()).map(Action::RemovePoint);
