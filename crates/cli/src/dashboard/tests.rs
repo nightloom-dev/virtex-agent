@@ -174,6 +174,17 @@ fn an_open_window_says_what_a_failure_does_now() {
 }
 
 #[test]
+fn a_lost_machine_has_no_open_window() {
+    let mut model = working();
+    let window = Some(Window { kind: WindowKind::Full.into(), reason: 1, since_us: 18_600_000 });
+    let alarm = "the machine is lost".to_owned();
+    model.status(status(Unit { window, alarm, ..unit(State::Failed) }));
+    let shown = screen(&model).join("\n");
+    assert!(!shown.contains("no guarantee"), "{shown}");
+    assert!(shown.contains("ALARM: the machine is lost"), "{shown}");
+}
+
+#[test]
 fn a_failover_is_timed_and_then_summed_up() {
     let mut model = working();
     tell(&mut model, 4_800_000, turned(State::Suspect));

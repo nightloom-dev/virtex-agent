@@ -78,14 +78,15 @@ impl Ctrl {
     }
 
     /// Ждёт столько, сколько готов ждать зовущий: контроллер отвечает, когда ответит агент.
-    pub async fn protect(&self, asked: ProtectRequest) -> anyhow::Result<ProtectAnswer> {
+    pub async fn protect(&self, asked: ProtectRequest) -> Result<ProtectAnswer, Status> {
         let answered = self.client.clone().protect(self.request(asked)).await;
-        Ok(answered.map_err(refusal)?.into_inner())
+        answered.map(tonic::Response::into_inner)
     }
 
     pub async fn events(&self, asked: EventsRequest) -> anyhow::Result<Streaming<Event>> {
         let mut client = self.client.clone();
         let answered = tokio::time::timeout(ANSWER, client.events(self.request(asked))).await;
-        Ok(answered.context("no answer to Events")?.map_err(refusal)?.into_inner())
+        let answered = answered.map_err(|_| Status::deadline_exceeded("no answer to Events")).map_err(refusal)?;
+        Ok(answered.map_err(refusal)?.into_inner())
     }
 }

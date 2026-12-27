@@ -140,11 +140,23 @@ fn print(text: &str) -> anyhow::Result<()> {
 }
 
 /// `Protect` отвечает, когда агент держит вывод; PROTECTED наступает позже, его ждём по `Status`.
+/// Потерянный ответ `Protect` спрашиваем повторным `Protect`: для той же машины и standby он успешен (контракт).
 async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration) -> anyhow::Result<Unit> {
+    // Без ответа на `Status` повторять `Protect` весь срок незачем: адрес неверен или контроллер не работает.
+    ctrl.status(&machine).await?;
     let mut seen = None;
     let mut lost = String::new();
     let protected = async {
-        let answer = ctrl.protect(ProtectRequest { machine: machine.clone(), standby }).await?;
+        let asked = ProtectRequest { machine: machine.clone(), standby };
+        let answer = loop {
+            match ctrl.protect(asked.clone()).await {
+                Ok(answer) => break answer,
+                Err(status) if client::lost(&status) => lost = format!("; {}", client::refusal(status)),
+                Err(status) => return Err(client::refusal(status)),
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        lost.clear();
         let id = answer.unit.map_or(machine, |unit| unit.unit);
         // Запуск контроллера, в ответе которого машина была.
         let mut listed_by = None;
