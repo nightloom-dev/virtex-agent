@@ -88,9 +88,8 @@
   суммой; текст лицензии и адрес исходников лежат в образе агента, в `licenses/`.
 - `just check-images` — iptables из образа агента ставит и удаляет правило NFQUEUE в сетевом namespace (*на ядре
   Linux*); без IPv6 в ядре `ip6tables` не проверяется, и скрипт это говорит.
-- `lazarus-demo` (`deploy/images/demo/`, `LAZARUS_DEMO_IMAGE`) — защищаемая машина: Redis без записи на диск (6379, без
-  пароля), Postgres с PGDATA в `/run` (5432, пользователь `postgres`), sshd только по ключу (22), vim. Окружение:
-  `LAZARUS_DEMO_PASSWORD`, `LAZARUS_SSH_KEY`. `just check-images` проверяет его в docker, до и после перезапуска.
+- `lazarus-demo` (`LAZARUS_DEMO_IMAGE`) — защищаемая машина: Redis (6379, без пароля), Postgres (5432), sshd по ключу
+  (22). Окружение: `LAZARUS_DEMO_PASSWORD`, `LAZARUS_SSH_KEY`. Устройство — `deploy-demo.md`.
 - `just publish` — `docker push` всех трёх образов; сборка сама ничего не отправляет.
 - На железе эти образы не запускались; *в эмуляции* работают все три. У `lazarus-demo` с 1 ГиБ памяти базе хватает места в
   tmpfs `/run`.
