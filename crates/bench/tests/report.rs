@@ -923,6 +923,18 @@ fn a_client_that_never_connected_does_not_shift_the_life_of_the_load() {
     );
 }
 
+/// Его `closed` — не операция и для A-30: окно в 10 с из 20 с нагрузки — половина, а не треть из 30 с.
+#[test]
+fn a_client_that_never_connected_does_not_raise_the_protected_share() {
+    let history = [closed(2, 1_000_000), write(1, "a", 11_000_000, 11_100_000), write(1, "b", 30_900_000, 31_000_000)];
+    let summary = load_for(20.0, &[(1, "plain", None), (2, "plain", Some(1_000_000))], 0);
+    let window = |time, what| event("r1", time, what, json!({"kind": "GENERATION", "base_epoch": 0}));
+    let events = [window(15_000_000, "window_opened"), window(25_000_000, "window_closed")];
+    let (report, text) = with_loads("share", &events, &[], &[("redis", &history, summary)]);
+    let share = report["protected_share"].as_f64().unwrap();
+    assert!((share - 0.5).abs() < 1e-3, "{share}\n{text}");
+}
+
 #[test]
 fn a_load_that_began_during_a_failure_met_it() {
     let long = json!({"kind": "reboot", "node": "worker1", "from_us": 10_000_000, "to_us": 20_000_000});

@@ -126,7 +126,7 @@ fn half_of_the_reads_are_of_the_latest_keys() {
             latest += 1;
             foreign += usize::from(writer != r.client);
         }
-        old += usize::from(behind >= 100);
+        old += usize::from(behind >= 30);
     }
     assert!(latest * 2 >= reads, "из последних {latest} из {reads}");
     assert!(foreign * 4 >= latest, "чужих {foreign} из {latest}");

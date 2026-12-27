@@ -410,20 +410,24 @@ pub(crate) fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
         let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("история {name}: {e}"))?;
         let summary: Summary =
             serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
-        let of_client = |r: &&Record| summary.clients.iter().any(|c| c.client == r.client);
-        let operations = history.iter().filter(|r| !matches!(r.op, Op::Closed(_)));
-        let start = operations.filter(of_client).map(|r| r.call_us).min();
+        let start = operations(&history, &summary).map(|r| r.call_us).min();
         let life = start.map(|from| (from, from + (summary.seconds * 1e6) as i64));
         Ok(Load { name, history, summary, life })
     };
     names.into_iter().map(load).collect()
 }
 
+/// Операции клиентов нагрузки: без строк отдельного читателя и без `closed`.
+fn operations<'a>(history: &'a [Record], summary: &'a Summary) -> impl Iterator<Item = &'a Record> {
+    let of_client = |r: &&Record| summary.clients.iter().any(|c| c.client == r.client);
+    history.iter().filter(move |r| !matches!(r.op, Op::Closed(_)) && of_client(r))
+}
+
 /// От первой до последней операции клиентов всех нагрузок; нет ни одной — пустой промежуток (начало позже конца).
 pub(crate) fn span(loads: &[Load]) -> (i64, i64) {
     let (mut start, mut end) = (i64::MAX, i64::MIN);
     for load in loads {
-        for r in load.history.iter().filter(|r| load.summary.clients.iter().any(|c| c.client == r.client)) {
+        for r in operations(&load.history, &load.summary) {
             (start, end) = (start.min(r.call_us), end.max(r.return_us.unwrap_or(r.call_us)));
         }
     }
@@ -652,7 +656,7 @@ pub trait Text {
 
     fn write(&self, out: &mut String) -> std::fmt::Result;
 
-    /// Есть нарушения в главной строке — вне окон.
+    /// Есть нарушения в главной строке: не извинённые окном (в том числе неясные).
     fn broken(&self) -> bool {
         self.found().iter().any(|f| !f.violation.in_window)
     }

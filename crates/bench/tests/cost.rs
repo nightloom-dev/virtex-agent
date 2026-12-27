@@ -183,6 +183,26 @@ fn soak_takes_numbers_from_samples_inside_the_load() {
     english(&done);
 }
 
+/// `closed` неподключившегося клиента стоит раньше первой операции: выборка на 0-й секунде всё равно вне нагрузки.
+#[test]
+fn a_client_that_never_connected_does_not_widen_the_load() {
+    let dir = Dir::new("never-connected");
+    let folder = dir.run("run", Some(20));
+    let history = folder.join("history-redis-1.jsonl");
+    let closed = json!({"client": 2, "conn": 1, "op": "closed", "value": "сброс", "key": "", "call_us": 0,
+        "return_us": 0, "outcome": "ok"});
+    fs::write(&history, lines(&[closed]) + &fs::read_to_string(&history).unwrap()).unwrap();
+    let load = folder.join("load-redis-1.json");
+    let mut summary: Value = serde_json::from_str(&fs::read_to_string(&load).unwrap()).unwrap();
+    let gone = json!({"client": 2, "group": "plain", "acked": 0, "closed": {"at_us": 0, "why": "сброс"},
+        "longest_us": 0});
+    summary["clients"].as_array_mut().unwrap().push(gone);
+    fs::write(&load, summary.to_string()).unwrap();
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    assert_eq!((&done.json["epochs"], &done.json["protected_share"]), (&json!(3), &json!(0.9)));
+}
+
 #[test]
 fn curve_has_a_point_per_folder_and_the_bare_one_first() {
     let dir = Dir::new("curve");
