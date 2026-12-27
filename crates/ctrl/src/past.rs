@@ -96,6 +96,21 @@ pub(crate) fn leftovers(all: &Everything, unit: &str, term: u64) -> Vec<Gone> {
     Seen::of(all).old(unit, term)
 }
 
+/// Копии дисков, с которыми теряли машины брошенной защиты, кроме последней: руками поднимают из точки, а не из них.
+pub(crate) fn spent(all: &Everything, unit: &str) -> Vec<DiskId> {
+    let seen = Seen::of(all);
+    let own = seen.decisions.iter().filter(|(_, decision)| decision.unit == unit);
+    let Some((last, Decision { term, .. })) = own.clone().next_back() else { return Vec::new() };
+    // Поднимали их из точек одной машины; саму её подняли из другой, и её диск — не копия.
+    let from: Vec<_> = own.filter(|(point, _)| point.of == last.of).map(|(point, _)| *point).collect();
+    let held = seen.held();
+    let spent = all.disks.iter().filter(|disk| {
+        let copy = !disk.frozen && cloud::term(&disk.labels) < *term;
+        copy && !held.contains(&disk.id) && from.iter().any(|point| raised_from(&disk.labels, point))
+    });
+    spent.map(|disk| disk.id.clone()).collect()
+}
+
 struct Seen<'a> {
     all: &'a Everything,
     marked: Vec<(&'a Point, Mark)>,
@@ -245,13 +260,17 @@ impl<'a> Seen<'a> {
         Past { unit, machine: id, name, worker, standby, term, points, boot_id, window, from, old, midway, failed }
     }
 
+    /// Диски машин, которые ещё есть: их не удалить.
+    fn held(&self) -> HashSet<&DiskId> {
+        self.all.machines.iter().flat_map(|machine| machine.shape.blocks()).map(|block| &block.disk).collect()
+    }
+
     /// Удалённые и отделённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий.
     /// Диски поколения `term` — нынешней машины. Диск машины, которая ещё есть, не удалить, и точки ждали бы её: отделённая
     /// уйдёт вместе со своими, а диски той, что меняют сейчас, помнит [`Midway`].
     fn old(&self, unit: &str, term: u64) -> Vec<Gone> {
         let mut old = Vec::new();
-        let blocks = self.all.machines.iter().flat_map(|machine| machine.shape.blocks());
-        let held: HashSet<_> = blocks.map(|block| &block.disk).collect();
+        let held = self.held();
         for (point, _) in self.decisions.iter().filter(|(_, decision)| decision.unit == unit) {
             let past = |disk: &&Disk| raised_from(&disk.labels, point) && cloud::term(&disk.labels) != term;
             let copies = self.all.disks.iter().filter(past).map(|disk| disk.id.clone());

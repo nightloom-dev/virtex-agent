@@ -2296,6 +2296,17 @@ async fn fifth_new_machine_lost_in_a_row_leaves_the_point_to_the_operator() {
 }
 
 impl Doomed {
+    /// Ждёт, пока [`Kill`] не убьёт контроллер.
+    async fn killed(&self) {
+        tokio::time::timeout(WITHIN, async {
+            while !self.rig.cloud.kill.dead.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("контроллер убит");
+    }
+
     /// Новый контроллер; хосты подключаются к нему заново.
     async fn restarted(&mut self) {
         self.hosts = relieve(&mut self.rig, std::mem::take(&mut self.hosts)).await.map(Some);
@@ -2313,7 +2324,24 @@ impl Doomed {
         self.rig.fake.kill_vmm(&self.rig.unit().machine).expect("VMM пятой убит");
         self.rig.state(&self.unit, State::Failed).await;
         self.rig.fake.set_delays(Delays::default());
+        tokio::time::timeout(WITHIN, async { while !self.rig.spared().await {} }).await.expect("копии попыток удалены");
         self.shown(&self.unit)
+    }
+}
+
+impl Rig {
+    /// Чужая машина, которая держит этот диск.
+    async fn holder(&self, disk: &DiskId) -> String {
+        let create = self.client.machines().create_oci(disk, Size::default()).on(WORKERS[1]);
+        let made = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+        made.machine().id.to_string()
+    }
+
+    /// Копий дисков для машин, потерянных раньше последней, не осталось.
+    async fn spared(&self) -> bool {
+        let term = self.unit().term;
+        let old = |disk: &virtax::Disk| disk.labels.get("lazarus.term").is_some_and(|of| *of != term.to_string());
+        !self.client.disks().list().await.expect("диски").iter().any(|disk| !disk.frozen && old(disk))
     }
 }
 
@@ -2388,6 +2416,104 @@ async fn protection_started_anew_after_failed_is_not_failed_for_the_next_control
     assert_eq!((again.machine, again.term, again.alarm.as_str()), (now.machine, now.term, ""));
     // Теперь есть кому убрать и за потерянными.
     case.rig.gone(&case.old).await;
+}
+
+/// Попытки вышли: копии дисков всех, кроме последней, удалены сразу, а то, из чего поднимают руками, цело — и машина
+/// последней попытки со своим диском, и точка, и всё, что было до первого отказа. То же, если старый запуск этого не успел, а
+/// одну из копий человек уже отдал своей машине.
+// Поломки: `spare` не зовут; `spent` берёт и копии последней попытки или занятую. Проверено.
+#[tokio::test]
+async fn given_up_protection_keeps_only_the_disks_of_its_last_attempt() {
+    for anew in [false, true] {
+        let mut case = doomed(settings()).await;
+        let mut before = case.rig.client.disks().list().await.expect("диски");
+        if anew {
+            lose_new_machines(&mut case, 5).await;
+            // Этот контроллер успеет только записать `FAILED`.
+            case.rig.cloud.kill.arm(Some(("end".to_owned(), 1)));
+            case.rig.fake.kill_vmm(&case.rig.unit().machine).expect("VMM пятой убит");
+            case.killed().await;
+            let first = case.rig.client.disks().list().label("lazarus.term", "2").await.expect("диски").remove(0);
+            case.rig.holder(&first.id).await;
+            before.push(first);
+            case.restarted().await;
+            case.rig.state(&case.unit, State::Failed).await;
+        } else {
+            case.given_up().await;
+        }
+        let failed = case.rig.unit();
+        let last = case.rig.record(&failed.machine).await;
+        let kept: BTreeSet<_> =
+            before.iter().map(|disk| &disk.id).chain(last.shape.blocks().map(|b| &b.disk)).collect();
+        let left = tokio::time::timeout(WITHIN, async {
+            loop {
+                let left = case.rig.client.disks().list().await.expect("диски");
+                if left.len() <= kept.len() {
+                    return left;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let left = left.await.expect("копии потерянных попыток удалены");
+        assert_eq!(left.iter().map(|disk| &disk.id).collect::<BTreeSet<_>>(), kept);
+        let machines = case.rig.machines().await;
+        assert!(machines.contains(&failed.machine) && machines.len() == 1 + usize::from(anew), "{machines:?}");
+        let point = case.rig.client.point(failed.point.as_str()).get().await.expect("точка E_last");
+        assert_eq!(point.state, PointState::Ready);
+    }
+}
+
+/// Защитили заново последнюю машину: после первой её точки не остаётся ничего от прежних — ни точек, ни дисков. Список того,
+/// что убирать, — из меток: и у того же контроллера, и у нового.
+// Поломка: `clean` не читает меток. Проверено.
+#[tokio::test]
+async fn protection_started_anew_after_failed_cleans_up_what_the_former_one_left() {
+    for anew in [false, true] {
+        let mut case = doomed(settings()).await;
+        lose_new_machines(&mut case, 5).await;
+        let now = case.rig.unit();
+        let host = usize::from(now.worker != WORKERS[0]);
+        case.rig.reboot(&now.worker);
+        case.rig.dirty(case.hosts[host].as_ref().expect("хост"), &now.machine, "lost").await;
+        case.rig.state(&case.unit, State::Failed).await;
+        case.rig.fake.set_delays(Delays::default());
+        if anew {
+            case.restarted().await;
+            case.rig.state(&case.unit, State::Failed).await;
+        }
+        case.rig.fleet.protect(&now.machine, &now.standby).recv().await.expect("ответ").expect("Protect");
+        case.rig.state(&case.unit, State::Protected).await;
+        case.rig.gone(&case.old).await;
+        // Диск машины и диск стоянки.
+        tokio::time::timeout(WITHIN, async { while case.rig.own_disks().await != 2 {} }).await.expect("диски попыток");
+        let points = case.rig.client.points().list().await.expect("точки");
+        assert!(points.iter().all(|point| point.of.to_string() == now.machine), "{points:?}");
+        case.rig.record(&now.machine).await;
+        assert_eq!(case.rig.unit().alarm, "");
+    }
+}
+
+/// Защитить остановленную машину не выйдет: отказ — тому, кто звал, а тревога и дальше говорит, откуда поднимать руками. И
+/// снять защиту после такого отказа всё ещё можно.
+// Поломка: `refuse` пишет свои слова. Проверено.
+#[tokio::test]
+async fn refused_protect_after_failed_does_not_overwrite_where_to_raise_from() {
+    for anew in [false, true] {
+        let mut case = doomed(settings()).await;
+        let failed = case.given_up().await;
+        assert!(failed.alarm.contains("поднимайте руками из точки"), "{failed:?}");
+        if anew {
+            case.restarted().await;
+            case.rig.state(&case.unit, State::Failed).await;
+        }
+        let refused = case.rig.refused(&case.unit).await;
+        assert!(refused.message().contains("машина не работает"), "{refused}");
+        assert_eq!(case.shown(&case.unit), failed);
+        case.rig.switch_off(&failed.machine).await;
+        case.rig.state(&case.unit, State::Unspecified).await;
+        case.rig.pointless().await;
+        assert!(case.rig.alarms().last().is_some_and(|alarm| !alarm.raised), "{:?}", case.rig.alarms());
+    }
 }
 
 #[tokio::test]
@@ -4047,12 +4173,10 @@ impl Doomed {
     /// Старую машину сменила новая, а диск старой занят: его держит чужая машина. Отдаёт её id.
     async fn busy(&mut self) -> String {
         self.stuck().await;
-        let disk = self.old.shape.blocks().next().expect("диск").disk.clone();
-        let create = self.rig.client.machines().create_oci(&disk, Size::default()).on(WORKERS[1]);
-        let holder = tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина");
+        let holder = self.rig.holder(&self.old.shape.blocks().next().expect("диск").disk).await;
         self.answers();
         self.rig.state(&self.unit, State::Protected).await;
-        holder.machine().id.to_string()
+        holder
     }
 }
 
@@ -5110,13 +5234,7 @@ impl Doomed {
         self.rig.strand(WORKERS[1], lost.id.as_ref());
         self.rig.cloud.kill.arm(Some(("stop".to_owned(), 1)));
         *self.rig.cloud.agent.refusal.lock().unwrap() = None;
-        tokio::time::timeout(WITHIN, async {
-            while !self.rig.cloud.kill.dead.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("контроллер убит");
+        self.killed().await;
         assert!(!is_detached(&self.rig.record(lost.id.as_ref()).await), "ещё не отделена");
 
         self.succeeded().await;
@@ -5387,7 +5505,7 @@ impl Restarted {
             let [unit] = &units[..] else { return false };
             if matches!(self.how, Killed::GivenUp | Killed::Emptied | Killed::Rebooted) && unit.state() == State::Failed
             {
-                return true;
+                return self.rig.spared().await;
             }
             let moved = self.epochs() || unit.machine != self.unit && self.rig.cloud.doomed.lock().unwrap().is_none();
             // Беда бывает и на последнем пакете: о смерти машины контроллер узнает позже, чем спросят здесь.
@@ -5609,7 +5727,7 @@ async fn two_controllers_killed_in_a_row_during_two_failovers_are_replaced_witho
 #[tokio::test(flavor = "multi_thread")]
 async fn controller_killed_after_any_step_towards_failed_is_replaced_and_the_protection_stays_failed() {
     let steps = every(Killed::GivenUp).await;
-    assert!(FAILOVER[1..].iter().filter(|step| **step != "remove_disk").all(|step| steps.contains(*step)), "{steps:?}");
+    assert!(FAILOVER[1..].iter().all(|step| steps.contains(*step)), "{steps:?}");
     assert!(steps.contains("end"), "{steps:?}");
     let steps = every(Killed::Emptied).await;
     assert!(steps.contains("set_failed"), "{steps:?}");
