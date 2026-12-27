@@ -142,13 +142,24 @@ fn print(text: &str) -> anyhow::Result<()> {
 /// `Protect` отвечает, когда агент держит вывод; PROTECTED наступает позже, его ждём по `Status`.
 async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration) -> anyhow::Result<Unit> {
     let mut seen = None;
+    let mut lost = String::new();
     let protected = async {
         let answer = ctrl.protect(ProtectRequest { machine: machine.clone(), standby }).await?;
         let id = answer.unit.map_or(machine, |unit| unit.unit);
         // Запуск контроллера, в ответе которого машина была.
         let mut listed_by = None;
         loop {
-            let answer = ctrl.status(&id).await?;
+            let answer = match ctrl.answer(&id).await {
+                Ok(answer) => answer,
+                // Контроллер занят или перезапускается, а защиту он доведёт и сам: спрашиваем до своего срока.
+                Err(status) if client::lost(&status) => {
+                    lost = format!("; {}", client::refusal(status));
+                    tokio::time::sleep(POLL).await;
+                    continue;
+                }
+                Err(status) => return Err(client::refusal(status)),
+            };
+            lost.clear();
             match answer.units.into_iter().next() {
                 Some(unit) => {
                     match unit.state() {
@@ -171,7 +182,10 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
         Ok(done) => done,
         Err(_) => {
             let state = seen.map_or("unknown", |state| json::state_name(state as i32));
-            bail!("not PROTECTED within {} s (state: {state}); the controller carries on by itself", limit.as_secs())
+            bail!(
+                "not PROTECTED within {} s (state: {state}{lost}); the controller carries on by itself",
+                limit.as_secs()
+            )
         }
     }
 }

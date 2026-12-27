@@ -20,14 +20,17 @@ pub struct Ctrl {
     authorization: MetadataValue<Ascii>,
 }
 
+/// Ответа не было: вышел срок `answer()` или оборвалось соединение. source есть только у того, что tonic сделал из ошибки
+/// транспорта; у ответа сервера его нет, какой бы ни был код.
+pub fn lost(status: &Status) -> bool {
+    status.code() == Code::DeadlineExceeded || status.source().is_some()
+}
+
 /// Отказ контроллера словами: код и причина. Метаданные ответа не печатаются.
 pub fn refusal(status: Status) -> anyhow::Error {
     let what = match status.code() {
         Code::Unauthenticated => "the controller rejected the token",
-        // Срок `answer()`: ответа нет вовсе.
-        Code::DeadlineExceeded => "the controller is unreachable",
-        // source есть только у того, что tonic сделал из ошибки транспорта; у ответа сервера его нет, какой бы ни был код.
-        _ if status.source().is_some() => "the controller is unreachable",
+        _ if lost(&status) => "the controller is unreachable",
         _ => "the controller refused",
     };
     anyhow!("{what} ({:?}): {}", status.code(), status.message())
