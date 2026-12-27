@@ -125,6 +125,22 @@ fn one_epoch_at_a_time_and_empty_seal_takes_no_point() {
 }
 
 #[test]
+fn second_dirty_does_not_move_the_coalescing_window() {
+    let mut m = protected();
+    assert_eq!(m.handle(ms(0), dirty()), []);
+    assert_eq!(m.handle(ms(15), dirty()), []);
+    assert_eq!(m.deadline(), Some(ms(20)));
+}
+
+#[test]
+fn failed_removal_sets_the_deadline_of_its_retry() {
+    let mut m = protected();
+    assert_eq!(m.deadline(), None);
+    assert_eq!(m.handle(ms(100), Event::Failed(Action::RemovePoint(point("x")))), []);
+    assert_eq!(m.deadline(), Some(ms(200)));
+}
+
+#[test]
 fn window_that_ran_out_during_epoch_seals_at_once() {
     let mut m = protected();
     open_epoch(&mut m, 0, 2);
@@ -430,8 +446,10 @@ fn refused_release_goes_on_and_rejected_machine_fails() {
     let mut m = protected();
     open_epoch(&mut m, 0, 2);
     confirm(&mut m, 2, "p2");
-    assert_eq!(m.handle(ms(0), Event::ReleaseRefused { epoch: 2 }), []);
-    open_epoch(&mut m, 100, 3);
+    assert_eq!(m.handle(ms(50), Event::ReleaseRefused { epoch: 2 }), []);
+    // Без единого Dirty: про уже запечатанное агент его не повторит.
+    assert_eq!(m.deadline(), Some(ms(70)));
+    assert_eq!(m.handle(ms(70), Event::Tick), [seal(3)]);
 
     let mut m = Machine::new(settings(), TERM);
     m.handle(ms(0), Event::Rejected);

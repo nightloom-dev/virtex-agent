@@ -1,14 +1,17 @@
 //! `lazarus-ctrl` без аргументов, всё из окружения (docs/modules/deploy.md): `Link` и `Operator` на порту 7600 под TLS.
 //! Всё, чего не хватает, названо до открытия порта; значения секретов в вывод не попадают.
+//! Необязательные `LAZARUS_WINDOW_MS` и `LAZARUS_MERGE_MS` — окно коалесцинга и выдержка на слияние.
 
+use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use contracts::CTRL_PORT;
-use lazarus_ctrl::access::{Token, server_tls};
+use lazarus_ctrl::access::{Token, Workers, server_tls};
 use lazarus_ctrl::cloud::Virtax;
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::link::Link;
@@ -24,6 +27,24 @@ const KEEPALIVE: Duration = Duration::from_millis(500);
 fn required(name: &str) -> anyhow::Result<String> {
     let value = std::env::var(name).ok().filter(|value| !value.is_empty());
     value.with_context(|| format!("нет переменной {name}"))
+}
+
+/// Настройки по умолчанию с окнами из окружения; пустая переменная — как не заданная.
+fn settings(variable: impl Fn(&str) -> Option<OsString>) -> anyhow::Result<Settings> {
+    // Значение в отказ не попадает: в переменную по ошибке мог попасть секрет.
+    let millis = |name: &str, range: RangeInclusive<u64>, default: Duration| {
+        let Some(value) = variable(name).filter(|value| !value.is_empty()) else { return Ok(default) };
+        let number = value.to_str().and_then(|value| value.parse().ok()).filter(|number| range.contains(number));
+        let (from, to) = (range.start(), range.end());
+        number
+            .map(Duration::from_millis)
+            .with_context(|| format!("{name}: нужно целое число миллисекунд от {from} до {to}"))
+    };
+    let mut settings = Settings::default();
+    let machine = &mut settings.machine;
+    machine.window = millis("LAZARUS_WINDOW_MS", 1..=1000, machine.window)?;
+    machine.merge = millis("LAZARUS_MERGE_MS", 0..=10_000, machine.merge)?;
+    Ok(settings)
 }
 
 #[tokio::main]
@@ -42,7 +63,9 @@ async fn main() -> anyhow::Result<()> {
         .context("VIRTAX_API не разобрать: нужен адрес или имя без порта либо https://имя")?;
     let api_key: ApiKey = required("VIRTAX_API_KEY")?.parse().ok().context("VIRTAX_API_KEY не разобрать")?;
     let table = std::env::var("LAZARUS_WORKER_ADDRS").unwrap_or_default();
-    let tls = server_tls(&cert, &key).context("сертификат или ключ не читается")?;
+    Workers::check(&table).map_err(|why| anyhow!(why))?;
+    let settings = settings(|name| std::env::var_os(name))?;
+    let tls = server_tls(&cert, &key)?;
     let mut server = Server::builder()
         .tls_config(tls)
         .context("LAZARUS_TLS_CERT и LAZARUS_TLS_KEY не годятся для TLS")?
@@ -57,14 +80,42 @@ async fn main() -> anyhow::Result<()> {
     let at = SocketAddr::from((Ipv4Addr::UNSPECIFIED, CTRL_PORT));
     let incoming = TcpIncoming::bind(at).with_context(|| format!("порт {at}"))?.with_nodelay(Some(true));
     let (link, heard) = Link::new(host, cloud.clone());
-    let fleet = Arc::new(Fleet::start(Arc::new(cloud), link.clone(), heard, table, Settings::default()));
+    let fleet = Arc::new(Fleet::start(Arc::new(cloud), link.clone(), heard, table, settings));
     let operator = Operator::new(operator, fleet).service();
     let serving = server.add_service(link.service()).add_service(operator).serve_with_incoming(incoming);
+    let (window, merge) = (settings.machine.window.as_millis(), settings.machine.merge.as_millis());
+    tracing::info!("действуют LAZARUS_WINDOW_MS={window} LAZARUS_MERGE_MS={merge}");
     tracing::info!(%at, "lazarus-ctrl слушает");
     // Без плавного закрытия: потоки хостов не кончаются. Защищаемые машины остаются запертыми, как при падении.
     tokio::select! {
         served = serving => served.context("сервер перестал слушать"),
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(name: &str, value: &str) -> anyhow::Result<Settings> {
+        settings(|asked| (asked == name).then(|| value.into()))
+    }
+
+    #[test]
+    fn windows_from_the_environment_reach_the_settings() {
+        let default = Settings::default().machine;
+        for unset in [settings(|_| None), with("LAZARUS_MERGE_MS", "")] {
+            let machine = unset.unwrap().machine;
+            assert_eq!((machine.window, machine.merge), (Duration::from_millis(20), default.merge));
+        }
+        for (value, millis) in [("0", 0), ("350", 350), ("10000", 10_000)] {
+            let machine = with("LAZARUS_MERGE_MS", value).unwrap().machine;
+            assert_eq!((machine.window, machine.merge), (default.window, Duration::from_millis(millis)));
+        }
+        for (value, millis) in [("1", 1), ("1000", 1000)] {
+            let machine = with("LAZARUS_WINDOW_MS", value).unwrap().machine;
+            assert_eq!((machine.window, machine.merge), (Duration::from_millis(millis), default.merge));
+        }
     }
 }

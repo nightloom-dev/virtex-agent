@@ -339,7 +339,7 @@ fn table_replaces_the_node_address() {
     assert_eq!(at("::ffff:10.0.0.21").as_deref(), Some("worker-1"));
     assert_eq!(at("10.255.255.1"), None);
     for (table, why) in [
-        ("worker-7=10.0.0.20", "такого воркера"),
+        ("worker-7=10.0.0.20", "запись 1: такого воркера"),
         ("worker-0=10.0.0.300", "не IP-адрес"),
         ("worker-0=10.0.0.20:7600", "не IP-адрес"),
         ("worker-0", "имя=адрес"),
@@ -348,6 +348,7 @@ fn table_replaces_the_node_address() {
     ] {
         let refused = Workers::new(table, &cluster).unwrap_err();
         assert!(refused.contains(why), "{table}: {refused}");
+        assert!(!refused.contains("10.0.0.300") && !refused.contains("worker-7"), "значение в отказе: {refused}");
     }
     assert!(Workers::new("", &nodes(&[("worker-0", "не адрес")])).is_err());
     assert!(Token::new("").is_none());

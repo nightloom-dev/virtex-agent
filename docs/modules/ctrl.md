@@ -14,6 +14,8 @@
 ## Публичный API
 
 - Бинарь `lazarus-ctrl`: окружение — deploy.md, порт 7600, пинги HTTP/2 по 500 мс; SIGTERM машины не отпирает.
+- Необязательные, целые мс (действующие — в журнале старта): `LAZARUS_WINDOW_MS`, окно коалесцинга, 1…1000, без неё
+  20; `LAZARUS_MERGE_MS`, выдержка на слияние, 0…10000, без неё из `Settings`. Вне границ — отказ старта.
 - На порту `Link` (для `lazarus-host`) и `Operator` (для `cli`, `bench`), у каждого свой токен (ADR-0014).
 - Защиту кончают меткой `lazarus.protect=off` на машине, потом `stop` и `remove`; `Protect` такой — отказ (ADR-0021).
 
@@ -22,7 +24,8 @@
 `Machine::handle(now, Event) -> Vec<Action>` — чистая. Исполнитель:
 
 - шлёт `Tick`, когда наступил `deadline()` (первый сразу);
-- на отказ или тайм-аут вызова отвечает `Failed(действие)`; отказ `Release` с `FAILED_PRECONDITION` — `ReleaseRefused`;
+- на отказ или тайм-аут вызова отвечает `Failed(действие)`; отказ `Release` с `FAILED_PRECONDITION` — `ReleaseRefused`,
+  после него автомат запечатывает следующую эпоху без `Dirty`;
 - `run` из `SealAnswer` кладёт в `Sealed`; `Release` несёт его обратно агенту (ADR-0016);
 - три пропущенных heartbeat — `HeartbeatLost`; возврат или ответ агента по запасному пути с тем же `boot_id` —
   `HeartbeatBack` (ADR-0013);
