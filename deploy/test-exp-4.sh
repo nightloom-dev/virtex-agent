@@ -217,10 +217,10 @@ virtax сам машину не поднял ни разу из 2.
 Не доказано:** повторов SIGKILL 2 из 10.
 Не доказано:** холодных стартов с измеренным окном 2 из 10.
 Окно после холодного старта 2: [0-9]* мс; RST: [0-9]*, пустая база: [0-9]*.
-Перезагрузка простой 1 (все точки готовы): worker1 вернулся за
+Перезагрузка простой 1 (все точки готовы): worker1 came back after
 Перезагрузка эпохи 1 (
 Перезагрузка воркера, простой: запустилась машина — да
-итог: успех
+result: success
 EOF
 try без-окна 0 STUB_BOOT=covered <<'EOF' &
 Окно после холодного старта 1: окна не видно: ни одного ответа, попыток
@@ -230,7 +230,7 @@ try под-эпохами 0 EXP4_RUNS=0 STUB_SLOW_CAPTURE=1 STUB_RELEASE_S=3 <<'
 Перезагрузка эпохи 1 (шёл Capture)
 EOF
 try один-сервер 0 LAZARUS_LAYOUT=single STUB_NODES=single LAZARUS_FAULT_NODES=control EXP4_RUNS=0 <<'EOF' &
-Перезагрузка простой 1 (все точки готовы): control вернулся за
+Перезагрузка простой 1 (все точки готовы): control came back after
 Окно без правила: [0-9]* мс; пустая база: [0-9]*; RST не в счёт: [0-9]* (приходят и без машины), окно может быть длиннее.
 вместе с воркером перезагружался и пул
 отдаёт испорченные локальные копии слоёв (ADR-0024, в эмуляции). Догадка:
@@ -238,7 +238,7 @@ EOF
 # Машина до правила шлёт только RST: на одном сервере после перезагрузки это не замер, а не «окна нет».
 try только-rst 0 LAZARUS_LAYOUT=single STUB_NODES=single LAZARUS_FAULT_NODES=control STUB_BOOT=rst <<'EOF' &
 Окно после холодного старта 1: [0-9]* мс; RST: [0-9]*.
-Перезагрузка простой 1 (все точки готовы): control вернулся за
+Перезагрузка простой 1 (все точки готовы): control came back after
 Окно без правила: не измерено: RST машины не отличить от RST самого сервера (таких [0-9]*).
 EOF
 # RST идёт и от выключенной машины: в окно холодного старта не входит и в счёт «Вывода» такой старт не идёт.
@@ -265,7 +265,7 @@ try не-вернулась 0 STUB_GONE=1 <<'EOF' &
 EOF
 # vx machine start увёл машину на другой воркер: роняют тот, где она теперь, а чужой для LAZARUS_FAULT_NODES — нет.
 try переехала 0 STUB_MOVE=1 'LAZARUS_FAULT_NODES=worker1 worker2' <<'EOF' &
-Перезагрузка простой 1 (все точки готовы): worker2 вернулся за
+Перезагрузка простой 1 (все точки готовы): worker2 came back after
 EOF
 try переехала-нельзя 1 STUB_MOVE=1 EXP4_RUNS=2 <<'EOF' &
 на воркере worker-2 (узел worker2), а в LAZARUS_FAULT_NODES только 'worker1': этот узел не роняем
@@ -273,25 +273,25 @@ EOF
 try застряла 1 STUB_STUCK=1 <<'EOF' &
 waiting: disk layer lyr_1 is not whole in the pool
 **Машина осталась:** mch_*, virtax не дал её удалить (*). Сняты карты: eth0.
-не всё убрано, метка прогона
+not everything was removed, run label
 EOF
 try прерван 130 STUB_CTRL_C=1 <<'EOF' &
-убрано всё с меткой
-итог: ПРОВАЛ, код 130
+removed everything labelled
+result: FAILED, code 130
 EOF
 # TERM одному скрипту: посреди watch_kill живы клиент и подписка на события, посреди перезагрузки под эпохами — клиент и
 # эпохи, а машина не вернётся.
 try term-после-sigkill 143 STUB_TERM=vmm-at EXP4_RAISE_S=10 <<'EOF' &
-убрано всё с меткой
-итог: ПРОВАЛ, код 143
+removed everything labelled
+result: FAILED, code 143
 EOF
 try term-застряла 143 STUB_TERM=reboot2 STUB_STUCK=2 EXP4_RUNS=0 <<'EOF' &
 **Машина осталась:** mch_*, virtax не дал её удалить (*). Сняты карты: eth0.
-итог: ПРОВАЛ, код 143
+result: FAILED, code 143
 EOF
 # Правила нет вовсе: мерить окно нечем.
 try дырявая 1 STUB_BOOT=open <<'EOF' &
-ошибка: клиент получил ответ без Release: правило не держит
+error: клиент получил ответ без Release: правило не держит
 EOF
 
 bad=0

@@ -140,9 +140,9 @@ chmod +x "$copy/late/sed"
 
 # probe АРГУМЕНТ КОД ИТОГ [ЧТО СКАЗАНО ОБ УБОРКЕ]. Читатель вывода уходит после первой строки; setsid — своя группа процессов.
 probe() {
-    local code=0 report tidied=${4:-$'connect to host <адрес> port 22: через <адрес>, <адрес>, <адрес>
-<адрес>: Permission denied (<адрес>), /home/<адрес>
-Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <адрес>
+    local code=0 report tidied=${4:-$'connect to host <address> port 22: через <address>, <address>, <address>
+<address>: Permission denied (<address>), /home/<address>
+Dec 24 00:12:01 <address> lazarus-host[812]: <address>, <address>, <address>
 уборка выполнена'}
     rm -rf "$copy/results"
     mkdir "$copy/results" && touch "$copy/results/earlier.md"
@@ -152,34 +152,34 @@ Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <а�
     ((code == $2)) || die "прогон $1: код $code вместо $2"
     [[ -z ${4:-} || $(<"$copy/err") == *"$4"* ]] || die "прогон $1: в stderr нет '$4': $(<"$copy/err")"
     report=$(cat "$copy"/results/*-probe.md)
-    for want in "- дата:" "- коммит:" "- virtax: 0.1.18, build b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
-        "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
+    for want in "- date:" "- commit:" "- virtax: 0.1.18, build b987270b0e13a273" "- command: deploy/run/probe.sh $1" \
+        "адреса <address> <address> <address>, имя <address>, время 12:34:56" "$tidied" "result: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done
     if [[ -z ${4:-} ]]; then
-        for want in "no such identity: /home/<адрес>/.ssh/id_ed25519" '"at": "<адрес>"' '"name": "ctl-0"' \
+        for want in "no such identity: /home/<address>/.ssh/id_ed25519" '"at": "<address>"' '"name": "ctl-0"' \
             '"name": "worker-0"' '"name": "worker-1"' '"name": "ingress-0"' '"node":"worker-1"' '"worker-2"'; do
             [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
         done
     fi
-    [[ $1 != die || $report == *"ошибка: слова причины"* ]] || die "причины нет в файле результата: $report"
-    for unwanted in "не должно дойти" "незакоммиченные" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
+    [[ $1 != die || $report == *"error: слова причины"* ]] || die "причины нет в файле результата: $report"
+    for unwanted in "не должно дойти" "uncommitted" "stand-" ".example" "ops-login" "key-alias" "own-" "at-name" \
         "192.0.2" "fd00" "db8"; do
         [[ $report != *"$unwanted"* ]] || die "прогон $1: в файле результата есть '$unwanted': $report"
     done
 }
-probe ok 0 успех
+probe ok 0 success
 line() { grep -nF -- "$1" "$copy/deploy/run/probe.sh" | cut -d: -f1; }
-probe fail 1 "ПРОВАЛ, код 1 — probe.sh:$(line 'fail) broken') probe.sh:$(line 'broken() {')"
-probe die 1 "ПРОВАЛ, код 1 — probe.sh:$(line 'die) word')"
-probe INT 130 "ПРОВАЛ, код 130"
-probe TERM 143 "ПРОВАЛ, код 143"
-probe HUP 129 "ПРОВАЛ, код 129"
-probe PIPE 141 "ПРОВАЛ, код 141"
-for _ in 1 2 3; do probe TERM-storm 143 "ПРОВАЛ, код 143"; done # второй сигнал попадает в опасный миг не каждый раз
-probe tidy-fails 1 "ПРОВАЛ, код 1" "cleanup tidy failed with code 1"
-probe HUP-again 129 "ПРОВАЛ, код 129" "cleanup tidy failed with code 130"
-probe ok-again 1 "ПРОВАЛ, код 1" "cleanup tidy failed with code 130"
+probe fail 1 "FAILED, code 1 — probe.sh:$(line 'fail) broken') probe.sh:$(line 'broken() {')"
+probe die 1 "FAILED, code 1 — probe.sh:$(line 'die) word')"
+probe INT 130 "FAILED, code 130"
+probe TERM 143 "FAILED, code 143"
+probe HUP 129 "FAILED, code 129"
+probe PIPE 141 "FAILED, code 141"
+for _ in 1 2 3; do probe TERM-storm 143 "FAILED, code 143"; done # второй сигнал попадает в опасный миг не каждый раз
+probe tidy-fails 1 "FAILED, code 1" "cleanup tidy failed with code 1"
+probe HUP-again 129 "FAILED, code 129" "cleanup tidy failed with code 130"
+probe ok-again 1 "FAILED, code 1" "cleanup tidy failed with code 130"
 
 # Чужой кластер или воркер без KVM: прогон не начинается, файла нет, причина названа.
 refuses() {
@@ -487,3 +487,4 @@ raft_watch STUB_NO_DESTROY=1
 "$ROOT/deploy/test-exp-4.sh"
 "$ROOT/deploy/test-exp-5.sh"
 python3 -B "$ROOT/deploy/test_demo.py"
+python3 -B "$ROOT/deploy/test_english.py"

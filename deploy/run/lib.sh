@@ -19,13 +19,13 @@ SSH_OPTIONS=()              # добавка к ssh_node
 OWN_NAMES=()                # как узлы зовут себя сами: в их журналах и в ошибках sudo
 RESULT=''                   # файл результата, после result_start
 RUN_META=''                 # его шапка в JSON — для run_meta
-WHY=''                      # на чём прерван прогон — для строки «итог»
+WHY=''                      # на чём прерван прогон — для строки «result»
 VX_ERROR=''                 # файл с последней ошибкой vx; заводит machine_init
 
 # Причина нужна и в файле результата, даже если die случился внутри $(…). У уборки stderr — уже этот файл.
 die() {
-    printf '%s: %s\n' "${DIE_PREFIX:-ошибка}" "$*" >&2
-    [[ -z $RESULT || /dev/stderr -ef $RESULT ]] || printf '\nошибка: %s\n' "$*" >>"$RESULT"
+    printf 'error: %s\n' "$*" >&2
+    [[ -z $RESULT || /dev/stderr -ef $RESULT ]] || printf '\nerror: %s\n' "$*" >>"$RESULT"
     exit 1
 }
 
@@ -95,7 +95,7 @@ hardware() {
         # shellcheck disable=SC2016
         line=$(ssh_node "$node" 'test -e /dev/kvm && echo "kernel $(uname -r), CPU $(nproc), $(awk "/^MemTotal/ { printf \"MemTotal: %.0f GiB\", \$2 / 1048576 }" /proc/meminfo), virtualization $(systemd-detect-virt || true)"') ||
             die "$node: no /dev/kvm, or the node does not answer over ssh"
-        printf -- '- железо %s: %s\n' "$node" "$line"
+        printf -- '- hardware %s: %s\n' "$node" "$line"
     done
 }
 
@@ -106,7 +106,7 @@ result_start() {
     version=$(cluster_version)
     commit=$(git -C "$ROOT" rev-parse --short HEAD)
     changes=$(git -C "$ROOT" status --porcelain -- . ':(exclude)results')
-    [[ -z $changes ]] || commit+=" (есть незакоммиченные правки)"
+    [[ -z $changes ]] || commit+=" (uncommitted changes)"
     hw=$(hardware)
     list=$(nodes)
     for node in $list; do
@@ -115,10 +115,10 @@ result_start() {
     done
     now=$(date -u +%Y-%m-%dT%H%M%SZ)
     RUN_META=$(jq -n --arg date "$now" --arg commit "$commit" --arg virtax "$version" --arg layout "$LAZARUS_LAYOUT" \
-        --arg hw "$hw" '{$date, $commit, $virtax, $layout, hardware: ($hw | split("\n") | map(ltrimstr("- железо ")))}')
+        --arg hw "$hw" '{$date, $commit, $virtax, $layout, hardware: ($hw | split("\n") | map(ltrimstr("- hardware ")))}')
     mkdir -p "$dir"
     RESULT=$dir/$now-$name.md
-    printf '# %s\n\n- дата: %s\n- коммит: %s\n- virtax: %s\n%s\n- команда: %s\n\n' \
+    printf '# %s\n\n- date: %s\n- commit: %s\n- virtax: %s\n%s\n- command: %s\n\n' \
         "$name" "$now" "$commit" "$version" "$hw" "${0#"$ROOT"/}${RUN_ARGS[*]:+ ${RUN_ARGS[*]}}" >"$RESULT"
     trap result_finish EXIT
     set -E # ERR слышен и в функциях; срабатывает там же, где set -e прерывает скрипт
@@ -173,9 +173,9 @@ result_finish() {
     done
     trap '' INT TERM HUP PIPE # дальше сигналов не слышат и дочерние процессы: оборванный sed оставил бы пустой файл
     if ((code == 0)); then
-        printf '\nитог: успех\n' >>"$RESULT"
+        printf '\nresult: success\n' >>"$RESULT"
     else
-        printf '\nитог: ПРОВАЛ, код %s%s\n' "$code" "${WHY:+ — $WHY}" >>"$RESULT"
+        printf '\nresult: FAILED, code %s%s\n' "$code" "${WHY:+ — $WHY}" >>"$RESULT"
     fi
     scrub "$RESULT"
     exit "$code"
@@ -256,7 +256,7 @@ stand_names() {
     done
 }
 
-# scrub ФАЙЛ — заменяет на <адрес> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6. Имена узлов
+# scrub ФАЙЛ — заменяет на <address> всё из stand_names, логины при этих именах и всё похожее на IPv4 и IPv6. Имена узлов
 # из cluster*.toml.example не тайна, и без них из вывода vx не понять, какой воркер умер.
 scrub() {
     local file=$1 value host text LC_ALL=C # в UTF-8 замена по тексту квадратична: мегабайт журнала — минуты
@@ -277,11 +277,11 @@ scrub() {
             # Короткое, имя роли и общие слова ничего не выдают, а текст портят.
             ?? | ? | '' | control | worker1 | worker2 | root | ubuntu | debian | admin | localhost | lazarus | virtax) ;;
             ctl-0 | ingress-0 | worker-[0-2]) ;;
-            *) text=${text//"$value"/<адрес>} ;;
+            *) text=${text//"$value"/<address>} ;;
         esac
     done
     local h='[0-9a-fA-F]{1,4}' edge='[^[:alnum:]_:]'
     local v6="($h:){7}$h|$h(:$h){0,6}::($h(:$h){0,6})?|::$h(:$h){0,6}"
-    sed -E -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<адрес>/g' \
-        -e ":again; s/(^|$edge)($v6)($edge|\$)/\\1<адрес>\\8/; t again" <<<"$text" >"$file"
+    sed -E -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<address>/g' \
+        -e ":again; s/(^|$edge)($v6)($edge|\$)/\\1<address>\\8/; t again" <<<"$text" >"$file"
 }

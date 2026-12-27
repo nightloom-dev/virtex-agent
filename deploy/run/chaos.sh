@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # just chaos reboot|cut|vmm [МАШИНА] [--keep-ssh] — один отказ под уже защищённой машиной и ожидание защиты с новым term.
 # Своих машин не создаёт, чужих не удаляет, в results/ не пишет. Всё на экране — по-английски (A-47).
-# shellcheck disable=SC2034 # читает die
-DIE_PREFIX=error # до подключения: fault_init может упасть уже там
 # shellcheck source=deploy/run/unit.sh
 . "$(dirname "$0")/unit.sh"
 # shellcheck source=deploy/run/faults.sh

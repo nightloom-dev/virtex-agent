@@ -13,7 +13,7 @@ FULL_LOSS_COUNTS=1
 FAILURES=50 PER_MACHINE=5
 while (($#)); do
     [[ $1 =~ ^--(failures|per-machine)$ && ${2:-} =~ ^[1-9][0-9]*$ ]] ||
-        die "запуск: just bench [--failures N] [--per-machine K], а не '$*'"
+        die "usage: just bench [--failures N] [--per-machine K], not '$*'"
     if [[ $1 == --failures ]]; then FAILURES=$2; else PER_MACHINE=$2; fi
     shift 2
 done
@@ -68,7 +68,7 @@ strike() {
             health_sample "$on" >>"$RUN/health"
             node_back "$node" "$E2E_WAIT_S"
             kill "$HEALTH"
-            [[ -s $RUN/health ]] || die "неизвестно, счёл ли кластер воркер мёртвым"
+            [[ -s $RUN/health ]] || die "cannot tell whether the cluster declared the worker dead"
             # Вернулся раньше dead_after: кластер сам запустил машину с диска, и это другой вид отказа.
             if ! grep -qx dead "$RUN/health"; then
                 sed -i '$ s/"kind": *"reboot"/"kind":"reboot-fast"/' "$RUN/faults.jsonl"
@@ -98,7 +98,7 @@ series_round() {
     if [[ -z $LOST ]]; then
         identity
     else
-        say "раунд ${RUN##*/}: машина потеряна в полном окне (SPEC §4.4): $(unit .alarm)"
+        say "round ${RUN##*/}: machine lost in a full compaction window (SPEC §4.4): $(unit .alarm)"
         echo "$i" >"$RUN/lost" # столько отказов раунда кончились failover
     fi
     load_stop
@@ -119,7 +119,7 @@ control_round() {
     machine_start
     node=$(worker_node "$PLACE")
     for at in "$TARGET" "$PG_AT" "$SHELL_AT"; do
-        within "$E2E_WAIT_S" "порт машины снаружи" answers "$at"
+        within "$E2E_WAIT_S" "the machine port from outside" answers "$at"
     done
     for kind in "${KINDS[@]}"; do
         # Сверка начинается, когда оборвались все соединения, — возможно, задолго до возвращения узла.
@@ -132,8 +132,8 @@ control_round() {
             cut) fault_cut "$node" "$CUT_S" >>"$RUN/faults.jsonl" ;;
         esac
         [[ $kind == vmm ]] || node_back "$node" $((CUT_S + E2E_WAIT_S))
-        within "$E2E_WAIT_S" "машина после отказа $kind" revived "$kind"
-        within "$E2E_WAIT_S" "sshd в машине" listens 22
+        within "$E2E_WAIT_S" "the machine after failure $kind" revived "$kind"
+        within "$E2E_WAIT_S" "sshd in the machine" listens 22
         load_stop
     done
 }
@@ -143,7 +143,7 @@ round_end() {
     local code=$? rc
     trap '' INT TERM HUP
     set +e
-    ((code == 0)) || say "раунд ${RUN##*/} прерван, код $code${WHY:+ — $WHY}"
+    ((code == 0)) || say "round ${RUN##*/} interrupted, code $code${WHY:+ — $WHY}"
     [[ -z ${CLOCK:-} ]] || clock_stop
     [[ -z ${HEALTH:-} ]] || kill "$HEALTH" 2>/dev/null
     unit_cleanup >>"$RESULT" 2>&1
@@ -153,7 +153,7 @@ round_end() {
     ) >>"$RESULT" 2>&1
     rc=$?
     machine_sweep >>"$RESULT" 2>&1
-    [[ -z $LEFT ]] || say "раунд ${RUN##*/}: не убрано:$LEFT"
+    [[ -z $LEFT ]] || say "round ${RUN##*/}: not removed:$LEFT"
     ((code || (rc == 0 && ${#LEFT} == 0))) || code=1
     exit "$code"
 }
@@ -195,23 +195,23 @@ bench_report() {
         [[ ! -e $done_file ]] || rounds+=("${done_file%/done}")
         [[ ! -e $done_file || ! -e ${done_file%/done}/lost ]] || lost=$((lost + 1))
     done
-    say "машин потеряно в полном окне: $lost"
+    say "machines lost in a full compaction window: $lost"
     say ""
     if ((${#rounds[@]} == 0)); then
-        say "законченных раундов нет, отчёта нет"
+        say "no finished rounds, no report"
         return 1
     fi
     report_of "$OWNED/report" "${rounds[@]}" || rc=$?
-    ((rc < 2)) || { say "отчёта серии нет: lazarus-bench, код $rc" && return 1; }
+    ((rc < 2)) || { say "no series report: lazarus-bench, code $rc" && return 1; }
     ((rc == 0)) || code=1
     cp "$OWNED/report.json" "${RESULT%.md}.json" || return
     cat "$OWNED/report.md" >>"$RESULT" || return
-    [[ -e $ALL/control/done ]] || { say "контрольного прогона нет" && return 1; }
+    [[ -e $ALL/control/done ]] || { say "no control run" && return 1; }
     rc=0
     report_of "$control" "$ALL/control" || rc=$?
-    ((rc < 2)) || { say "отчёта контрольного прогона нет: lazarus-bench, код $rc" && return 1; }
+    ((rc < 2)) || { say "no control run report: lazarus-bench, code $rc" && return 1; }
     if ! jq -e '.losses.outside > 0' "$control.json" >/dev/null; then
-        say "ПРОВАЛ: контроль без Lazarus ничего не потерял — верификатор ничего не доказал"
+        say "FAILED: the control run without Lazarus lost nothing — the verifier has proved nothing"
         code=1
     fi
     return "$code"
@@ -233,10 +233,10 @@ result_cleanup bench_stop # раньше уборки узлов и машин �
 . "$ROOT/deploy/run/faults.sh"
 need LAZARUS_CTRL LAZARUS_TOKEN LAZARUS_PUBLIC_ADDRESS LAZARUS_DEMO_IMAGE
 need_cmd lazarus lazarus-bench jq ssh-keygen openssl pkill
-[[ $LAZARUS_LAYOUT == cluster ]] || die "нужен кластер: на одном сервере машину поднимать негде"
+[[ $LAZARUS_LAYOUT == cluster ]] || die "a cluster is required: a single server has nowhere to bring the machine back"
 list=$(workers)
 for node in $list; do fault_allowed "$node"; done # машина переезжает с воркера на воркер
-lazarus status --json >/dev/null || die "контроллер не отвечает: just ctrl"
+lazarus status --json >/dev/null || die "the controller does not answer: just ctrl"
 
 result_start bench
 machine_init
@@ -244,8 +244,8 @@ PLACE=$(place)
 pool_has "$BENCH_SPARE" "$PLACE"
 ALL=$SECRETS/runs/${RUN_LABEL#*=}
 mkdir -p "$ALL"
-say "сырые файлы: .lazarus-state/runs/${ALL##*/}"
-say "отказов: $FAILURES, на машину: $PER_MACHINE"
+say "raw files: .lazarus-state/runs/${ALL##*/}"
+say "failures: $FAILURES, per machine: $PER_MACHINE"
 say ""
 
 finished=0 round=0 in_a_row=0 code=0
@@ -262,11 +262,11 @@ while ((finished < FAILURES && in_a_row < 3)); do
         if ((count)); then in_a_row=0; else in_a_row=$((in_a_row + 1)); fi
     else
         in_a_row=$((in_a_row + 1))
-        say "раунд ${RUN##*/} провален и в отчёт не входит, его папка остаётся"
+        say "round ${RUN##*/} failed and is not in the report, its folder is kept"
     fi
 done
 if ((in_a_row >= 3)); then
-    say "три раунда подряд провалены или потеряли машину до первого failover — стоп"
+    say "three rounds in a row failed or lost the machine before the first failover — stopping"
     code=1
 else
     in_round control control_round
