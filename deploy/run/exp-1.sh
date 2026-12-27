@@ -139,12 +139,6 @@ summary() {
     block "$(jq -Rr 'fromjson? | .what' "$OWNED/events" | sort | uniq -c)"
 }
 
-# Сторож пауз идёт впереди всех процессов машины: иначе за паузу сошла бы очередь к процессору.
-gaps_start() {
-    guest "$MACHINE" "chrt -f 1 true 2>/dev/null && first='chrt -f 1'
-nohup \$first perl -e '$(<"$ROOT/deploy/run/gaps.pl")' $EXP1_WATCH_MS >/tmp/gaps 2>&1 &"
-}
-
 drop_points() {
     local id
     for id in "$@"; do point_drop "$id"; done
@@ -473,7 +467,7 @@ machine_up() {
     (exec vx cluster events --after 0 --machine "$MACHINE" --json) >"$OWNED/events" &
     EVENTS_PID=$!
     wait_load
-    gaps_start
+    gaps_start "$MACHINE" "$EXP1_WATCH_MS"
     snap
     say ""
     say "Машина $MACHINE на $ON, диск $DISK; от создания диска до идущей записи $(($(now_ms) - start)) мс. До первого \

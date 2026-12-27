@@ -188,6 +188,13 @@ guest() {
     return "$rc"
 }
 
+# gaps_start МАШИНА ШАГ_МС — сторож пауз (gaps.pl) в машине: остановки — в её /tmp/gaps. Идёт впереди всех процессов
+# машины: иначе за паузу сошла бы очередь к процессору.
+gaps_start() {
+    guest "$1" "chrt -f 1 true 2>/dev/null && first='chrt -f 1'
+nohup \$first perl -e '$(<"$ROOT/deploy/run/gaps.pl")' $2 >/tmp/gaps 2>&1 &"
+}
+
 # capture МАШИНА СРОК_С — снимок и ожидание готовности. Звать не в $(…). Итог — в CAPTURE_STATE: ready, refused (vx не
 # принял), failed, not-ready (срок вышел, и virtax называет причиной слои этой точки: так выглядит 64-й слой), lost (отказ
 # не доказан: нет связи с кластером или причины нет). Ещё CAPTURE_ID, CALL_MS, READY_MS, CAPTURE_ERROR.
