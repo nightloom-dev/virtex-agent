@@ -119,7 +119,17 @@ impl State {
         for device in machine.shape.iter().flat_map(|shape| &shape.devices) {
             let Some(model::device::Kind::Block(block)) = &device.kind else { continue };
             let Some(source) = self.disks.get(&block.disk).cloned() else { continue };
-            let frozen = Disk { id: self.new_id("dsk"), frozen: true, ready: false, made: now(), ..source };
+            // Замороженный диск не несёт ни имени, ни меток исходного.
+            let frozen = Disk {
+                id: self.new_id("dsk"),
+                frozen: true,
+                ready: false,
+                made: now(),
+                name: String::new(),
+                labels: Default::default(),
+                tags: Vec::new(),
+                ..source
+            };
             // Слой замораживается, даже если на диск не писали.
             let layers = self.freeze(&block.disk);
             self.layers.insert(frozen.id.clone(), layers);
@@ -148,7 +158,8 @@ impl State {
     /// Неготовые точки машины не станут готовыми никогда.
     pub(crate) fn fail_points(&mut self, of: &str, why: &str) {
         let mut failed = Vec::new();
-        for point in self.points.values_mut().filter(|p| p.of == of && !p.ready && p.failed.is_none()) {
+        let unready = self.points.values_mut().filter(|p| p.of == of && !p.ready && p.failed.is_none());
+        for point in unready.filter(|p| !self.faults.outliving.contains(&p.id)) {
             point.failed = Some(why.to_owned());
             for held in &point.disks {
                 if let Some(disk) = self.disks.get_mut(&held.disk) {
@@ -160,6 +171,7 @@ impl State {
         for point in failed {
             self.happen(What::PointFailed(events::PointFailed { point, of: of.to_owned(), why: why.to_owned() }));
         }
+        self.explain_layers(of);
     }
 
     fn pin(&mut self, id: &str, on: Vec<String>) -> Result<Point, Status> {
@@ -192,8 +204,9 @@ impl State {
             self.contents.remove(&held.disk);
             happened.push(What::DiskRemoved(events::DiskRemoved { disk: held.disk }));
         }
-        happened.push(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of }));
+        happened.push(What::PointRemoved(events::PointRemoved { point: point.id, of: point.of.clone() }));
         self.happen_together(happened);
+        self.explain_layers(&point.of);
         Ok(points::RemoveAnswer { removed: id.to_owned() })
     }
 }

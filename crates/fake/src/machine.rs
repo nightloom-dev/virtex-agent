@@ -20,6 +20,11 @@ pub(crate) const STOPPED: &str = "its machine stopped before the point's state w
 const REMOVED: &str = "its machine was removed before the point's state was kept";
 
 impl State {
+    /// Событие `Changed` машины.
+    pub(crate) fn changed(&mut self, id: &str) {
+        self.happen(What::Changed(events::Changed { of: Of::Machine.into(), id: id.to_owned(), gone: false }));
+    }
+
     fn machine(&mut self, id: &str) -> Result<&mut Placed, Status> {
         self.machines.get_mut(id).ok_or_else(|| refusal::no_machine(id))
     }
@@ -233,7 +238,7 @@ impl State {
             machine.on = None;
         }
         if asked {
-            self.happen(What::Changed(events::Changed { of: Of::Machine.into(), id: id.to_owned(), gone: false }));
+            self.changed(id);
         }
         Ok(Wanted { machine: id.to_owned(), wanted: Phase::Stopped.into(), gently: None })
     }
@@ -263,9 +268,9 @@ impl State {
 
     fn remove(&mut self, id: &str) -> Result<api::RemoveAnswer, Status> {
         let found = self.machine(id)?;
-        let (phase, on) = (found.phase(), found.on.clone());
+        let (phase, wanted, on) = (found.phase(), found.wanted(), found.on.clone());
         if matches!(phase, Phase::Running | Phase::Paused) && !self.dead(on.as_deref()) {
-            return Err(refusal::wrong_phase(phase));
+            return Err(refusal::wrong_phase(phase, wanted));
         }
         let machine = self.machines.remove(id).ok_or_else(|| refusal::no_machine(id))?;
         let left = devices(&machine).filter_map(|d| match d {
@@ -301,7 +306,7 @@ impl State {
         }
         shape.devices.remove(found);
         let machine = machine.clone();
-        self.happen(What::Changed(events::Changed { of: Of::Machine.into(), id: id.to_owned(), gone: false }));
+        self.changed(id);
         Ok(machine)
     }
 
@@ -405,8 +410,13 @@ impl Machine for Api {
         let request = request.into_inner();
         let machine = self.0.change(|state| {
             let machine = state.machine(&request.machine)?;
+            let before = machine.clone();
             describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
-            Ok::<_, Status>(machine.clone())
+            let machine = machine.clone();
+            if machine != before {
+                state.changed(&machine.id);
+            }
+            Ok::<_, Status>(machine)
         })?;
         Ok(Response::new(machine))
     }
@@ -432,7 +442,7 @@ impl Machine for Api {
         let point = self.0.change(|state| {
             let machine = state.machine(&request.machine)?.clone();
             if machine.phase() == Phase::Stopped {
-                return Err(refusal::wrong_phase(Phase::Stopped));
+                return Err(refusal::wrong_phase(Phase::Stopped, machine.wanted()));
             }
             Ok(state.capture(&machine, request.described))
         })?;

@@ -124,6 +124,8 @@ async fn listed(client: &Client, request: EventsRequest) -> Vec<(u64, String)> {
             What::DiskRemoved(e) => format!("disk gone {}", e.disk),
             What::PointRemoved(e) => format!("point gone {}", e.point),
             What::Changed(e) => format!("changed {}", e.id),
+            What::MachineCalledOff(e) => format!("called off {}", e.machine),
+            What::LeaderElected(_) => "leader".to_owned(),
             What::NodeHealth(e) => format!("node {} {}", e.node, if e.to == 0 { "alive" } else { "dead" }),
             other => panic!("нежданное событие {other:?}"),
         };
@@ -157,7 +159,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(kept.state, PointState::Ready);
 
     let copy = client.disk(&frozen).copy().wait().await.expect("копия диска точки");
-    assert_eq!((copy.name.as_str(), &copy.labels), ("", &boot.labels), "метки копии переходят, имя нет");
+    assert_eq!((copy.name.as_str(), copy.labels.len()), ("", 0), "у диска точки нет ни имени, ни меток");
     let same =
         || client.machines().create_from_point(&point.id, &copy.id).net(Net::new("net0", NETWORK).address(at.clone()));
     // Карту точки надо назвать; это проверяется раньше занятого адреса.
@@ -221,6 +223,8 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
         [format!("disk gone {frozen}"), format!("point gone {}", point.id)]
     );
     assert_eq!(removed[0].0, removed[1].0);
+    let own = client.disk(&boot.id).copy().wait().await.expect("копия диска машины");
+    assert_eq!((own.name.as_str(), &own.labels), ("", &boot.labels), "метки копии переходят, имя нет");
 }
 
 #[tokio::test]
@@ -774,7 +778,7 @@ async fn a_stopped_pool_keeps_no_point_and_one_call_is_refused() {
 }
 
 #[tokio::test]
-async fn the_sixty_fourth_layer_is_accepted_and_never_kept() {
+async fn the_sixty_fourth_layer_waits_until_the_layers_merge() {
     let (_fake, client) = start().await;
     let running = machine(&client).await;
     let mut points = Vec::new();
@@ -783,8 +787,19 @@ async fn the_sixty_fourth_layer_is_accepted_and_never_kept() {
         assert_eq!(settled(&client, &point).await.state, PointState::Ready);
         points.push(point);
     }
+    assert_eq!(waiting(&client, &running.id).await, None);
+    let before = events(&client, 0, None).await.last().expect("события были").0;
     let (stuck, state) = captured(&client, &running.id).await;
     assert_eq!(state, PointState::Keeping);
+    let said = |point: &PointId| {
+        Some(format!(
+            "its capture as point {point} has not gone through yet, and is tried again: its memory on this worker has \
+             64 layers, as many as a region may have, and cannot be frozen once more"
+        ))
+    };
+    assert_eq!(waiting(&client, &running.id).await, said(&stuck));
+    let told = events(&client, before, Some(&running.id)).await;
+    assert_eq!(told.last().map(|(_, what)| what.clone()), Some(format!("changed {}", running.id)));
     let last = points.pop().expect("точки были");
     // Машина из точки стоит на её слоях: ей тоже некуда.
     let heir = restored(&client, &last, "10.232.0.200").await;
@@ -794,18 +809,26 @@ async fn the_sixty_fourth_layer_is_accepted_and_never_kept() {
     }
     an_hour_later().await;
     assert_eq!(client.point(&stuck).get().await.expect("точка").state, PointState::Keeping);
-    assert_eq!(captured(&client, &running.id).await.1, PointState::Keeping, "последняя готовая держит цепочку");
+    let (second, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping, "последняя готовая держит цепочку");
+    assert_eq!(waiting(&client, &running.id).await, said(&second));
+    // Удалённая упёршаяся точка из `waiting` уходит, оставшаяся названа.
+    client.point(&second).remove().await.expect("удаление");
+    assert_eq!(waiting(&client, &running.id).await, said(&stuck));
 
-    // Удалили все — слои слились.
+    // Удалили все — слои слились, та же точка стала готовой, и причины больше нет.
     client.point(&last).remove().await.expect("удаление");
-    a_second_later().await;
-    // Слитое занимает слой: дальше проходят 62 снимка, а не 63, как у новой машины.
-    for _ in 0..62 {
+    assert_eq!(settled(&client, &stuck).await.state, PointState::Ready);
+    assert_eq!(waiting(&client, &running.id).await, None);
+    // Слитое и дозревшая точка занимают по слою: проходят ещё 61 снимок.
+    for _ in 0..61 {
         let point = capture(&client, &running.id).await;
         assert_eq!(settled(&client, &point).await.state, PointState::Ready);
     }
-    assert_eq!(captured(&client, &running.id).await.1, PointState::Keeping);
-    assert_eq!(client.point(&stuck).get().await.expect("точка").state, PointState::Keeping);
+    let (stuck, state) = captured(&client, &running.id).await;
+    assert_eq!(state, PointState::Keeping);
+    client.point(&stuck).remove().await.expect("удаление");
+    assert_eq!(waiting(&client, &running.id).await, None);
 }
 
 #[tokio::test]
@@ -1070,4 +1093,108 @@ async fn a_copy_of_a_disk_in_use_adds_a_layer_to_it() {
     a_second_later().await;
     copied_and_removed().await;
     assert_eq!(used().await, virtax::Bytes::mib(128), "копия закрытого диска слоя не добавляет");
+}
+
+async fn waiting(client: &Client, id: &MachineId) -> Option<String> {
+    client.machine(id).get().await.expect("машина").waiting
+}
+
+#[tokio::test]
+async fn a_remove_right_after_a_stop_says_where_the_machine_is_going() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let refused = client.machine(&running.id).remove().await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::WrongPhase { toward: None, .. }))), "{refused:?}");
+
+    fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
+    client.machine(&running.id).stop().force().await.expect("остановка");
+    let refused = client.machine(&running.id).remove().await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Conflict(Conflict::WrongPhase { phase: Phase::Running, toward: Some(Phase::Stopped), .. }))
+        ),
+        "{refused:?}"
+    );
+    an_hour_later().await;
+    client.machine(&running.id).remove().await.expect("повтор проходит");
+}
+
+#[tokio::test]
+async fn a_point_outlives_its_removed_machine_only_when_told_to() {
+    let (fake, client) = start().await;
+    let (running, late) = keeping(&fake, &client).await;
+    let lost = capture(&client, &running.id).await;
+    fake.outlive_machine(late.id.as_ref()).expect("записана");
+    arrived(client.machine(&running.id).stop().force().wait()).await;
+    client.machine(&running.id).remove().await.expect("удаление");
+    assert!(matches!(settled(&client, &lost).await.state, PointState::Failed { .. }), "по умолчанию — провал");
+    assert_eq!(client.point(&late.id).get().await.expect("точка").state, PointState::Keeping);
+
+    an_hour_later().await;
+    assert_eq!(settled(&client, &late.id).await.state, PointState::Ready);
+    client.point(&late.id).remove().await.expect("удаление");
+    assert!(fake.outlive_machine(late.id.as_ref()).is_err());
+}
+
+#[tokio::test]
+async fn a_called_off_start_leaves_the_machine_stopped() {
+    let (fake, client) = start().await;
+    let made = unstarted(&fake, &client).await;
+    fake.call_off_start(made.id.as_ref(), "no room on the worker").expect("отмена");
+    assert!(fake.call_off_start(made.id.as_ref(), "again").is_err());
+    an_hour_later().await;
+
+    let now = client.machine(&made.id).get().await.expect("машина");
+    assert_eq!((now.phase, now.wanted, now.on), (Phase::Stopped, Phase::Stopped, None));
+    let off = now.called_off.expect("отмена видна");
+    assert_eq!((off.doing, off.why.as_str()), (virtax::Doing::Start, "no room on the worker"));
+    let told = events(&client, 0, Some(&made.id)).await;
+    let told: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).collect();
+    assert_eq!(told, [format!("created {}", made.id), format!("called off {}", made.id)]);
+}
+
+#[tokio::test]
+async fn a_restarted_control_keeps_the_world_and_forgets_the_events() {
+    let (fake, client) = start().await;
+    let (running, point) = keeping(&fake, &client).await;
+    fake.set_delays(Delays { dead: HOUR, ..Delays::default() });
+    fake.isolate_worker("worker-2");
+    pass(HOUR / 2).await;
+    let seen = events(&client, 0, None).await.last().expect("события были").0;
+    let mut old = follow(&client, Some(seen)).await;
+
+    fake.restart_control();
+    let cut = tokio::time::timeout(WITHIN, old.message()).await.expect("вовремя");
+    assert!(cut.is_err(), "{cut:?}");
+    let client = connect(&fake).await;
+    let kept = client.machine(&running.id).get().await.expect("машина");
+    assert_eq!((kept.phase, address(&kept)), (Phase::Running, address(&running)));
+    assert_eq!(client.point(&point.id).get().await.expect("точка").state, PointState::Keeping);
+    let history = events(&client, 0, None).await;
+    assert_eq!(history.iter().map(|(_, what)| what.as_str()).collect::<Vec<_>>(), ["leader"]);
+    assert!(history[0].0 > seen, "номера продолжаются");
+    assert_eq!(events(&client, seen, None).await, history, "прежний after принят");
+
+    // Прежний срок молчащего воркера не считается: нужен новый.
+    pass(HOUR / 2 + Duration::from_secs(1)).await;
+    assert_eq!(health(&client).await, [virtax::Health::Alive; 2]);
+    pass(HOUR / 2).await;
+    assert_eq!(health(&client).await, [virtax::Health::Alive, virtax::Health::Dead]);
+    fake.restart_control();
+    let client = connect(&fake).await;
+    assert_eq!(health(&client).await, [virtax::Health::Alive; 2], "объявленный мёртвым тоже снова alive");
+}
+
+#[tokio::test]
+async fn a_change_of_labels_alone_is_an_event() {
+    let (_fake, client) = start().await;
+    let running = machine(&client).await;
+    let before = events(&client, 0, None).await.last().expect("события были").0;
+    for _ in 0..2 {
+        client.machine(&running.id).update().label("app", "other").await.expect("метки");
+    }
+    let told = events(&client, before, Some(&running.id)).await;
+    let told: Vec<&str> = told.iter().map(|(_, what)| what.as_str()).collect();
+    assert_eq!(told, [format!("changed {}", running.id)], "второй вызов ничего не менял");
 }
