@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use contracts::lazarus::event::What;
 use contracts::lazarus::operator_server::{self, OperatorServer};
 use contracts::lazarus::{Event, EventsRequest, ProtectAnswer, ProtectRequest, UnitsAnswer, UnitsRequest};
 use tokio::sync::mpsc;
@@ -68,7 +69,8 @@ impl operator_server::Operator for Operator {
     }
 }
 
-/// Без `follow` — то, что было в журнале на момент вопроса.
+/// Без `follow` — то, что было в журнале на момент вопроса. Если это уже вытеснено, `Missed` всё равно уходит: его
+/// место бывает и дальше.
 async fn send(journal: Arc<Journal>, mut after: u64, follow: bool, tell: mpsc::Sender<Result<Event, Status>>) {
     let mut grown = journal.grown();
     let end = if follow { u64::MAX } else { journal.last() };
@@ -86,9 +88,53 @@ async fn send(journal: Arc<Journal>, mut after: u64, follow: bool, tell: mpsc::S
         }
         for event in read {
             after = event.at;
-            if after > end || tell.send(Ok(event)).await.is_err() {
+            let past_end = after > end && !matches!(event.what, Some(What::Missed(_)));
+            if past_end || tell.send(Ok(event)).await.is_err() {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use contracts::lazarus::{Alarm, Missed};
+
+    use super::*;
+
+    fn record(journal: &Journal, events: u64) {
+        for _ in 0..events {
+            journal.record("m", What::Alarm(Alarm::default()));
+        }
+    }
+
+    /// Читатель без `follow` берёт первое событие из 1000 и замирает, пока пишется ещё `more`; отдаёт всё полученное.
+    async fn stalled(more: u64) -> Vec<Event> {
+        let journal = Arc::new(Journal::default());
+        record(&journal, 1000);
+        let (tell, mut told) = mpsc::channel(QUEUED);
+        tokio::spawn(send(journal.clone(), 0, false, tell));
+        let mut read = vec![told.recv().await.expect("первое").expect("событие")];
+        record(&journal, more);
+        while let Some(event) = told.recv().await {
+            read.push(event.expect("событие"));
+        }
+        read
+    }
+
+    #[tokio::test]
+    async fn reader_behind_the_whole_journal_is_told_what_it_missed() {
+        let mut read = stalled(70_000).await;
+        let last = read.pop().expect("Missed");
+        let first = 71_000 - 65_536 + 1;
+        assert_eq!((last.at, last.what), (first - 1, Some(What::Missed(Missed { first }))));
+        assert!(read.iter().zip(1..).all(|(event, at)| event.at == at && at < 1000));
+    }
+
+    #[tokio::test]
+    async fn reader_that_kept_up_gets_what_was_there_without_missed() {
+        let read = stalled(10).await;
+        assert_eq!(read.iter().map(|event| event.at).collect::<Vec<_>>(), (1..=1000).collect::<Vec<_>>());
+        assert!(read.iter().all(|event| !matches!(event.what, Some(What::Missed(_)))));
     }
 }

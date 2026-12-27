@@ -306,6 +306,10 @@ impl Cloud for Wrapped {
         answer
     }
 
+    async fn range(&self, network: &str) -> Result<Option<String>, Failure> {
+        self.real.range(network).await
+    }
+
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
         let stalled = {
             let mut stalls = self.stalls.lock().unwrap();
@@ -1081,6 +1085,39 @@ async fn refused_protection_is_an_alarm_until_a_protect_succeeds() {
     assert_eq!(rig.told(alarm).await, Alarm { text: last, raised: false });
     rig.state(&machine, State::Protected).await;
     assert_eq!(rig.unit().alarm, "");
+}
+
+/// A-44: сеть со своим блоком сама раздаёт адреса, которые `Create` назвать не даст. Без блока (`NETWORK`) проверять
+/// нечего: так защищают все прочие тесты.
+#[tokio::test]
+async fn protect_refuses_a_machine_whose_address_cannot_be_named() {
+    let mut rig = rig(settings()).await;
+    let network = rig.client.networks().create().name("own").range("10.140.0.0/24").await.expect("сеть").id;
+    // Без названного адреса подделка, как virtax, берёт наименьший свободный: все 256 по порядку.
+    let mut machines = Vec::new();
+    for _ in 0..256 {
+        let boot = rig.client.disks().from_image("library/redis:8").wait().await.expect("диск");
+        let net = Net::new("net0", network.clone());
+        let create = rig.client.machines().create_oci(&boot.id, Size::default()).net(net).on(WORKERS[0]);
+        match tokio::time::timeout(WITHIN, create.wait()).await.expect("вовремя").expect("машина") {
+            virtax::Arrival::Arrived(machine) => machines.push(machine.id.to_string()),
+            other => panic!("машина не дошла: {other:?}"),
+        }
+    }
+    for (n, machine) in [(0, &machines[0]), (1, &machines[1]), (255, &machines[255])] {
+        let refused = rig.refused(machine).await;
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        let words = refused.message();
+        assert!(
+            words.contains(&format!("адрес 10.140.0.{n} карты net0")) && words.contains("явным адресом"),
+            "{words}"
+        );
+        let now = rig.client.machine(machine.as_str()).get().await.expect("машина");
+        assert!(now.inside.is_none_or(|inside| inside.services.iter().all(|s| s.service != GUEST_SERVICE)));
+        assert!(now.labels.is_empty(), "{:?}", now.labels);
+    }
+    let _host = rig.host(0).await;
+    rig.protected(&machines[2]).await;
 }
 
 /// Точка снята уже после перезагрузки, между `Seal` и снимком: её память не той загрузки, что в метке. Эпоху её никто не
