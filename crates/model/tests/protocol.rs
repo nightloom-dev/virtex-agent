@@ -101,3 +101,12 @@ fn reused_epoch_number_loses_seen_output() {
     let limits = Limits { epochs: 2, requests: 1, faults: 3, calls: 0, ..MAIN };
     breaks("новый запуск не пропускает номер", limits, rules, SYNCHRONY);
 }
+
+/// Опоздавший повтор `Capture` снял машину после перезагрузки, решение записали на эту точку, и контроллер перезапустился
+/// ещё раз: годная точка той же эпохи цела, но о ней не помнят (ADR-0026).
+#[test]
+fn forgotten_twin_of_decision_loses_seen_output() {
+    let rules = Rules { twin_of_decision: false, ..Rules::LAZARUS };
+    let limits = Limits { epochs: 2, requests: 1, faults: 3, calls: 0, ..MAIN };
+    breaks("после рестарта забыт двойник точки с решением", limits, rules, SYNCHRONY);
+}
