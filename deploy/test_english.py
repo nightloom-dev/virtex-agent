@@ -103,7 +103,7 @@ fi
 
 
 for name in dir(test_bench.BenchRun):  # сценарии самого test_bench.py здесь не повторяем
-    if name.startswith("test_"):
+    if name.startswith("test_") and name not in vars(English):
         setattr(English, name, None)
 
 if __name__ == "__main__":
