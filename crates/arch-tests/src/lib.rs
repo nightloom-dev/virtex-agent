@@ -156,6 +156,7 @@ mod tests {
     }
 
     /// Что берут из крейта `virtax`: имена после `virtax::`, в том числе списком. Сам крейт под другим именем — «virtax».
+    /// Слово вне `use` и `extern crate` — текст сообщения или комментарий, а не крейт.
     fn taken_from_virtax(code: &str) -> Vec<&str> {
         let part_of_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
         let mut taken = Vec::new();
@@ -165,8 +166,11 @@ mod tests {
             if code[..at].ends_with(part_of_name) || after.starts_with(part_of_name) || after.starts_with('.') {
                 continue;
             }
+            let statement = code[..at].rsplit([';', '}']).next().unwrap_or_default();
+            let import = statement.split_whitespace().any(|w| w == "use" || w == "extern");
             match after.strip_prefix("::") {
-                None => taken.push(word),
+                None if import => taken.push(word),
+                None => {}
                 Some(list) if list.starts_with('{') => {
                     let list = list[1..].split_once('}').map_or(list, |(inside, _)| inside);
                     taken.extend(list.split(',').map(str::trim).filter(|name| !name.is_empty()));
@@ -187,7 +191,12 @@ mod tests {
         for (file, code) in sources(&["crates/host/src"]) {
             assert_eq!(foreign(&code), [""; 0], "{file}: host берёт из virtax лишнее");
         }
-        for text in ["use virtax::{Error, Missing};", "use virtax_cluster_proto::X;", "virtax::Error::from(e)"] {
+        for text in [
+            "use virtax::{Error, Missing};",
+            "use virtax_cluster_proto::X;",
+            "virtax::Error::from(e)",
+            "use x::Y;\nfn f() {\n    warn(\"virtax не отвечает\"); // ждём virtax\n}",
+        ] {
             assert_eq!(foreign(text), [""; 0], "{text}");
         }
         for (text, name) in [
@@ -198,6 +207,8 @@ mod tests {
             ("use virtax::*;", ""),
             ("use virtax::{self as v};", "self as v"),
             ("use virtax as v;", "virtax"),
+            ("use std::fmt;\nextern crate virtax;", "virtax"),
+            ("fn f() {}\nuse {\n    virtax as v,\n};", "virtax"),
         ] {
             assert_eq!(foreign(text), [name], "{text}");
         }
