@@ -412,9 +412,12 @@ async fn a_delayed_copy_becomes_ready_later() {
 async fn a_failed_copy_never_becomes_ready() {
     let (fake, client) = start().await;
     let copy = slow_copy(&fake, &client).await;
+    let before = events(&client, 0, None).await.last().expect("события были").0;
 
     fake.fail_disk(copy.id.as_ref(), "пул не записал").expect("отказ");
     an_hour_later().await;
+    let told = events(&client, before, None).await;
+    assert!(told.iter().all(|(_, what)| !what.starts_with("disk")), "{told:?}");
     let failed = client.disk(&copy.id).get().await.expect("диск");
     assert_eq!(failed.state, DiskState::Failed { why: "пул не записал".into() });
     let waited = client.disk(&copy.id).ready().await.expect("ответ, а не ожидание без конца");
