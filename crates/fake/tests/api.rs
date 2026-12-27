@@ -388,13 +388,17 @@ async fn a_copy_of_a_ready_disk_is_ready_in_the_answer() {
     assert_eq!(of_disks, [format!("disk {}", copy.id), format!("disk {}", waited.id)]);
 }
 
+/// Копия, которой до готовности ещё час.
+async fn slow_copy(fake: &Fake, client: &Client) -> Disk {
+    let source = disk(client).await;
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+    client.disk(&source.id).copy().await.expect("копия")
+}
+
 #[tokio::test]
 async fn a_delayed_copy_becomes_ready_later() {
     let (fake, client) = start().await;
-    let source = disk(&client).await;
-    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-
-    let copy = client.disk(&source.id).copy().await.expect("копия");
+    let copy = slow_copy(&fake, &client).await;
     assert!(matches!(copy.state, DiskState::Making { .. }), "{copy:?}");
     let refused = client.machines().create_oci(&copy.id, Size::default()).await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
@@ -407,9 +411,7 @@ async fn a_delayed_copy_becomes_ready_later() {
 #[tokio::test]
 async fn a_failed_copy_never_becomes_ready() {
     let (fake, client) = start().await;
-    let source = disk(&client).await;
-    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-    let copy = client.disk(&source.id).copy().await.expect("копия");
+    let copy = slow_copy(&fake, &client).await;
 
     fake.fail_disk(copy.id.as_ref(), "пул не записал").expect("отказ");
     an_hour_later().await;
