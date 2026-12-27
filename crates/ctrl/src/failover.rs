@@ -25,12 +25,20 @@ const BLOCK: &str = "lazarus.block";
 pub const UNIT: &str = "lazarus.unit";
 /// Метка машины-стоянки, её диска и сети.
 const PARKING: (&str, &str) = ("lazarus", "parking");
+/// Метка старой машины без карт, которую осталось удалить (ADR-0022).
+const DETACHED: (&str, &str) = ("lazarus", "detached");
 /// Имя машин-стоянок и их сети.
 const PARKING_NAME: &str = "lazarus-parking";
 
 /// Поколение, с которым на точке записано решение о failover; `None` — решения нет.
 pub fn decided(labels: &BTreeMap<String, String>) -> Option<u64> {
     labels.get(DECIDED)?.parse().ok()
+}
+
+/// Отделена ли машина с этими метками ([`Failover::detach`]): для защиты её больше нет.
+pub(crate) fn detached(labels: &BTreeMap<String, String>) -> bool {
+    let (key, value) = DETACHED;
+    labels.get(key).is_some_and(|mark| mark == value)
 }
 
 /// Чем кончился failover, если не своей базовой точкой.
@@ -118,8 +126,13 @@ pub trait Failover: Send + Sync {
     async fn decision(&self, point: &str) -> Result<Option<u64>, Failure>;
     /// Просит остановить машину силой и не ждёт: на мёртвом воркере фаза так и останется `running`.
     async fn stop(&self, machine: &str) -> Result<(), Failure>;
-    /// Пока живой воркер машину не остановил — `Retry`. Диски остаются.
-    async fn remove(&self, machine: &str) -> Result<(), Failure>;
+    /// `false` — `WrongPhase`: живой воркер машину ещё не остановил. Диски остаются.
+    async fn remove(&self, machine: &str) -> Result<bool, Failure>;
+    /// Снимает с машины все сетевые карты и помечает её отделённой от защиты `unit` (ADR-0022): адрес свободен, а удалить
+    /// её можно и потом.
+    async fn detach(&self, machine: &str, unit: &str) -> Result<(), Failure>;
+    /// Отделённые машины, которые ещё не удалены.
+    async fn detached(&self) -> Result<Vec<Machine>, Failure>;
     /// Диск старой машины. Звать, когда из её точек поднимать больше нечего.
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure>;
     /// Готовые копии всех дисков точки по именам блоков. `old` — диски старой машины по тем же именам: имя и метки
@@ -181,14 +194,29 @@ impl Failover for Virtax {
         }
     }
 
-    async fn remove(&self, machine: &str) -> Result<(), Failure> {
+    async fn remove(&self, machine: &str) -> Result<bool, Failure> {
         if found(self.client.machines().get(machine).await)?.is_none() {
-            return Ok(());
+            return Ok(true);
         }
         match self.client.machine(machine).remove().await {
-            Err(error @ Error::Conflict(Conflict::WrongPhase { .. })) => Err(Failure::Retry(error.to_string())),
-            answer => found(answer).map(drop),
+            Err(Error::Conflict(Conflict::WrongPhase { .. })) => Ok(false),
+            answer => found(answer).map(|_| true),
         }
+    }
+
+    async fn detach(&self, machine: &str, unit: &str) -> Result<(), Failure> {
+        let Some(now) = found(self.client.machines().get(machine).await)? else { return Ok(()) };
+        for net in now.shape.nets() {
+            found(self.client.machine(machine).unplug(&net.name).await)?;
+        }
+        // Метка — последней: по ней новый запуск контроллера карты уже не проверяет.
+        let marks = [DETACHED, (UNIT, unit)].map(|(key, value)| (key.to_owned(), value.to_owned()));
+        self.relabel(machine, |_, labels| labels.extend(marks)).await.map(drop)
+    }
+
+    async fn detached(&self) -> Result<Vec<Machine>, Failure> {
+        let (key, value) = DETACHED;
+        Ok(self.client.machines().list().label(key, value).await?)
     }
 
     async fn remove_disk(&self, disk: &str) -> Result<(), Failure> {
