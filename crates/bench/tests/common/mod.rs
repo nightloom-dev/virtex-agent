@@ -94,3 +94,12 @@ pub fn red(history: &Path) -> Value {
 pub fn closed(summary: &Value) -> usize {
     summary["clients"].as_array().unwrap().iter().filter(|c| !c["closed"].is_null()).count()
 }
+
+/// Сигнал — и сводка с кодом 0 за секунды, а не за срок открытия.
+pub fn stopped_at_once(signal_name: &str, bench: Bench) -> (Value, PathBuf) {
+    let sent = Instant::now();
+    signal(signal_name, bench.child.id());
+    let done = bench.summary();
+    assert!(sent.elapsed() < Duration::from_secs(5), "{:?}", sent.elapsed());
+    done
+}

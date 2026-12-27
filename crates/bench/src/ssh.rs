@@ -455,17 +455,24 @@ enum Step {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let signals = Signals::new()?;
+    let mut signals = Signals::new()?;
     let history = History::create(&args.history)?;
     let load = Arc::new(Load { args, history });
     let count = 2 + load.args.no_keepalive;
     let mut connected = Vec::new();
     let mut failed = Vec::new();
+    let mut interrupted = false;
     for client in 1..=count {
         let (group, vim) = (if client > 2 { Group::NoKeepalive } else { Group::Plain }, client == 2);
         let key = format!("b{:x}:{client}:{}", load.history.start_us, if vim { "vim" } else { "v" });
         let mut me = run::client(client, group);
-        match in_time(load.open(client, group != Group::NoKeepalive, vim)).await {
+        // Брошенное открытие уносит с собой и свой `ssh`.
+        let open = in_time(load.open(client, group != Group::NoKeepalive, vim));
+        let Some(opened) = signals.unless(open).await else {
+            interrupted = true;
+            break;
+        };
+        match opened {
             Ok((link, life)) => {
                 me.opened_us = life.is_some().then(|| load.history.now());
                 connected.push(Session { me, link, key, vim, life, checked: false });
@@ -476,8 +483,10 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
     }
-    run::ensure_connected(connected.len(), &failed)?;
-    let (stop, stopping) = watch::channel(false);
+    if !interrupted {
+        run::ensure_connected(connected.len(), &failed)?;
+    }
+    let (stop, stopping) = watch::channel(interrupted);
     let mut tasks = JoinSet::new();
     for session in connected {
         let (load, stopping) = (load.clone(), stopping.clone());

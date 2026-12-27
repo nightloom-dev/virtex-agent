@@ -3,12 +3,13 @@
 
 mod common;
 
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Bench, check, closed, free_port, red, signal, within};
+use common::{Bench, check, closed, free_port, red, signal, stopped_at_once, within};
 use lazarus_bench::check::FailuresFile;
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::Value;
@@ -515,4 +516,46 @@ fn a_word_vim_never_got_stays_unanswered_after_the_nudges() {
     let last = records.iter().rfind(|r| r.client == 2).unwrap();
     assert!(matches!(&last.op, Op::Append(w) if w == "w3.") && last.outcome == Outcome::Unknown, "{last:?}");
     assert!(said.matches("послано событие фокуса").count() >= 3, "{said}");
+}
+
+#[test]
+fn a_signal_while_a_session_opens_ends_the_run_and_its_ssh() {
+    for name in ["-TERM", "-INT"] {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = silent.local_addr().unwrap().to_string();
+        let args = ["ssh", "--to", &to, "--user", "nobody", "--key", "/dev/null"];
+        let bench = Bench::start(&format!("ssh-opening{name}"), &args, &[], &[]);
+        let _held = silent.accept().unwrap();
+        let children = family(bench.child.id()).split_off(1);
+        assert_eq!(children.len(), 1, "открывается одна сессия");
+        let (summary, history) = stopped_at_once(name, bench);
+        assert_eq!((&summary["clients"], &summary["unread"]), (&Value::Array(vec![]), &Value::from(0)), "{summary}");
+        assert!(records(&history).is_empty());
+        // Убитый, но ещё не прибранный новым родителем процесс — тоже кончившийся.
+        let running = |pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.is_ok_and(|s| !s.rsplit_once(')').unwrap().1.trim_start().starts_with('Z'))
+        };
+        within("ssh кончил", || !running(children[0]));
+    }
+}
+
+/// Оболочка открылась, `vim` — нет: подключённые кончают как обычно, неоткрытых в сводке нет.
+#[test]
+fn a_signal_while_the_second_session_opens_keeps_the_first() {
+    let sshd = Sshd::start(
+        "half-open",
+        Some("case $SSH_ORIGINAL_COMMAND in\n*vim*) sleep 600 ;;\n*) eval \"$SSH_ORIGINAL_COMMAND\" ;;\nesac\n"),
+    );
+    let bench = sshd.load("ssh-half-open", &[]);
+    within("vim открывается", || {
+        family(sshd.child.id())
+            .iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok())
+            .any(|c| c.starts_with("sleep\x00600"))
+    });
+    let (summary, history) = stopped_at_once("-TERM", bench);
+    assert_eq!(groups(&summary), ["plain"], "{summary}");
+    assert_eq!((closed(&summary), &summary["unread"], &summary["same"]), (0, &Value::from(0), &Value::from(true)));
+    assert!(check(&history).0.status.success());
 }
