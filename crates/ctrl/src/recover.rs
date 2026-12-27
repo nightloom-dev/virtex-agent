@@ -359,28 +359,26 @@ impl Recovery {
         if self.planned {
             return started.map(|()| true);
         }
-        let why = started.as_ref().err().map(|(Failure::Retry(why) | Failure::Refused(why))| why.clone());
+        let Err(failure) = started else { return Ok(true) };
+        let now = within(limit, common.cloud.machine(machine)).await;
+        // Снятую с защиты или удалённую человеком увидит повтор шага: тревожиться не о чем.
+        if now.as_ref().is_ok_and(|now| cloud::unprotected(now.as_ref()).is_some()) {
+            return Err(failure);
+        }
         // Срок уже выждан: тревога сразу.
-        if why.is_some() {
-            self.alarms.set(Cause::Failover, why);
-        }
-        if matches!(started, Err(Failure::Refused(_))) {
-            // Снятую с защиты или удалённую человеком увидит повтор шага.
-            let now = within(limit, common.cloud.machine(machine)).await?;
-            if cloud::unprotected(now.as_ref()).is_none() {
-                lock(&self.memo).removing = true;
-                // Удаление сняло бы у портов цель.
-                self.park(common, ports).await;
-                within(limit, cloud.remove(machine)).await?;
-            }
-        } else if started.is_err() {
+        let (Failure::Retry(why) | Failure::Refused(why)) = &failure;
+        self.alarms.set(Cause::Failover, Some(why.clone()));
+        let now = now?;
+        if matches!(failure, Failure::Refused(_)) {
+            lock(&self.memo).removing = true;
+            // Удаление сняло бы у портов цель.
+            self.park(common, ports).await;
+            within(limit, cloud.remove(machine)).await?;
+        } else if now.is_some_and(|now| now.phase == Phase::Stopped && now.wanted == Phase::Stopped) {
             // Ещё не запущенная тоже `stopped`, но хотят от неё `running`.
-            let now = within(limit, common.cloud.machine(machine)).await?;
-            if now.is_some_and(|now| now.phase == Phase::Stopped && now.wanted == Phase::Stopped) {
-                return Ok(false);
-            }
+            return Ok(false);
         }
-        started.map(|()| true)
+        Err(failure)
     }
 
     /// Кончается, когда кластер счёл мёртвым воркер, на котором поднимают машину переезда.
