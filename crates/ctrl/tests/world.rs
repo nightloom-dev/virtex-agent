@@ -737,3 +737,40 @@ fn failed_check_puts_the_move_off_and_a_lost_machine_ends_it() {
     world.feed(Event::RestoredLost, &mut seen);
     assert_eq!((world.machine.moving(), world.machine.lost()), (None, 1));
 }
+
+/// Машину потеряли между решением о переезде и самим переездом: её поднимает failover, и переезд отменён вместе с ней.
+#[test]
+fn machine_lost_after_the_decision_does_not_move_right_after_the_failover() {
+    let (mut world, mut seen) = World::calm(1, 6, 0);
+    world.until(|action| matches!(action, Action::Release { epoch: 9, .. }), &mut seen);
+    world.feed(Event::NodeDead, &mut seen);
+    world.run(14, &mut seen);
+    assert_eq!((&world.moves[..], world.machine.term()), (&[][..], 8));
+}
+
+/// Копия пропала, и перед самым переездом её сняли заново, уже с этой точки: такая цепочку не укоротит.
+#[test]
+fn copy_made_anew_right_before_the_move_is_not_worth_it() {
+    let (mut world, mut seen) = World::calm(1, 6, 0);
+    world.until(|action| *action == Action::Status { epoch: 9 }, &mut seen);
+    world.clean = None;
+    world.run(14, &mut seen);
+    assert_eq!((&world.moves[..], seen.stays), (&[][..], 2));
+}
+
+/// Базовые точки окон здесь — у эпох 5, 9, 13. Записанное после первой точки попадёт в копию не раньше пятой: при N / 2
+/// меньше пяти машина не переедет, пока её не поднимет failover.
+#[test]
+fn write_in_the_first_generation_is_forgiven_only_by_a_long_enough_term() {
+    for (relocate, moves) in [(8, false), (10, true)] {
+        let (mut world, mut seen) = World::calm(1, relocate, 0);
+        world.run(2, &mut seen);
+        world.write();
+        world.run(60, &mut seen);
+        assert_eq!(!world.moves.is_empty(), moves, "{relocate}: {:?}", world.moves);
+        world.feed(Event::NodeDead, &mut seen);
+        let known = world.moves.len();
+        world.run(80, &mut seen);
+        assert!(world.moves.len() > known, "{relocate}: {:?}", world.moves);
+    }
+}

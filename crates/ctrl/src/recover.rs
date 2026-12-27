@@ -15,7 +15,7 @@ use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Failure, STANDBY, WORKER};
 use crate::failover::{Clean, Decision, Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
-use crate::past::Midway;
+use crate::past::{self, Midway};
 use crate::unit::{ask, taken, within};
 
 /// Один failover: что решено и что уже сделано.
@@ -53,7 +53,7 @@ pub(crate) struct Memo {
     told: i32,
     /// С какого момента шаг не выходит.
     failing: Option<Instant>,
-    /// С какого момента старую машину не удалить: она ещё не остановилась.
+    /// С какого момента остановленную машину не удалить: она ещё не остановилась.
     lingers: Option<Instant>,
     /// Старая машина не удалена, а отделена (ADR-0022).
     detached: bool,
@@ -182,17 +182,34 @@ impl Recovery {
         lock(&self.memo).record = Some(record.clone());
         within(limit, cloud.stop(&self.old)).await?;
         self.park(common, &record.ports).await;
-        if !within(limit, cloud.remove(&self.old)).await? {
-            let since = *lock(&self.memo).lingers.get_or_insert_with(Instant::now);
-            if since.elapsed() < common.settings.remove_within {
-                return Err(Failure::Retry("старая машина ещё не остановилась".to_owned()));
-            }
-            within(limit, cloud.detach(&self.old, &self.unit)).await?;
+        if self.expel(common, &self.old).await? {
             lock(&self.memo).detached = true;
-            common.detached.notify_one();
         }
         self.tell(common, Step::Fenced);
         Ok(None)
+    }
+
+    /// Удаляет машину после `Stop`, а долго не выходит — снимает с неё карты (ADR-0022): тогда `true`.
+    async fn expel(&self, common: &Common, machine: &str) -> Result<bool, Failure> {
+        let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
+        if within(limit, cloud.remove(machine)).await? {
+            return Ok(false);
+        }
+        let since = *lock(&self.memo).lingers.get_or_insert_with(Instant::now);
+        if since.elapsed() < common.settings.remove_within {
+            return Err(Failure::Retry("старая машина ещё не остановилась".to_owned()));
+        }
+        within(limit, cloud.detach(machine, &self.unit)).await?;
+        common.detached.notify_one();
+        Ok(true)
+    }
+
+    /// Переезд отступается от `Create`, который повтором не исправить: отказ окончательный, не проходит дольше срока
+    /// вызова или воркер умер. Машина до переезда была здорова, и ждать, как после отказа, ей незачем.
+    fn abandons(&self, common: &Common, why: &Failure) -> bool {
+        let since = lock(&self.memo).failing;
+        let long = since.is_some_and(|since| since.elapsed() >= common.settings.cloud_timeout);
+        self.planned && (long || matches!(why, Failure::Refused(_)) || common.gone(&self.to))
     }
 
     fn decision(&self, ports: &[PublicPort]) -> Decision {
@@ -233,15 +250,27 @@ impl Recovery {
         let copying = cloud.copy_disks(&self.point, self.term, &record.disks, clean.as_ref());
         let copies = within(limit, copying).await?;
         self.tell(common, Step::Disks);
+        // `Create`, от которого отступился переезд, мог исполниться и потом: пока та машина есть, адрес занят.
+        for late in within(limit, cloud.raised(&self.point)).await? {
+            if past::unit(&late) == self.unit && cloud::term(&late.labels) < self.term {
+                within(limit, cloud.stop(late.id.as_ref())).await?;
+                self.expel(common, late.id.as_ref()).await?;
+            }
+        }
         let marks = [(STANDBY, self.standby.as_str()), (WORKER, self.to.as_str()), (UNIT, self.unit.as_str())];
         let how = Raise { on: &self.to, term: self.term, e_last: self.epoch, marks: &marks };
         let raised = cloud.raise(&self.point, &copies, &how);
         let machine = match within(limit, raised).await {
-            Err(Failure::Refused(why)) if self.planned => {
-                tracing::warn!(unit = self.unit, why, "переезд: новую машину не создать");
-                // Копии остались без машины: уйдут вместе с дисками старой.
-                let disks = copies.into_values().collect();
-                return Ok(Raised { machine: self.old.clone(), disks, status: None, epoch: 0 });
+            Err(why) if self.abandons(common, &why) => {
+                tracing::warn!(unit = self.unit, ?why, "переезд: новую машину не создать");
+                // Она могла и появиться, а пропал только ответ.
+                let raised = within(limit, cloud.raised(&self.point)).await?;
+                let Some(made) = raised.iter().find(|made| cloud::term(&made.labels) == self.term) else {
+                    // Копии остались без машины: уйдут вместе с дисками старой.
+                    let disks = copies.into_values().collect();
+                    return Ok(Raised { machine: self.old.clone(), disks, status: None, epoch: 0 });
+                };
+                made.id.to_string()
             }
             made => made?,
         };
