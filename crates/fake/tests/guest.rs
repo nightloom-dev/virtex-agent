@@ -592,6 +592,18 @@ async fn a_write_before_the_snapshot_is_taken_is_on_the_points_disk() {
 }
 
 #[tokio::test]
+async fn a_guest_without_a_process_cannot_reboot() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    fake.kill_worker("worker-1");
+    assert!(fake.reboot_guest(id.as_ref()).is_err(), "воркер без питания");
+    fake.strand(id.as_ref()).expect("застрянет");
+    fake.return_worker("worker-1");
+    assert!(fake.reboot_guest(id.as_ref()).is_err(), "застрявшая");
+    assert!(!fake.alive(id.as_ref()));
+}
+
+#[tokio::test]
 async fn a_guest_that_reboots_mid_capture_loses_the_point_in_silence() {
     let (fake, client) = start().await;
     let (id, _) = guarded(&client).await;

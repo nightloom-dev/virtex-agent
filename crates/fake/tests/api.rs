@@ -149,6 +149,8 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     let point = client.machine(&old.id).capture().await.expect("снимок");
     assert_eq!(point.state, PointState::Keeping);
     let frozen = point.disk("boot").expect("диск точки").clone();
+    let held = client.disk(&frozen).get().await.expect("диск точки");
+    assert_eq!((held.name.as_str(), held.labels.len()), ("", 0), "у диска точки нет ни имени, ни меток");
     let refused = client.disk(&frozen).copy().await;
     assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
     let refused = client.machines().create_from_point(&point.id, &boot.id).await;
@@ -159,7 +161,7 @@ async fn a_machine_comes_back_from_a_point_at_its_old_address() {
     assert_eq!(kept.state, PointState::Ready);
 
     let copy = client.disk(&frozen).copy().wait().await.expect("копия диска точки");
-    assert_eq!((copy.name.as_str(), copy.labels.len()), ("", 0), "у диска точки нет ни имени, ни меток");
+    assert_eq!(copy.labels.len(), 0, "копии диска точки метки взять неоткуда");
     let same =
         || client.machines().create_from_point(&point.id, &copy.id).net(Net::new("net0", NETWORK).address(at.clone()));
     // Карту точки надо назвать; это проверяется раньше занятого адреса.
@@ -832,6 +834,27 @@ async fn the_sixty_fourth_layer_waits_until_the_layers_merge() {
 }
 
 #[tokio::test]
+async fn the_layer_limit_does_not_talk_over_a_stranded_machine() {
+    let (fake, client) = start().await;
+    let running = machine(&client).await;
+    let oldest = capture(&client, &running.id).await;
+    settled(&client, &oldest).await;
+    for _ in 2..64 {
+        let point = capture(&client, &running.id).await;
+        settled(&client, &point).await;
+    }
+    assert_eq!(captured(&client, &running.id).await.1, PointState::Keeping);
+    fake.kill_worker("worker-1");
+    fake.strand(running.id.as_ref()).expect("застрянет");
+    fake.return_worker("worker-1");
+    let why = waiting(&client, &running.id).await.expect("почему не запускается");
+    assert!(why.contains("is not whole in the pool"), "{why}");
+
+    client.point(&oldest).remove().await.expect("удаление");
+    assert_eq!(waiting(&client, &running.id).await, Some(why));
+}
+
+#[tokio::test]
 async fn layers_above_a_live_point_merge_and_capture_waits() {
     let (fake, client) = start().await;
     let running = machine(&client).await;
@@ -1135,6 +1158,17 @@ async fn a_point_outlives_its_removed_machine_only_when_told_to() {
     assert_eq!(settled(&client, &late.id).await.state, PointState::Ready);
     client.point(&late.id).remove().await.expect("удаление");
     assert!(fake.outlive_machine(late.id.as_ref()).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_point_cannot_be_told_to_outlive_its_machine() {
+    let (fake, client) = start().await;
+    let (running, point) = keeping(&fake, &client).await;
+    // Память уже снята, а до готовности ещё далеко.
+    a_second_later().await;
+    arrived(client.machine(&running.id).stop().force().wait()).await;
+    assert!(matches!(settled(&client, &point.id).await.state, PointState::Failed { .. }));
+    assert!(fake.outlive_machine(point.id.as_ref()).is_err());
 }
 
 #[tokio::test]

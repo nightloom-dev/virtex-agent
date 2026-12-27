@@ -153,7 +153,7 @@ impl State {
             return;
         }
         if !self.snapshot(id) || self.faults.pool_stopped || self.cut_off(&of) || self.stranded(&of) {
-            // Упёршаяся в лимит не станет готовой и после слияния.
+            // Упёршуюся в лимит слоёв в `due` вернёт слияние.
             if !self.faults.stuck.contains(id) {
                 self.faults.due.insert(id.to_owned());
             }
@@ -171,7 +171,7 @@ impl State {
         let Some(machine) = self.machines.get_mut(of) else { return };
         // Чужую причину не стираем.
         let ours = machine.waiting.as_ref().is_some_and(|said| said.contains(LAYERS));
-        if machine.waiting != why && (why.is_some() || ours) {
+        if machine.waiting != why && (machine.waiting.is_none() || ours) {
             machine.waiting = why;
             self.changed(of);
         }
@@ -418,10 +418,13 @@ impl Fake {
     ///
     /// # Errors
     ///
-    /// Такой точки нет или снять её сейчас нельзя.
+    /// Такой точки нет, она уже провалена или снять её сейчас нельзя.
     pub fn outlive_machine(&self, point: &str) -> Result<(), Status> {
         self.world.change(|state| {
-            state.points.get(point).ok_or_else(|| refusal::no_point(point))?;
+            let found = state.points.get(point).ok_or_else(|| refusal::no_point(point))?;
+            if let Some(why) = &found.failed {
+                return Err(refusal::point_failed(point, why));
+            }
             if !state.snapshot(point) {
                 return Err(Status::failed_precondition("память точки сейчас не снять"));
             }
@@ -455,10 +458,13 @@ impl Fake {
     ///
     /// # Errors
     ///
-    /// Машины нет или она не работает.
+    /// Машины нет, она не работает или процесса у неё нет.
     pub fn reboot_guest(&self, machine: &str) -> Result<(), Status> {
         self.world.change(|state| {
             state.running(machine)?;
+            if !state.memory.contains_key(machine) {
+                return Err(Status::failed_precondition("процесса машины нет: перезагружаться нечему"));
+            }
             let unready = state.points.values().filter(|p| p.of == machine && !p.ready && p.failed.is_none());
             state.faults.lost.extend(unready.map(|point| point.id.clone()));
             state.memory.remove(machine);
