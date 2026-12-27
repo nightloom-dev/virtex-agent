@@ -467,9 +467,7 @@ async fn clean_copy_holds_every_disk_of_the_point_and_is_made_once() {
 #[tokio::test]
 async fn clean_copy_of_another_count_or_boot_is_not_taken_and_only_the_named_one_stays() {
     let (_fake, client, cloud) = start().await;
-    let machine = machine(&client).await;
-    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
-    ready(&client, &point).await;
+    let point = kept(&client, &cloud).await;
     let [first, second, rebooted] = [("boot-1", 5), ("boot-1", 6), ("boot-2", 6)].map(|(boot, n)| clean("u", boot, n));
     cloud.copy_clean(&point, &clean("other", "boot-1", 5)).await.expect("чужая копия");
     let other = clean_of(&client, "other").await;

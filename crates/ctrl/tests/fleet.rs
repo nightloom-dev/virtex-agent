@@ -2548,7 +2548,6 @@ async fn new_controller_removes_the_clean_copies_nobody_will_use() {
         }
         drop(host);
         (rig.link, rig.fleet) = fleet_of(&rig.cloud, brisk(machine::Settings { relocate, ..copied() }));
-        let _host = rig.host(0).await;
         let gone = tokio::time::timeout(WITHIN, async {
             while !rig.clean().await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2556,6 +2555,7 @@ async fn new_controller_removes_the_clean_copies_nobody_will_use() {
         });
         gone.await.expect("копии удалены");
         if relocate == 0 {
+            let _host = rig.host(0).await;
             rig.becomes(|unit| unit.state() == State::Protected).await;
         }
     }
