@@ -106,8 +106,11 @@ async fn point_does_not_carry_the_mark_of_protection() {
     let machine = machine(&client).await;
     cloud.set_standby(&machine, "worker-2", None).await.expect("метка");
     cloud.set_failed(&machine, "потеряна").await.expect("метка");
+    let mut labels = read(&client, &machine).await.labels;
+    labels.insert("lazarus.protect".into(), "off".into());
+    client.machine(machine.as_str()).update().labels(labels).await.expect("метки");
     let point = cloud.capture(&machine, &mark(1)).await.expect("снимок");
-    for label in ["lazarus.standby", "lazarus.failed"] {
+    for label in ["lazarus.standby", "lazarus.failed", "lazarus.protect"] {
         assert!(!point.labels.contains_key(label), "{label}: {:?}", point.labels);
     }
     assert_eq!(point.labels["app"], "redis");
@@ -139,7 +142,7 @@ async fn words_of_a_failure_are_cut_to_fit_and_lifted_by_a_new_protection() {
     assert_eq!(read(&client, &machine).await.labels["lazarus.failed"], format!("x{}", "ы".repeat(127)));
     cloud.set_standby(&machine, "worker-2", None).await.expect("метка");
     assert!(read(&client, &machine).await.labels.contains_key("lazarus.failed"), "резервный сменили, и только");
-    cloud.set_standby(&machine, "worker-2", Some("boot")).await.expect("метка");
+    cloud.set_standby(&machine, "worker-2", Some(("boot", 1))).await.expect("метка");
     let labels = read(&client, &machine).await.labels;
     assert_eq!((labels.get("lazarus.failed"), labels["lazarus.boot_id"].as_str()), (None, "boot"));
     cloud.set_failed("mch-none", &words).await.expect("машины нет — писать некуда");

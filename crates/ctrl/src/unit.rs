@@ -17,8 +17,8 @@ use tonic::{Code, Status};
 use virtax::{Phase, Point, PointState};
 
 use crate::alarms::{self, Absence, Alarms, Cause};
-use crate::cloud::{self, Failure, Mark};
-use crate::failover::{self, Clean, End, FROM};
+use crate::cloud::{self, BOOT_ID, Failure, Mark, STANDBY, TERM, WINDOW, WORKER};
+use crate::failover::{self, Clean, End, FROM, UNIT};
 use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State};
 use crate::past::{self, Gone, Past};
@@ -103,6 +103,8 @@ enum Done {
     Cleaned(Vec<String>),
     /// Защиту кончили до решения о failover: почему.
     Unprotected(&'static str),
+    /// Стёртые метки защиты возвращены или возвращать уже нечего.
+    Marked,
 }
 
 /// Этапы текущей эпохи: когда начаты и сколько заняли.
@@ -404,6 +406,7 @@ impl Runner {
                 }
             }
             Done::Cleaned(gone) => self.old.retain(|(id, _)| !gone.contains(id)),
+            Done::Marked => {}
             Done::Unprotected(why) => self.ended = Some(why),
             Done::Restored(raised) => self.restored(*raised),
             Done::Lost(why) => {
@@ -482,6 +485,7 @@ impl Runner {
                 self.apply(Event::NodeDead, &why);
             }
             Done::Machine(_, Some(now)) if cloud::unprotected(Some(&now)).is_none() => {
+                self.mark_again(&now);
                 self.waiting(now.waiting.as_deref());
                 if let Some(worker) = now.on {
                     self.settle(worker.to_string());
@@ -527,6 +531,35 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Наши метки стёрли: без них новый запуск контроллера защиту не найдёт. Возвращаем всё, по чему он её продолжает.
+    fn mark_again(&mut self, now: &virtax::Machine) {
+        if !cloud::stripped(&now.labels) {
+            return;
+        }
+        let Some(boot_id) = self.boot_id.clone() else { return };
+        let mut marks = vec![
+            (STANDBY, self.standby.clone()),
+            (WORKER, self.worker.clone()),
+            (BOOT_ID, boot_id),
+            (TERM, self.term.to_string()),
+        ];
+        // Поднятая failover: id защиты у неё не свой, а из какой точки она — нужно, пока та не удалена.
+        marks.extend((self.unit != self.id).then(|| (UNIT, self.unit.clone())));
+        marks.extend(self.anchor.clone().map(|point| (FROM, point)));
+        let window = self.common.journal.opened(&self.unit).filter(|_| self.marked);
+        marks.extend(window.map(|kind| (WINDOW, kind.as_str_name().to_owned())));
+        let (common, id) = (self.common.clone(), self.id.clone());
+        self.reread("метки защиты не возвращены", move || {
+            let (common, id, marks) = (common.clone(), id.clone(), marks.clone());
+            async move {
+                if common.cloud.restore_marks(&id, &marks).await? {
+                    tracing::warn!(machine = id, "метки защиты были стёрты: возвращены");
+                }
+                Ok(Done::Marked)
+            }
+        });
     }
 
     /// Поднята новая машина: дальше защита о ней. Годится ли она, решает автомат: перезагрузившуюся или
@@ -1466,12 +1499,14 @@ async fn attempt(
     if !status.fault.is_empty() {
         return refused(format!("агент не держит вывод: {}", status.fault));
     }
-    let term = cloud::term(&machine.labels);
+    let marked = cloud::term(&machine.labels);
+    // Метку новой защиты могли стереть, а агент прежний `term` помнит и меньший не примет.
+    let term = if resumed { marked } else { marked.max(status.term) };
     if !resumed {
-        cloud.set_standby(id, standby, Some(&status.boot_id)).await?;
+        cloud.set_standby(id, standby, Some((&status.boot_id, term))).await?;
         // Машину, на которой вышли попытки, защищают заново: брошенный failover кончен.
         if let Some(point) = machine.labels.get(FROM) {
-            cloud.failover().end(point, term, End::Protected).await?;
+            cloud.failover().end(point, marked, End::Protected).await?;
         }
     }
     let epoch = taken(&cloud.points(id).await?, &status);
