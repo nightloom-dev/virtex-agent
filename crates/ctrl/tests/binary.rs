@@ -1,9 +1,10 @@
 //! Настоящий процесс `lazarus-ctrl` против процесса подделки: окружение, TLS, токены, `kill -9` и SIGTERM. Порт 7600 у
-//! контроллера один, поэтому всё в одном тесте.
+//! контроллера один, поэтому всё в одном тесте, а прогоны в соседних worktree ждут друг друга.
 
 mod common;
 
 use std::error::Error;
+use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
@@ -103,6 +104,17 @@ impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Порт 7600 на машине один, а прогонов бывает несколько разом: ждём, пока чужой не кончится. Замок держится, пока открыт
+/// файл: у убитого прогона его снимет ядро, но порт останется за осиротевшим `lazarus-ctrl`. Папка — не `temp_dir()`:
+/// `TMPDIR` у прогонов может быть разный.
+fn turn() -> File {
+    let path = format!("/tmp/lazarus-ctrl-{CTRL_PORT}.lock");
+    let file = File::options().create(true).append(true).open(&path);
+    let file = file.unwrap_or_else(|e| panic!("замок {path}: {e}"));
+    file.lock().unwrap_or_else(|e| panic!("замок {path}: {e}"));
+    file
 }
 
 async fn fake(dir: &Path) -> (Process, String) {
@@ -353,6 +365,8 @@ async fn dirty_to_seal(dir: &Path, ca: &str, windows: Option<(&str, &str)>) -> (
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
+    // Первым: роняется последним, когда процессов этого прогона уже нет.
+    let _turn = turn();
     let dir = Dir(std::env::temp_dir().join(format!("lazarus-ctrl-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).expect("папка");
     let cert = rcgen::generate_simple_self_signed(vec![CTRL_NAME.into()]).expect("сертификат");
