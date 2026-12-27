@@ -66,7 +66,10 @@ fn die(why: impl Display) -> ! {
 }
 
 fn kernel_id(name: &str) -> io::Result<String> {
-    Ok(std::fs::read_to_string(format!("/proc/sys/kernel/random/{name}"))?.trim().to_string())
+    let path = format!("/proc/sys/kernel/random/{name}");
+    // Без имени файла `main` припишет ошибку сокету.
+    let text = std::fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+    Ok(text.trim().to_string())
 }
 
 /// Поднимает очередь, потом правило, и только после этого начинает отвечать на `socket`.
@@ -278,5 +281,43 @@ impl Guest for Agent {
             self.dirty.notify_one();
         }
         Ok(Response::new(HookAnswer { done: true }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Нужны права и программы из тестов очереди (`netlink`): тот же сетевой namespace с правилом на UDP.
+
+    use super::*;
+    use crate::netlink::tests::{NUM, Net};
+
+    #[test]
+    fn kernel_id_error_names_its_file() {
+        let error = kernel_id("no-such-id").unwrap_err();
+        assert!(error.to_string().starts_with("/proc/sys/kernel/random/no-such-id: "), "{error}");
+    }
+
+    /// `read` не запущен: сокет очереди читает только сам вызов.
+    #[tokio::test]
+    async fn seal_and_status_drain_the_queue_themselves() {
+        let net = Net::new();
+        let mut ledger = Ledger::new();
+        let queue = Some(Queue::bind(NUM, 100, 1 << 20).unwrap());
+        ledger.armed();
+        let agent = Agent {
+            state: Mutex::new(State { ledger, queue, door: DOOR }),
+            boot_id: String::new(),
+            run: String::new(),
+            dirty: Notify::new(),
+            disks_unknown: Once::new(),
+        };
+
+        net.send(0..3);
+        let sealed = agent.seal(Request::new(SealRequest { term: 1, epoch: 1 })).await.unwrap().into_inner();
+        assert_eq!(sealed.held, 3);
+
+        net.send(3..5);
+        let status = agent.status(Request::new(StatusRequest {})).await.unwrap().into_inner();
+        assert_eq!((status.held_packets, status.unsealed_packets), (5, 2));
     }
 }

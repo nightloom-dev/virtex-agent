@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use super::Queue;
 
-const NUM: u16 = 7;
+pub(crate) const NUM: u16 = 7;
 const RCVBUF: u32 = 1 << 20;
 
-struct Net {
+pub(crate) struct Net {
     to: UdpSocket,
     from: UdpSocket,
 }
@@ -29,7 +29,7 @@ fn run(program: &str, args: &str) {
 }
 
 impl Net {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: unshare без указателей, меняет namespace только этого потока и запущенных из него программ.
         let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
         let why = std::io::Error::last_os_error();
@@ -43,7 +43,7 @@ impl Net {
         Self { to, from }
     }
 
-    fn send(&self, tags: std::ops::Range<u16>) {
+    pub(crate) fn send(&self, tags: std::ops::Range<u16>) {
         for tag in tags {
             self.from.send_to(&tag.to_be_bytes(), "127.0.0.1:9000").unwrap();
         }

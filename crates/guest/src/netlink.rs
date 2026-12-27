@@ -246,4 +246,4 @@ fn packet_id(msg: &[u8]) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
