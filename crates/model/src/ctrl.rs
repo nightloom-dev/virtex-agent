@@ -278,8 +278,9 @@ impl World {
             Ctrl { step: Step::Prepare, epoch: 0, run: 0, base: NONE, doubts: true, wrong: 0, ..self.ctrl.clone() };
         if let Some(made) = midway {
             // Решение есть, а своей готовой точки у новой машины нет: failover идёт дальше тем же поколением. Отступить от
-            // точки с решением можно только к прошлым эпохам.
-            self.points.retain(|point| point.key == made.key || point.key.1 < made.key.1);
+            // точки с решением можно к её двойнику, потом к прошлым эпохам (ADR-0026).
+            let twin = |point: &Point| model.rules.twin_of_decision && point.key.1 == made.key.1;
+            self.points.retain(|point| point.key == made.key || point.key.1 < made.key.1 || twin(point));
             (ctrl.term, ctrl.last, ctrl.boot) = (made.decided, made.key, made.boot);
             ctrl.step = if machine == made.decided { Step::Greet } else { Step::Raise };
         } else {

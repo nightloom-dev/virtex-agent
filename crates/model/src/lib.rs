@@ -60,6 +60,9 @@ pub struct Rules {
     pub window_keeps_epoch: bool,
     /// Новый запуск контроллера пропускает один номер: его мог занять вызов прежнего, который ещё в пути (ADR-0026).
     pub skips_epoch: bool,
+    /// Рестарт посреди failover помнит и вторую готовую точку той же эпохи: точку с решением мог снять опоздавший `Capture`
+    /// после перезагрузки (ADR-0026).
+    pub twin_of_decision: bool,
 }
 
 impl Rules {
@@ -70,6 +73,7 @@ impl Rules {
         boot_on_point: true,
         window_keeps_epoch: true,
         skips_epoch: true,
+        twin_of_decision: true,
     };
 
     /// Правила самого агента целы: по ним и видно, какие вызовы он уже не исполнит.
