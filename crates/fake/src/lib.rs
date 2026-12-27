@@ -256,6 +256,8 @@ impl World {
 
     fn keep_socket(&self, accepted: TcpStream) -> io::Result<TcpStream> {
         let socket = accepted.into_std()?;
+        // Как у сервера tonic. Без этого каждый ответ ждёт ACK клиента около 40 мс.
+        socket.set_nodelay(true)?;
         let mut sockets = self.sockets();
         // Вторая ручка держит дескриптор и после ухода клиента: закрытые соединения выбрасываются.
         sockets.retain(is_open);
