@@ -3942,15 +3942,23 @@ async fn window_open_when_protection_ends_is_closed() {
 
 /// Новый контроллер: события о метке он не видел, а `--label` стёр и `lazarus.standby`.
 async fn restart(rig: &mut Rig) {
-    (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings());
+    restart_with(rig, settings());
+}
+
+fn restart_with(rig: &mut Rig, settings: Settings) {
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, settings);
     rig.at = 0;
 }
 
 /// Новый контроллер взамен прежнего, даже убитого; его хосты `hosts` уходят, и к новому подключаются свои.
 async fn relieve<H>(rig: &mut Rig, hosts: H) -> [Host; 2] {
+    relieve_with(rig, hosts, settings()).await
+}
+
+async fn relieve_with<H>(rig: &mut Rig, hosts: H, settings: Settings) -> [Host; 2] {
     drop(hosts);
     rig.cloud.kill = Arc::default();
-    restart(rig).await;
+    restart_with(rig, settings);
     [rig.host(0).await, rig.host(1).await]
 }
 
@@ -4080,8 +4088,7 @@ impl Doomed {
     async fn called_off(&mut self, machine: &str, remove: bool, relieved: Relieved, settings: Settings) {
         let anew = |case: &mut Self| {
             case.hosts = [None, None];
-            (case.rig.link, case.rig.fleet) = fleet_of(&case.rig.cloud, settings);
-            case.rig.at = 0;
+            restart_with(&mut case.rig, settings);
         };
         if relieved == Relieved::Before {
             anew(self);
@@ -4217,6 +4224,15 @@ fn stubborn() -> Settings {
     Settings { arm_within: Duration::from_millis(500), ..settings() }
 }
 
+/// Защищённая машина у контроллера с этими сроками. Готовил её другой, с обычными: гость на занятой машине поднимается
+/// дольше, а сменщику есть из чего поднимать, и `FAILED` ему не грозит.
+async fn doomed_stubborn() -> Doomed {
+    let mut case = doomed(settings()).await;
+    case.hosts = relieve_with(&mut case.rig, std::mem::take(&mut case.hosts), stubborn()).await.map(Some);
+    case.rig.state(&case.unit, State::Protected).await;
+    case
+}
+
 /// Защиту снимают с новой машины посреди подъёма, двадцать раз подряд в каждом порядке и в разные миги шага: ни второй
 /// машины на тех же дисках, ни третьей.
 // Поломки: `recover` не зовёт `called_off`; `Midway.made` всегда `None`; `made()` не ищет машину по дискам. Проверено.
@@ -4229,7 +4245,7 @@ async fn label_on_the_new_machine_ends_the_protection_in_the_middle_of_the_failo
             && let Some((n, remove, relieved)) = cases.next()
         {
             running.spawn(async move {
-                let mut case = doomed(stubborn()).await;
+                let mut case = doomed_stubborn().await;
                 let made = case.stuck().await.id.to_string();
                 tokio::time::sleep(Duration::from_millis(30 * n)).await;
                 case.called_off(&made, remove, relieved, stubborn()).await;
@@ -4259,7 +4275,7 @@ async fn new_machine_stopped_before_it_starts_ends_the_protection_at_once() {
 #[tokio::test]
 async fn new_machine_with_erased_labels_is_still_the_one_being_raised() {
     for anew in [false, true] {
-        let mut case = doomed(stubborn()).await;
+        let mut case = doomed_stubborn().await;
         let made = case.stuck().await.id.to_string();
         case.rig.erase(&made).await;
         if anew {
