@@ -6,14 +6,17 @@
 : "${COST_SAMPLE_S:=10}"
 : "${COST_SPARE:=320}" # эпох: осталось в пуле меньше — нагрузку кончаем, полный пул остановил бы и чужие машины
 
-# window_ms — с каким окном коалесцинга поставлен контроллер: спрашиваем узел, а не свой .env. Только эта строка, рядом
-# в файле токены. Её нет — контроллер берёт 20 (ADR-0004).
-window_ms() {
-    local ms
-    ms=$(ssh_node control "sudo -n sed -n 's/^LAZARUS_WINDOW_MS=//p' /etc/lazarus/ctrl.env")
-    [[ ${ms:=20} =~ ^[0-9]+$ ]] || die "control: не понять окно контроллера: '$ms'"
-    echo "$ms"
+# ctrl_number ИМЯ ЧИСЛО — с какой настройкой поставлен контроллер: спрашиваем узел, а не свой .env. Только эта строка,
+# рядом в файле токены. Её нет — контроллер берёт ЧИСЛО.
+ctrl_number() {
+    local value
+    value=$(ssh_node control "sudo -n sed -n 's/^$1=//p' /etc/lazarus/ctrl.env")
+    [[ ${value:=$2} =~ ^[0-9]+$ ]] || die "control: в ctrl.env не число: $1='$value'"
+    echo "$value"
 }
+# Окно коалесцинга (ADR-0004) и раз в сколько эпох плановый переезд, 0 — выключен (ADR-0023).
+window_ms() { ctrl_number LAZARUS_WINDOW_MS 20; }
+relocate_epochs() { ctrl_number LAZARUS_RELOCATE_EPOCHS 0; }
 
 # cost_start true|false — описать прогон в $RUN: под защитой он или без неё. Отказов в нём нет.
 cost_start() {
