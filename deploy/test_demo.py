@@ -183,7 +183,7 @@ class Demo(Show):
             stand.shut = True
 
         for want, odd in [
-            ("не подключились", {"on": {"protect": refuse}}),
+            ("could not connect", {"on": {"protect": refuse}}),
             ("the machine was lost in a full compaction window", {"failed": {1: "FULL"}}),
             ("protection FAILED", {"failed": {1: None}}),
         ]:
@@ -211,7 +211,7 @@ class Demo(Show):
         keys = list((self.home / ".lazarus-state/demo").glob("key-*"))
         self.assertEqual(len(keys), 1)
         log = max((self.home / ".lazarus-state/demo").glob("*.md"), key=lambda p: p.stat().st_mtime)
-        self.assertIn("итог: успех", log.read_text(encoding="utf-8"))
+        self.assertIn("result: success", log.read_text(encoding="utf-8"))
 
     def test_wrong_arguments_and_nodes(self):
         for want, row, env in [

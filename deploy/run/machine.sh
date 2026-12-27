@@ -14,7 +14,7 @@ machine_init() {
     VX_ERROR=$OWNED/err
     RUN_LABEL=lazarus-run=$(date -u +%Y%m%d%H%M%S)-$$
     MADE=(--label "$RUN_LABEL" --json)
-    printf 'Метка прогона: %s\n\n' "$RUN_LABEL" >>"$RESULT" # после kill -9 уборки нет, и своё ищут по ней
+    printf 'Run label: %s\n\n' "$RUN_LABEL" >>"$RESULT" # после kill -9 уборки нет, и своё ищут по ней
     result_cleanup machine_cleanup
 }
 
@@ -338,7 +338,7 @@ machine_drop() {
 labelled() {
     local out
     out=$(vx "$1" list --label "$RUN_LABEL" --json) &&
-        jq -r '[.[] | arrays] | if length == 1 then .[0][].id else error("в ответе не один список") end' <<<"$out"
+        jq -r '[.[] | arrays] | if length == 1 then .[0][].id else error("expected exactly one list in the reply") end' <<<"$out"
 }
 
 # Всё своё ищем по метке: ответ на создание мог не дойти, а failover — завести новую машину и диски. Поэтому кругами,
@@ -348,7 +348,7 @@ machine_sweep() {
     for ((round = 1; round <= 6; round++)); do
         LEFT=''
         for kind in port machine point disk network; do
-            ids=$(labelled "$kind") || { LEFT+=" $kind: список не получен;"; continue; }
+            ids=$(labelled "$kind") || { LEFT+=" $kind: could not be listed;"; continue; }
             for id in $ids; do
                 LEFT+=" $id"
                 ((round < 6)) || continue # последний круг только проверяет
@@ -368,6 +368,6 @@ machine_sweep() {
 machine_cleanup() {
     machine_sweep
     rm -rf "$OWNED"
-    [[ -z $LEFT ]] || die "не всё убрано, метка прогона $RUN_LABEL; осталось:$LEFT"
-    echo "убрано всё с меткой $RUN_LABEL"
+    [[ -z $LEFT ]] || die "not everything was removed, run label $RUN_LABEL; left:$LEFT"
+    echo "removed everything labelled $RUN_LABEL"
 }

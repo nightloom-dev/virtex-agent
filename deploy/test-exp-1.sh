@@ -70,8 +70,8 @@ has "| от снимка до готовности: события класте�
 # Сторож дошёл до машины целым и впереди всех процессов.
 [[ $(<"$copy/state/nohup") == "chrt"$'\n'"-f"$'\n'"1"$'\n'"perl"$'\n'"-e"$'\n'"$(<"$copy/deploy/run/gaps.pl")"$'\n'"1" ]] ||
     fail "сторож пауз запущен не так: $(<"$copy/state/nohup")"
-has "итог: успех"
-has "убрано всё с меткой"
+has "result: success"
+has "removed everything labelled"
 [[ $report != *прерван* ]] || fail "законченный прогон назван прерванным"
 all_removed
 # Сколько точек было перед каждым снимком: цепочка, следующий после удаления, два сразу, Pin, а на второй машине база,
@@ -249,7 +249,7 @@ run deploy/run/exp-1-small.sh "${plan[@]}" STUB_BREAK_AT=60
 has "## Вывод: 15 поколений с полной компактификацией без отказа и доля защищённого времени ≥ 90% (прогон прерван"
 has "- 256M, выдержка 1 с: не доказано — доля не меньше 72.1%, а нужно 90%"
 has "| 1 | с-базовой | 100 | 0 | 200 | 300 | 13 | 130 |"
-has "итог: ПРОВАЛ, код 4 — exp-1-small.sh:"
+has "result: FAILED, code 4 — exp-1-small.sh:"
 has " error: broken here"
 all_removed
 
@@ -298,8 +298,8 @@ all_removed
 # Мало места в пуле: до машины дело не доходит, названы оба числа.
 run deploy/run/exp-1.sh "${small[@]}" STUB_POOL=68719476736
 ((code != 0)) || fail "прогон без места в пуле прошёл"
-has "ошибка: the pool has 0 MiB free for worker-1, but 12 epochs need 768 MiB"
-has "итог: ПРОВАЛ"
+has "error: the pool has 0 MiB free for worker-1, but 12 epochs need 768 MiB"
+has "result: FAILED"
 [[ $(<"$copy/state/log") != *"machine create"* ]] || fail "машина создана без места в пуле"
 all_removed
 # Выданное чужому воркеру — не наше место, выданное своему и не занятое — наше. Пул 64,5 ГиБ без запаса, выдано 64.
@@ -307,7 +307,7 @@ all_removed
 pool=(STUB_POOL=69256347648 STUB_RESERVE=0)
 run deploy/run/exp-1.sh "${small[@]}" EXP1_CHAIN_LIMIT=2 EXP1_GENERATIONS=10 "${pool[@]}" \
     'STUB_BY=[{"node":"worker-2","handed":68719476736,"used":0}]'
-has "ошибка: the pool has 512 MiB free for worker-1, but 31 epochs need 1984 MiB"
+has "error: the pool has 512 MiB free for worker-1, but 31 epochs need 1984 MiB"
 [[ $(<"$copy/state/log") != *"machine create"* ]] || fail "нехватка места найдена не сразу"
 # Выдержек нет, только цепочка: отказов не было, и по памяти это не «нет».
 run deploy/run/exp-1.sh "${small[@]}" "${pool[@]}" 'STUB_BY=[{"node":"worker-1","handed":68719476736,"used":0}]' \
@@ -319,7 +319,7 @@ all_removed
 # Сломанный vx: провал с причиной, а не пустой успех, и созданное до него убрано.
 run deploy/run/exp-1.sh "${small[@]}" STUB_DIE=1
 ((code != 0)) || fail "прогон без машины прошёл"
-has "итог: ПРОВАЛ, код 4 — exp-1.sh:"
+has "result: FAILED, code 4 — exp-1.sh:"
 has '"reason":"it is still being made"'
 all_removed
 
@@ -327,14 +327,14 @@ all_removed
 for stop in "network create" "disk from-image" "disk copy"; do
     run deploy/run/exp-1.sh "${small[@]}" "STUB_INT=$stop"
     ((code == 130)) || fail "Ctrl-C на '$stop'"
-    has "убрано всё с меткой"
+    has "removed everything labelled"
     all_removed
 done
 
 # После kill -9 уборки нет: метка прогона уже в файле, и созданное находится по ней.
 run deploy/run/exp-1.sh "${small[@]}" "STUB_INT=network create" STUB_SIGNAL=KILL 2>/dev/null
 ((code == 137)) || fail "kill -9"
-label=$(sed -n 's/^Метка прогона: //p' <<<"$report")
+label=$(sed -n 's/^Run label: //p' <<<"$report")
 grep -qxF -- "${label:-нет метки}" "$copy"/state/live/net_* || fail "после kill -9 своё не найти"
 
 # Машина перестала отвечать к сводке: вместо паузы причина, а прогон идёт дальше. Воркер не сказал, который у него час:
@@ -394,15 +394,15 @@ run deploy/run/probe.sh "STUB_STUBBORN=machine wait"
 all_removed
 run deploy/run/probe.sh STUB_KEEP=net
 ((code != 0)) || fail "неубранная сеть не заметна"
-has "не всё убрано"
-[[ $report != *"убрано всё с меткой"* ]] || fail "сказано «убрано», а сеть осталась"
+has "not everything was removed"
+[[ $report != *"removed everything labelled"* ]] || fail "сказано «убрано», а сеть осталась"
 # Порт открыт только нашим клиентам: адрес — свой или от control; непонятный адрес порта не открывает.
 run deploy/run/probe.sh LAZARUS_CLIENTS=203.0.113.0/24
 [[ $(<"$copy/state/log") == *"--from 203.0.113.0/24"* ]] || fail "LAZARUS_CLIENTS не учтён"
 for from in "" fd00::7; do
     run deploy/run/probe.sh "STUB_FROM=$from"
     ((code != 0)) || fail "порт открыт для '$from'"
-    has "ошибка: cannot tell where clients come from"
+    has "error: cannot tell where clients come from"
     [[ $(<"$copy/state/log") != *"port allocate"* ]] || fail "порт открыт для '$from'"
     all_removed
 done

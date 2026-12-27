@@ -26,7 +26,7 @@
   `deploy/render.sh base|full` собирает из них `cluster.toml`, в git он не попадает.
 - `just first-day`, `secrets`, `install`, `virtax-secrets`, `images`, `ctrl`, `check-deploy`; порядок — `deploy/README.md`.
 - `deploy/run/lib.sh` — для скриптов прогонов: `need`, `ssh_node` (только узлы из списка), `cluster_version`,
-  `result_start` (шапка и итог файла в `results/`), `result_cleanup` (уборка при выходе; свой `trap EXIT` не ставить).
+  `result_start` (шапка и итог файла в `results/`, по-английски — A-47), `result_cleanup` (уборка при выходе; свой `trap EXIT` не ставить).
   Папка прогона для `lazarus-bench report` (`docs/modules/bench.md`): `run_meta ПАПКА true|false` пишет `meta.json`,
   `clock_follow ФАЙЛ` до самой уборки дописывает `clock.jsonl`.
 
@@ -36,7 +36,7 @@
 метку прогона `lazarus-run=…`, пишет её в файл результата и убирает всё своё при любом выходе (порты, машины, точки,
 диски, сети; чужое не трогает), кроме `kill -9`: тогда своё ищут по метке. `vx` здесь — функция: при коде 7 (кластер
 сейчас не отвечает) чтение и удаление повторяются, создание — нет; последняя ошибка — в файле `$VX_ERROR` и в строке
-«итог» прерванного прогона.
+«result» прерванного прогона.
 
 Функции `machine.sh`, `agent.sh` (машина с агентом), `faults.sh` (отказы узла, сервиса, пула и машины; роняют только
 воркеры из `LAZARUS_FAULT_NODES`, ADR-0007) описаны в `deploy/run/README.md`.
