@@ -244,12 +244,17 @@ pub(crate) async fn run(
 }
 
 /// Удаляет все точки этих машин и названные диски, повторяя, пока не выйдет. По точке с решением о failover новый запуск
-/// находит остальное ([`past`]), поэтому она уходит последней: сначала новые машины, у каждой — сначала диски.
+/// находит остальное ([`past`]), поэтому она уходит последней: сначала новые машины, у каждой — сначала диски. Диски
+/// отделённой машины уйдут вместе с ней, и ждать её незачем: за прежней записаны и копии опоздавшей машины переезда.
 pub(crate) async fn discard(common: &Common, machines: &[Gone]) {
+    let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
     for (machine, disks) in machines.iter().rev() {
         insist(common, machine, || async {
-            for disk in disks {
-                within(common.settings.cloud_timeout, common.cloud.failover().remove_disk(disk.as_ref())).await?;
+            let apart = if disks.is_empty() { Vec::new() } else { within(limit, cloud.detached()).await? };
+            let held: HashSet<_> =
+                apart.iter().flat_map(|machine| machine.shape.blocks()).map(|block| &block.disk).collect();
+            for disk in disks.iter().filter(|disk| !held.contains(disk)) {
+                within(limit, cloud.remove_disk(disk.as_ref())).await?;
             }
             remove_all(common, machine, None, u64::MAX).await
         })
