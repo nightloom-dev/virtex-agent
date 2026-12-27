@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::error::Error;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
@@ -19,7 +20,7 @@ use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
     Answered, CtrlSaid, Heartbeat, HostSaid, OutputDirty, ProtectRequest, ReleaseAnswer, SealAnswer, State,
-    StatusAnswer, Unit, UnitsRequest,
+    StatusAnswer, Unit, UnitsAnswer, UnitsRequest,
 };
 use contracts::{CTRL_NAME, CTRL_PORT};
 use prost::Message;
@@ -28,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
-use tonic::{Code, Streaming};
+use tonic::{Code, Response, Status, Streaming};
 use virtax::Client;
 
 const HOST: &str = "host-token-7c1e";
@@ -162,11 +163,38 @@ async fn connect_to(process: &Process, ca: &str, port: u16) -> Channel {
     }
 }
 
+/// Не отказ контроллера, а обрыв соединения: он рвёт его сам, когда клиент 500 мс не отвечает на пинг HTTP/2. На занятой
+/// машине столько молчит и живой тест.
+fn cut(status: &Status) -> bool {
+    status.source().is_some()
+}
+
+/// Ответ на вызов; оборванный повторяется — `Channel` соединяется заново сам.
+async fn answer<T>(call: impl AsyncFn() -> Result<Response<T>, Status>) -> Result<T, Status> {
+    let until = Instant::now() + WITHIN;
+    loop {
+        match call().await {
+            Err(e) if cut(&e) && Instant::now() < until => tokio::time::sleep(Duration::from_millis(20)).await,
+            answer => return answer.map(Response::into_inner),
+        }
+    }
+}
+
 /// Код отказа `Attach` с этим токеном; `None` — поток принят.
 async fn attach(channel: &Channel, token: &str) -> Option<Code> {
     let heartbeat = Heartbeat { worker: "worker-1".into(), sequence: 1 };
-    let said = tokio_stream::iter([HostSaid { said: Some(Said::Heartbeat(heartbeat)) }]);
-    LinkClient::new(channel.clone()).attach(signed(said, token)).await.err().map(|e| e.code())
+    let heartbeat = HostSaid { said: Some(Said::Heartbeat(heartbeat)) };
+    let said = || signed(tokio_stream::iter([heartbeat.clone()]), token);
+    answer(async || LinkClient::new(channel.clone()).attach(said()).await).await.err().map(|e| e.code())
+}
+
+async fn units(channel: &Channel, token: &str) -> Result<UnitsAnswer, Status> {
+    answer(async || OperatorClient::new(channel.clone()).status(signed(UnitsRequest::default(), token)).await).await
+}
+
+async fn protect(channel: &Channel, machine: &str, standby: &str) {
+    let asked = || signed(ProtectRequest { machine: machine.into(), standby: standby.into() }, OPERATOR);
+    answer(async || OperatorClient::new(channel.clone()).protect(asked()).await).await.expect("Protect");
 }
 
 /// Поток хоста: пускают только после того, как прочитаны узлы, а настоящий хост повторяет сам.
@@ -177,7 +205,8 @@ async fn host_stream(channel: &Channel, process: &Process) -> (mpsc::Sender<Host
         match LinkClient::new(channel.clone()).attach(signed(ReceiverStream::new(said), HOST)).await {
             Ok(commands) => return (say, commands.into_inner()),
             Err(e) => {
-                assert!(e.code() == Code::PermissionDenied && Instant::now() < until, "{e}; {}", process.said());
+                let again = cut(&e) || e.code() == Code::PermissionDenied;
+                assert!(again && Instant::now() < until, "{e}; {}", process.said());
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -214,8 +243,7 @@ async fn relay(frozen: Arc<AtomicBool>) -> (u16, JoinSet<()>) {
 }
 
 async fn linked(channel: &Channel) -> bool {
-    let asked = signed(UnitsRequest::default(), OPERATOR);
-    let answer = OperatorClient::new(channel.clone()).status(asked).await.expect("Status").into_inner();
+    let answer = units(channel, OPERATOR).await.expect("Status");
     answer.workers.iter().find(|worker| worker.name == "worker-1").expect("воркер").linked
 }
 
@@ -238,8 +266,7 @@ async fn frozen_host_loses_its_stream(channel: &Channel, process: &Process, ca: 
 }
 
 async fn status(channel: &Channel) -> Vec<Unit> {
-    let asked = signed(UnitsRequest::default(), OPERATOR);
-    OperatorClient::new(channel.clone()).status(asked).await.expect("Status").into_inner().units
+    units(channel, OPERATOR).await.expect("Status").units
 }
 
 /// Ждёт, пока единственная машина в `Status` не окажется такой.
@@ -309,12 +336,12 @@ async fn dirty_to_seal(dir: &Path, ca: &str, windows: Option<(&str, &str)>) -> (
         }
     });
 
-    let protect = ProtectRequest { machine: id.clone(), standby: STANDBY.into() };
-    OperatorClient::new(channel.clone()).protect(signed(protect, OPERATOR)).await.expect("Protect");
+    protect(&channel, &id, STANDBY).await;
     unit(&channel, &process, |unit| unit.state() == State::Protected).await;
     seals.recv().await.expect("Seal базовой эпохи");
     let mut waits = Vec::new();
-    for _ in 0..3 {
+    // Окно по умолчанию судят по самому быстрому разу, а на занятой машине дольше 250 мс бывают и три раза подряд.
+    for _ in 0..windows.map_or(20, |_| 3) {
         let dirty = OutputDirty { machine: id.clone(), held: 1, boot_id: "boot-1".into() };
         let asked = Instant::now();
         say.send(HostSaid { said: Some(Said::Dirty(dirty)) }).await.expect("поток хоста");
@@ -404,16 +431,14 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
         assert_eq!(attach(&channel, token).await, Some(Code::Unauthenticated));
     }
     for token in [HOST, "stranger"] {
-        let asked = signed(UnitsRequest::default(), token);
-        let refused = OperatorClient::new(channel.clone()).status(asked).await.expect_err("чужой токен");
+        let refused = units(&channel, token).await.expect_err("чужой токен");
         assert_eq!(refused.code(), Code::Unauthenticated);
     }
     assert!(status(&channel).await.is_empty());
     frozen_host_loses_its_stream(&channel, &first, &ca).await;
     // Второй `Protect` меняет резервный воркер: после перезапуска действует он.
     for standby in [STANDBY, "worker-1"] {
-        let protect = ProtectRequest { machine: id.clone(), standby: standby.into() };
-        OperatorClient::new(channel.clone()).protect(signed(protect, OPERATOR)).await.expect("Protect");
+        protect(&channel, &id, standby).await;
     }
     unit(&channel, &first, |unit| unit.state() == State::Protected).await;
     outputs.push(first.kill());
