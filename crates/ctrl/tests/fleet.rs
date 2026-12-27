@@ -119,6 +119,8 @@ struct Wrapped {
     pool_asked: Arc<AtomicU32>,
     /// Придерживает следующий `Seal`.
     seal: Arc<Mutex<Option<Gate>>>,
+    /// Стёртые метки кластер возвращать отказывается, и сколько раз уже отказал.
+    unmarked: Arc<Mutex<Option<u32>>>,
 }
 
 /// Действие и который раз оно сделано.
@@ -400,6 +402,10 @@ impl Cloud for Wrapped {
         marks: &[(&str, String)],
         window: &(dyn Fn() -> Option<(WindowKind, u64)> + Sync),
     ) -> Result<bool, Failure> {
+        if let Some(times) = self.unmarked.lock().unwrap().as_mut() {
+            *times += 1;
+            return Err(Failure::Retry("кластер недоступен".into()));
+        }
         self.act("restore_marks", self.real.restore_marks(machine, marks, window)).await
     }
 
@@ -574,6 +580,7 @@ async fn rig(settings: Settings) -> Rig {
         pool: Arc::default(),
         pool_asked: Arc::default(),
         seal: Arc::default(),
+        unmarked: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past, mute, dies, promotes) = Default::default();
@@ -5011,4 +5018,64 @@ async fn good_twin_of_the_decided_point_is_raised_by_the_next_controller() {
     assert_eq!((rig.fake.written(&machine), term), (vec!["before".to_owned()], 4));
     assert_eq!(rig.record(&machine).await.labels["lazarus.point"], good);
     rig.gone(&old).await;
+}
+
+/// Пока цела точка с решением, новый запуск узнаёт поднятую машину по `lazarus.point`: стёртая, она возвращается и у
+/// продолженной защиты. Точки, снятые до этого, метку ещё несут, поэтому дальше идут окна.
+#[tokio::test]
+async fn erased_point_of_a_raised_machine_comes_back_while_the_decision_is_there() {
+    for restarted in [false, true] {
+        let mut rig = rig(brisk(pairs(1000))).await;
+        let (unit, mut hosts, _port) = served(&mut rig).await;
+        // Точки старой машины не удаляются.
+        rig.cloud.stalls.lock().unwrap().0 = Some(unit.clone());
+        rig.fake.kill_vmm(&unit).expect("VMM убит");
+        rig.failed_over(&unit).await;
+        if restarted {
+            drop(hosts);
+            // Окна те же, что у прежнего.
+            (rig.link, rig.fleet) = fleet_of(&rig.cloud, brisk(pairs(1000)));
+            rig.at = 0;
+            hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
+            rig.state(&unit, State::Protected).await;
+        }
+        rig.epoch(&unit).await;
+        let machine = rig.unit().machine;
+        rig.erase(&machine).await;
+        rig.labels_back(&machine).await;
+        for n in 0..8 {
+            rig.dirty(hosts[1].as_ref().expect("хост"), &machine, &format!("p{n}")).await;
+            rig.released(&unit).await;
+        }
+
+        let _hosts = relieve(&mut rig, hosts).await;
+        rig.state(&unit, State::Protected).await;
+        assert_eq!((rig.unit().machine, rig.unit().term), (machine, 2));
+    }
+}
+
+/// Метки вернулись не с первого раза, а окно тем временем кончилось: его среди них нет.
+#[tokio::test]
+async fn window_that_closed_before_the_erased_labels_came_back_is_not_among_them() {
+    let (mut rig, machine, host) = brisk_guarded(pairs(1000)).await;
+    rig.cloud.agent.mute_in_window.store(true, Ordering::SeqCst);
+    window_of_two(&mut rig, &host, &machine).await;
+    tokio::time::timeout(WITHIN, async {
+        while !rig.record(&machine).await.labels.contains_key("lazarus.window") {}
+        *rig.cloud.unmarked.lock().unwrap() = Some(0);
+        rig.erase(&machine).await;
+        while *rig.cloud.unmarked.lock().unwrap() == Some(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("кластер отказал возвращать метки");
+    assert!(rig.unit().window.is_some());
+    rig.cloud.agent.mute_in_window.store(false, Ordering::SeqCst);
+    rig.cloud.agent.mute.store(false, Ordering::SeqCst);
+    rig.epoch(&machine).await;
+    assert!(rig.unit().window.is_none());
+    *rig.cloud.unmarked.lock().unwrap() = None;
+    let labels = rig.labels_back(&machine).await;
+    assert!(labels.keys().all(|key| !key.starts_with("lazarus.window")), "{labels:?}");
 }
