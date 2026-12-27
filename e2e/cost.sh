@@ -82,5 +82,5 @@ cost_report() {
     ((code < 2)) || die "отчёта нет: $(<"$out.err")"
     cat "$out.md" >>"$RESULT"
     for kind in json svg; do cp "$out.$kind" "${RESULT%.md}.$kind"; done
-    printf '\n![график](%s.svg)\n' "$(basename "$RESULT" .md)" >>"$RESULT"
+    printf '\n![chart](%s.svg)\n' "$(basename "$RESULT" .md)" >>"$RESULT"
 }

@@ -84,7 +84,7 @@ cluster_version() {
     release=$(ssh_node control 'head -n 1 /var/lib/virtax/installed-server-version-control') ||
         die "control: cannot read the release number"
     [[ $release == "$VIRTAX_VERSION" ]] || die "control runs virtax '$release', not $VIRTAX_VERSION"
-    printf '%s, сборка %s' "$release" "$VIRTAX_BUILD"
+    printf '%s, build %s' "$release" "$VIRTAX_BUILD"
 }
 
 # Железо узлов без имён и адресов; память — до ГиБ: MemTotal от загрузки к загрузке гуляет на килобайты. Без /dev/kvm на воркере чисел не пишем (ADR-0009).
@@ -93,7 +93,7 @@ hardware() {
     list=$(workers)
     for node in $list; do
         # shellcheck disable=SC2016
-        line=$(ssh_node "$node" 'test -e /dev/kvm && echo "ядро $(uname -r), CPU $(nproc), $(awk "/^MemTotal/ { printf \"MemTotal: %.0f GiB\", \$2 / 1048576 }" /proc/meminfo), виртуализация $(systemd-detect-virt || true)"') ||
+        line=$(ssh_node "$node" 'test -e /dev/kvm && echo "kernel $(uname -r), CPU $(nproc), $(awk "/^MemTotal/ { printf \"MemTotal: %.0f GiB\", \$2 / 1048576 }" /proc/meminfo), virtualization $(systemd-detect-virt || true)"') ||
             die "$node: no /dev/kvm, or the node does not answer over ssh"
         printf -- '- железо %s: %s\n' "$node" "$line"
     done

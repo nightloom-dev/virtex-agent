@@ -5,7 +5,7 @@ for last; do :; done
 case $last in
     *'uname -n'*) echo stand-node ;;
     *installed-server-version-control*) echo 0.1.18 ;;
-    *'echo "ядро'*) echo "ядро 6.17.0" ;;
+    *'echo "kernel'*) echo "kernel 6.17.0" ;;
     *SSH_CONNECTION*) echo "${STUB_FROM-198.51.100.7}" ;;
     # Шапка — строка из программы virtax-control, строки слоёв ненастоящие: скрипт их только считает. Два слоя своих и
     # по одному от точки.

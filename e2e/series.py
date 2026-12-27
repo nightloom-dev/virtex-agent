@@ -125,7 +125,7 @@ def recovery(series):
     header = head(series, r)
     if len(header["dead_after_s"]) != 1:
         raise Broken("dead_after в серии не один")
-    where = {line.rsplit("виртуализация ", 1)[-1] for line in header["hardware"]}
+    where = {line.rsplit("virtualization ", 1)[-1] for line in header["hardware"]}
     if len(where) != 1 or not where <= set(SLACK):
         raise Broken(f"цель задана для железа и GCP, а здесь: {', '.join(sorted(where)) or 'неизвестно что'}")
     limit = int(header["dead_after_s"][0]) + SLACK[where.pop()]
