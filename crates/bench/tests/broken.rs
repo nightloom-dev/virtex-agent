@@ -331,6 +331,8 @@ fn malformed_histories_are_refused() {
     let mut h = seq(vec![w("1")]);
     h[0].return_us = None;
     assert!(check(&h, none).is_err());
+    let at = |call, ret| check(&[rec(w("1"), call, ret, Outcome::Fail)], none).map(|_| ());
+    assert_eq!((at(7, 7), at(7, 6)), (Ok(()), Err("ключ k: ответ раньше вызова в 7".into())));
 }
 
 fn at(t: i64) -> Fault {
