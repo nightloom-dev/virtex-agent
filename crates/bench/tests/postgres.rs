@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use common::{Bench, check, closed, free_port, red, signal, within};
+use common::{Bench, check, closed, free_port, red, signal, stopped_at_once, within};
 
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::{Value, json};
@@ -398,4 +398,18 @@ fn wrong_or_missing_password_is_an_error_that_does_not_show_it() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("password authentication failed") && !said.contains("not-utf8-9f2"), "{said}");
+}
+
+/// Сервер принял соединение и молчит: таблицы так и не заведены, сверять нечего.
+#[test]
+fn a_signal_while_the_tables_are_being_made_ends_the_run() {
+    for name in ["-TERM", "-INT"] {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bench = load_at(&format!("pg-opening{name}"), silent.local_addr().unwrap().port(), &[]);
+        let _held = silent.accept().unwrap();
+        let (summary, history) = stopped_at_once(name, bench);
+        assert_eq!((&summary["clients"], &summary["unread"]), (&json!([]), &json!(2)), "{summary}");
+        assert_eq!(summary["rps"], json!(0.0), "{summary}");
+        assert!(records(&history).is_empty());
+    }
 }

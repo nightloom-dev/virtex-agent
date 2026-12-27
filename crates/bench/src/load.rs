@@ -184,7 +184,7 @@ pub async fn run(args: Args) -> Result<()> {
     let load = Arc::new(Load { args, history, keys, refused: Mutex::default() });
 
     let live = &load.args.live;
-    let summary = run::launch(
+    let (summary, _) = run::launch(
         &load.history,
         live,
         signals,

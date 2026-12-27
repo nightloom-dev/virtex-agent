@@ -223,12 +223,15 @@ pub async fn run(args: Args) -> Result<()> {
     let password = std::env::var_os(PASSWORD).with_context(|| format!("пароль берётся из окружения {PASSWORD}"))?;
     let mut config = Config::new();
     config.user(&args.user).dbname(&args.database).password(password.into_vec());
-    let signals = Signals::new()?;
+    let mut signals = Signals::new()?;
     let history = History::create(&args.live.history)?;
     let load = Arc::new(Load { args, config, history, refused: Mutex::default() });
-    timeout(CONNECT, load.fund()).await.context("таблицы не заведены в срок")?.context("таблицы не заведены")?;
+    let Some(funded) = signals.unless(timeout(CONNECT, load.fund())).await else {
+        return run::print(run::summary(vec![], 0.0), 2, &load.refused);
+    };
+    funded.context("таблицы не заведены в срок")?.context("таблицы не заведены")?;
 
-    let summary = run::launch(
+    let (summary, ran) = run::launch(
         &load.history,
         &load.args.live,
         signals,
@@ -239,6 +242,7 @@ pub async fn run(args: Args) -> Result<()> {
         },
     )
     .await?;
-    let unread = load.read_back().await.context("итоговая сверка")?;
+    // Прерванному до первого клиента сверять нечего, а молчащий сервер держал бы нас весь `--verify-s`.
+    let unread = if ran { load.read_back().await.context("итоговая сверка")? } else { 2 };
     run::print(summary, unread, &load.refused)
 }

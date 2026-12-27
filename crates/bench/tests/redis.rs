@@ -3,17 +3,18 @@
 
 mod common;
 
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-use common::{Bench, check, check_with, closed, free_port, red, signal, within};
+use common::{Bench, check, check_with, closed, free_port, red, signal, stopped_at_once, within};
 
 use lazarus_bench::check::{Failures, Fault, Keeps, Offset, Window};
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::{Value, json};
+use socket2::{Domain, Socket, Type};
 
 /// redis-server без записи на диск; убивается при выходе из теста.
 struct Redis {
@@ -320,5 +321,24 @@ fn a_real_run_without_controller_gives_soak_and_curve() {
         let gap = seconds.as_f64().unwrap() - summary["seconds"].as_f64().unwrap();
         assert!(gap.abs() < 0.5, "{command}: {seconds} и {}", summary["seconds"]);
         assert_eq!(report["violations"], json!([]));
+    }
+}
+
+/// Очередь слушателя занята, и ядро молча теряет следующие SYN: `connect` висит, как к пропавшему узлу.
+#[test]
+fn a_signal_while_connecting_ends_the_run() {
+    let full = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    full.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    full.listen(0).unwrap();
+    let to = full.local_addr().unwrap().as_socket().unwrap();
+    let _queued = TcpStream::connect(to).unwrap();
+    // Адрес сервера и состояние SYN_SENT в таблице ядра.
+    let sent = format!("0100007F:{:04X} 02 ", to.port());
+    for name in ["-TERM", "-INT"] {
+        let bench = Bench::start(&format!("connecting{name}"), &["redis", "--to", &to.to_string()], &[], &[]);
+        within("bench подключается", || std::fs::read_to_string("/proc/net/tcp").unwrap().contains(&sent));
+        let (summary, history) = stopped_at_once(name, bench);
+        assert_eq!((closed(&summary), summary["clients"].as_array().unwrap().len()), (0, 0), "{summary}");
+        assert_eq!(std::fs::read_to_string(history).unwrap(), "");
     }
 }

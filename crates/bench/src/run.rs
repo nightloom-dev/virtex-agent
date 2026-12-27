@@ -175,6 +175,23 @@ impl Signals {
     pub fn new() -> io::Result<Self> {
         Ok(Self { term: signal(SignalKind::terminate())?, int: signal(SignalKind::interrupt())? })
     }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+    }
+
+    /// Открытие соединения до первого сигнала: `None` — он пришёл, `work` брошена. Сигнал этим истрачен, и дальше прогон
+    /// начинают уже конченым.
+    pub async fn unless<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.recv() => None,
+            done = work => Some(done),
+        }
+    }
 }
 
 /// Хоть один клиент подключился; иначе прогона не было, и названа причина первого.
@@ -205,28 +222,29 @@ pub async fn drive<T: 'static>(
         tokio::select! {
             Some(task) = tasks.join_next() => done.push(task?.context("история не записана")?),
             () = &mut time_up, if !*stop.borrow() => { stop.send_replace(true); }
-            _ = signals.term.recv() => { stop.send_replace(true); }
-            _ = signals.int.recv() => { stop.send_replace(true); }
+            () = signals.recv() => { stop.send_replace(true); }
         }
     }
     Ok((done, began.elapsed().as_secs_f64()))
 }
 
 /// Подключает клиентов по группам и ведёт их до конца прогона. `open` — одно соединение и почему ядро не приняло предел
-/// паузы; `client` — работа клиента на нём.
+/// паузы; `client` — работа клиента на нём. Сигнал во время подключения бросает его: кого не успели подключить, тех в
+/// сводке нет. `false` во втором значении — сигнал пришёл раньше, чем подключился хоть один.
 pub async fn launch<C, F>(
     history: &History,
     live: &Live,
-    signals: Signals,
+    mut signals: Signals,
     open: impl AsyncFn(Group) -> io::Result<(C, Option<String>)>,
     work: impl Fn(Client, C, watch::Receiver<bool>) -> F,
-) -> Result<Summary>
+) -> Result<(Summary, bool)>
 where
     F: Future<Output = io::Result<Client>> + Send + 'static,
 {
     let mut connected = Vec::new();
     let mut clients = Vec::new();
     let mut capped_refused = None;
+    let mut interrupted = false;
     for number in 1..live.reader() {
         let group = match number {
             n if n > live.clients => Group::NoKeepalive,
@@ -234,7 +252,11 @@ where
             _ => Group::Plain,
         };
         let mut me = client(number, group);
-        match timeout(CONNECT, open(group)).await.map_err(io::Error::from).flatten() {
+        let Some(opened) = signals.unless(timeout(CONNECT, open(group))).await else {
+            interrupted = true;
+            break;
+        };
+        match opened.map_err(io::Error::from).flatten() {
             Ok((conn, refused)) => {
                 capped_refused = capped_refused.or(refused);
                 connected.push((me, conn));
@@ -246,15 +268,18 @@ where
             }
         }
     }
-    ensure_connected(connected.len(), &clients)?;
-    let (stop, stopping) = watch::channel(false);
+    if !interrupted {
+        ensure_connected(connected.len(), &clients)?;
+    }
+    let ran = !interrupted || !connected.is_empty();
+    let (stop, stopping) = watch::channel(interrupted);
     let mut tasks = JoinSet::new();
     for (me, conn) in connected {
         tasks.spawn(work(me, conn, stopping.clone()));
     }
     let (done, seconds) = drive(tasks, stop, live.seconds, signals).await?;
     clients.extend(done);
-    Ok(Summary { capped_refused, ..summary(clients, seconds) })
+    Ok((Summary { capped_refused, ..summary(clients, seconds) }, ran))
 }
 
 /// Дописывает в сводку то, что известно после сверки, и печатает её.
@@ -273,7 +298,8 @@ pub fn summary(mut clients: Vec<Client>, seconds: f64) -> Summary {
     Summary {
         acked: clients.iter().map(|c| c.acked).sum(),
         seconds,
-        rps: latencies.len() as f64 / seconds,
+        // Прерванный до первого клиента прогон длится ноль: 0/0 ушло бы в JSON как `null`.
+        rps: if latencies.is_empty() { 0.0 } else { latencies.len() as f64 / seconds },
         p50_us: percentile(&latencies, 50),
         p95_us: percentile(&latencies, 95),
         p99_us: percentile(&latencies, 99),
