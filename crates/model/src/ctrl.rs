@@ -1,6 +1,10 @@
 //! Контроллер: шаги эпохи, окна и failover и чтение меток после своего перезапуска.
 
-use crate::{Answer, Call, Key, Machine, Mark, NONE, Point, Protocol, Stage, World};
+use crate::{Answer, Call, Key, Machine, Mark, NONE, Point, Protocol, Rules, Stage, World};
+
+/// Столько пустых эпох подряд контроллер закрывает без точки, следующую снимает всегда (ADR-0026). В коде их больше: модели
+/// хватает одной, чтобы номер в пути не был соседом последнего известного.
+const EMPTY: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -41,6 +45,8 @@ pub struct Ctrl {
     /// `boot`, который защищаем, и `run` из ответа `Seal`.
     pub boot: u8,
     pub run: u8,
+    /// Сколько последних эпох подряд были пустыми: номер занят, а точки нет.
+    pub empty: u8,
     pub base: Key,
     /// `E_last`.
     pub last: Key,
@@ -62,6 +68,7 @@ impl Ctrl {
             epoch: 1,
             boot: 0,
             run: 0,
+            empty: 0,
             base: NONE,
             last: NONE,
             window: None,
@@ -126,7 +133,9 @@ impl World {
             }
             (Step::Seal, Answer::Sealed { held, run, .. }) => {
                 self.ctrl.run = run;
-                let needed = held || self.ctrl.base == NONE || self.ctrl.window.is_some();
+                let full = self.ctrl.empty >= EMPTY && model.rules.bounds_empties;
+                let needed = held || full || self.ctrl.base == NONE || self.ctrl.window.is_some();
+                self.ctrl.empty = if needed { 0 } else { self.ctrl.empty + 1 };
                 self.go(if needed { Step::Capture } else { Step::Idle });
             }
             (Step::Prepare, Answer::Status { sealed, .. }) => {
@@ -169,13 +178,19 @@ impl World {
         own.chain([self.ctrl.epoch, self.ctrl.last.1, self.ctrl.window_epoch]).fold(sealed, u8::max)
     }
 
-    /// Новый запуск пропускает один номер: его мог занять вызов прежнего, который ещё в пути (ADR-0026).
+    /// Новый запуск пропускает номера, которые прежний мог занять без следа: пустые эпохи и одну в пути (ADR-0026).
     fn skip(&mut self, model: &Protocol) {
-        self.ctrl.epoch += u8::from(self.ctrl.doubts && model.rules.skips_epoch);
+        self.ctrl.epoch += if self.ctrl.doubts { Self::unseen(model) } else { 0 };
     }
 
+    fn unseen(model: &Protocol) -> u8 {
+        let Rules { skips_epoch, skips_empties, .. } = model.rules;
+        u8::from(skips_epoch) + if skips_empties { EMPTY } else { 0 }
+    }
+
+    /// Пакет, о котором сообщил агент, мог уйти ещё в прошлую эпоху: тогда новая пуста, и отказа для этого не нужно.
     pub(crate) fn dirty(&mut self, model: &Protocol) -> Option<()> {
-        let now = self.current().map(|at| &self.machines[at]).filter(|now| now.alive && now.guest.holds());
+        let now = self.current().map(|at| &self.machines[at]).filter(|now| now.alive);
         let due = now.is_some() && self.ctrl.step == Step::Idle && self.epochs_left(model);
         due.then(|| self.next_epoch(model))
     }
@@ -239,7 +254,7 @@ impl World {
         }
         self.go(Step::Raise);
         self.ctrl.term += u8::from(model.rules.term_per_failover);
-        (self.ctrl.epoch, self.ctrl.window_epoch) = (self.ctrl.last.1, 0);
+        (self.ctrl.epoch, self.ctrl.window_epoch, self.ctrl.empty) = (self.ctrl.last.1, 0, 0);
         let (last, term) = (self.ctrl.last, self.ctrl.term);
         // Точка новее, ставшая готовой позже решения, не используется.
         self.points.retain(|point| point.key == last || point.stage == Stage::Ready && point.key < last);
@@ -268,13 +283,21 @@ impl World {
             (self.points[other].key, self.points[one].key) = keys;
             self.points.swap(one, other);
         }
-        self.skipped += u8::from(model.rules.skips_epoch);
+        self.skipped += Self::unseen(model);
         let ready = |point: &&Point| point.stage == Stage::Ready;
         let decision = self.points.iter().filter(|point| point.decided > 0).max_by_key(|point| point.decided).cloned();
         let midway = decision.filter(|made| !self.points.iter().filter(ready).any(|point| point.key.0 == made.decided));
         let machine = self.machines.last().map_or(0, |machine| machine.term);
-        let mut ctrl =
-            Ctrl { step: Step::Prepare, epoch: 0, run: 0, base: NONE, doubts: true, wrong: 0, ..self.ctrl.clone() };
+        let mut ctrl = Ctrl {
+            step: Step::Prepare,
+            epoch: 0,
+            run: 0,
+            empty: 0,
+            base: NONE,
+            doubts: true,
+            wrong: 0,
+            ..self.ctrl.clone()
+        };
         if let Some(made) = midway {
             // Решение есть, а своей готовой точки у новой машины нет: failover идёт дальше тем же поколением. Отступить от
             // точки с решением можно к её двойнику, потом к прошлым эпохам (ADR-0026).

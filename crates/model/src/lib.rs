@@ -60,6 +60,10 @@ pub struct Rules {
     pub window_keeps_epoch: bool,
     /// Новый запуск контроллера пропускает один номер: его мог занять вызов прежнего, который ещё в пути (ADR-0026).
     pub skips_epoch: bool,
+    /// Пропускает и столько номеров, сколько пустых эпох подряд мог закрыть прежний: точек от них нет (ADR-0026).
+    pub skips_empties: bool,
+    /// Пустых эпох подряд не больше предела: следующую снимают, даже если держать нечего (ADR-0026).
+    pub bounds_empties: bool,
     /// Рестарт посреди failover помнит и вторую готовую точку той же эпохи: точку с решением мог снять опоздавший `Capture`
     /// после перезагрузки (ADR-0026).
     pub twin_of_decision: bool,
@@ -75,6 +79,8 @@ impl Rules {
         boot_on_point: true,
         window_keeps_epoch: true,
         skips_epoch: true,
+        skips_empties: true,
+        bounds_empties: true,
         twin_of_decision: true,
         term_per_failover: true,
     };
@@ -220,7 +226,7 @@ pub enum Action {
     },
     /// Исполнен опоздавший вызов.
     ExecuteLate(usize),
-    /// Агент сообщил о пакете: контроллер начинает эпоху.
+    /// Агент сообщил о пакете: контроллер начинает эпоху, порой пустую.
     Dirty,
     /// Старая машина убрана, новая создана из `E_last`.
     Raise,
