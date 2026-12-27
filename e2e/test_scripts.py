@@ -490,9 +490,12 @@ class Stand:
             ]
             mine["counters"] |= {"windows": self.closed(), "epochs": sum("epoch" in e for e in self.run.log)}
             lonely = standby.replace("-", "") in self.down
-            mine["alarm"] = "нет резервного воркера" if lonely and not self.blind else ""
+            dead = f"standby worker {standby} is dead: nowhere to restore the machine"
+            mine["alarm"] = dead if lonely and not self.blind else ""
             if self.dead is not None:
-                mine["alarm"] = "окно нечем закрыть: машина потеряна в окне без точек, нужен новый Protect"
+                mine["alarm"] = (
+                    "the window cannot be closed: the machine was lost in it with no points left; protect it again"
+                )
             if args[2:]:
                 answer["units"] = [u for u in answer["units"] if u["unit"] == args[2]]
             call.out(json.dumps(answer))
@@ -791,7 +794,7 @@ class Scripts(Play):
         for stand, faults in [(Stand(failed={1: "FULL"}), ["vmm"]), (Stand(on={"protect mch": early}), [])]:
             with self.subTest(faults=faults):
                 code, out = self.play("ac-6.sh", stand)
-                self.assertEqual((code, "protection FAILED: окно нечем закрыть" in out), (1, True), out)
+                self.assertEqual((code, "protection FAILED: the window cannot be closed" in out), (1, True), out)
                 self.assertNotIn("timed out waiting for", out)
                 self.assertEqual(stand.faults, faults)
                 self.assertLessEqual(stand.asked, 5, "один опрос, тревога и журнал — а не весь срок ожидания")
@@ -831,7 +834,7 @@ class Scripts(Play):
             ("pool", "пул закрыт, с", 0, Stand(ahead=20 * MS), {}),
             ("pool", "без пула наружу вышло пакетов: 1", 1, Stand(leak=True), {}),
             ("pool", "без пула стали готовы точки", 1, Stand(open_pool=True), {}),
-            ("standby", "тревога: нет резервного воркера", 0, Stand(), {}),
+            ("standby", "тревога: standby worker", 0, Stand(), {}),
             ("standby", "timed out waiting for: тревога о резервном воркере", 1, Stand(blind=True), cut_s(3)),
             ("standby", "тревога снята, а эпохи без резервного воркера не проверены", 1, Stand(), cut_s(1)),
             ("ctrl", "failover: 1 из 1", 0, Stand(dies=True), {}),

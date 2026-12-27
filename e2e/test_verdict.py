@@ -65,7 +65,7 @@ class Run:
         return self
 
     def failed_point(self):
-        return self.put(point_failed={"epoch": self.last + 1, "point": "pnt_1", "why": "не готова за срок"})
+        return self.put(point_failed={"epoch": self.last + 1, "point": "pnt_1", "why": "not ready in time"})
 
     def open(self, kind="GENERATION"):
         base = 0 if kind == "FULL" else self.base

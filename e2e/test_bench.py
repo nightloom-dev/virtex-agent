@@ -291,7 +291,7 @@ class BenchRun(Play):
         code, out = self.bench(stand := Bench(failed={2: "FULL"}))
         self.assertEqual((code, "result: success" in out), (0, True), out)
         self.assertIn("machines lost in a full compaction window: 1\n", out)
-        self.assertIn("machine lost in a full compaction window (SPEC §4.4): окно нечем закрыть", out)
+        self.assertIn("machine lost in a full compaction window (SPEC §4.4): the window cannot be closed", out)
         # Отказ, отнявший машину, в счёт не идёт: его вид повторяет следующая, и отказов добирают до шести.
         rounds = {name: (row[0], row[2]) for name, row in self.folders().items() if name != "control"}
         expected = {
@@ -312,7 +312,7 @@ class BenchRun(Play):
                 shutil.rmtree(self.home / ".lazarus-state/runs", ignore_errors=True)
                 code, out = self.bench(Bench(failed={2: window}), failures=3)
                 self.assertEqual((code, "round series-001 failed" in out), (1, True), out)
-                self.assertIn("protection FAILED: окно нечем закрыть", out)
+                self.assertIn("protection FAILED: the window cannot be closed", out)
                 self.assertNotIn("timed out waiting for", out)
                 self.assertFalse(self.folders()["series-001"][2], out)
                 self.assertIn("machines lost in a full compaction window: 0\n", out)
