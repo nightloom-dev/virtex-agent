@@ -360,8 +360,12 @@ impl Cloud for Wrapped {
         self.act("add_guest", self.real.add_guest(machine)).await
     }
 
+    /// Машины — от старых к новым. Подделка отдаёт их по строке id, `mch-19` раньше `mch-3`: какая из двух отделённых
+    /// первая, решал бы случай.
     async fn everything(&self) -> Result<Everything, Failure> {
-        self.real.everything().await
+        let mut all = self.real.everything().await?;
+        all.machines.sort_by_key(|machine| machine.made);
+        Ok(all)
     }
 
     async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure> {
@@ -3816,7 +3820,9 @@ impl Rig {
     /// Старая машина осталась в кластере без карт, и тревога её называет; точек её уже нет.
     async fn detached(&self, old: &virtax::Machine) {
         let id = old.id.to_string();
-        self.becomes(|unit| unit.alarm.contains(&format!("удалить её virtax не даёт: {id}"))).await;
+        let left =
+            |unit: &Unit| Some(unit.alarm.split_once("удалить её virtax не даёт: ")?.1.split_once(';')?.0.to_owned());
+        self.becomes(|unit| left(unit).is_some_and(|left| left.split(", ").any(|named| named == id))).await;
         self.points_settle(&id, 0).await;
         let now = self.record(&id).await;
         assert_eq!((now.phase, now.wanted), (virtax::Phase::Running, virtax::Phase::Stopped));
@@ -3967,10 +3973,15 @@ async fn detached_machine_is_kept_until_the_new_base_point() {
     case.rig.gone(&lost).await;
 }
 
+fn is_detached(machine: &virtax::Machine) -> bool {
+    machine.labels.get("lazarus").is_some_and(|mark| mark == "detached")
+}
+
 impl Doomed {
-    /// Новый контроллер взамен прежнего, с хостами обоих воркеров.
+    /// Новый контроллер взамен прежнего, даже убитого, с хостами обоих воркеров.
     async fn succeeded(&mut self) {
         self.hosts = [None, None];
+        self.rig.cloud.kill = Arc::default();
         (self.rig.link, self.rig.fleet) = fleet_of(&self.rig.cloud, hasty());
         self.rig.at = 0;
         self.hosts = [Some(self.rig.host(0).await), Some(self.rig.host(1).await)];
@@ -3985,6 +3996,52 @@ impl Doomed {
         self.rig.detached(&self.old).await;
         new
     }
+
+    /// Новая машина `lost` застряла до своей базовой точки, а контроллер убит в третьем поколении между `VERDICT` и
+    /// `FENCED`: она ещё не отделена. Доводит дело следующий.
+    async fn succeeded_before_fenced(&mut self, lost: &virtax::Machine) {
+        self.rig.strand(WORKERS[1], lost.id.as_ref());
+        self.rig.cloud.kill.arm(Some(("stop".to_owned(), 1)));
+        *self.rig.cloud.agent.refusal.lock().unwrap() = None;
+        tokio::time::timeout(WITHIN, async {
+            while !self.rig.cloud.kill.dead.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("контроллер убит");
+        assert!(!is_detached(&self.rig.record(lost.id.as_ref()).await), "ещё не отделена");
+
+        self.succeeded().await;
+        self.rig.state(&self.unit, State::Protected).await;
+        let new = self.rig.replaced(&self.old.clone(), &self.port, 3, self.epoch, WORKERS[0]).await;
+        assert_eq!(self.rig.fake.written(&new), ["before"]);
+        self.rig.detached(lost).await;
+    }
+}
+
+/// Диски застрявшей ещё держит она сама: точек первой машины, `E_last` тоже, они не задерживают.
+#[tokio::test]
+async fn new_controller_detaches_the_stranded_new_machine_and_removes_the_points_of_the_first() {
+    let mut case = doomed(hasty()).await;
+    *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
+    let lost = case.stuck().await;
+    case.succeeded_before_fenced(&lost).await;
+    case.rig.gone(&case.old).await;
+    case.rig.let_go(1, &lost).await;
+}
+
+/// Меняют последнюю машину, а не ту, что отделили поколением раньше: у последней карты ещё не сняты.
+#[tokio::test]
+async fn new_controller_does_not_take_the_machine_detached_before_for_the_one_being_replaced() {
+    let mut case = doomed(hasty()).await;
+    case.rig.strand(WORKERS[0], &case.unit);
+    case.rig.state(&case.unit, State::Fencing).await;
+    *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
+    let lost = case.running(2).await;
+    assert!(is_detached(&case.rig.record(&case.unit).await), "первая уже отделена");
+    case.succeeded_before_fenced(&lost).await;
+    case.rig.detached(&case.old).await;
 }
 
 #[tokio::test]
