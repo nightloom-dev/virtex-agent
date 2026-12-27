@@ -320,12 +320,12 @@ fn history_lines_round_trip_and_broken_lines_are_errors() {
     let text: String = h.iter().map(|r| serde_json::to_string(r).unwrap() + "\n").collect();
     assert!(text.starts_with(r#"{"client":1,"conn":1,"op":"write","value":"1","key":"k","#), "{text}");
     assert_eq!(parse(&text).unwrap(), h);
-    assert!(parse(&text[..text.len() - 5]).unwrap_err().starts_with("строка 6"));
+    assert!(parse(&text[..text.len() - 5]).unwrap_err().starts_with("line 6:"));
     let last = |call, ret| {
         let line = serde_json::to_string(&rec(w("2"), call, ret, Outcome::Fail)).unwrap();
         parse(&(text.clone() + &line)).map(|all| all.len())
     };
-    assert_eq!((last(7, 7), last(7, 6)), (Ok(7), Err("строка 7: ответ раньше вызова".into())));
+    assert_eq!((last(7, 7), last(7, 6)), (Ok(7), Err("line 7: response before the call".into())));
 }
 
 #[test]

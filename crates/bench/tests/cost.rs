@@ -111,6 +111,10 @@ impl Dir {
     }
 }
 
+#[path = "common/english.rs"]
+mod english;
+use english::english;
+
 /// Запуск: код, stderr и три файла результата.
 struct Done {
     code: i32,
@@ -136,17 +140,17 @@ fn bench(command: &str, folders: &[&PathBuf], out: &Dir) -> Done {
     }
     let code = done.status.code().unwrap();
     let errors = String::from_utf8(done.stderr).unwrap();
+    english("stdout", &String::from_utf8_lossy(&done.stdout));
+    english("stderr", &errors);
+    for kind in ["json", "md", "svg"] {
+        english(kind, &read(kind));
+    }
     Done { code, errors, json: serde_json::from_str(&read("json")).unwrap_or_default(), md: read("md"), svg }
 }
 
 /// Надписи рисунка по порядку.
 fn texts(svg: &str) -> Vec<&str> {
     svg.lines().filter(|l| l.starts_with("<text")).map(|l| l.split(['>', '<']).nth(2).unwrap()).collect()
-}
-
-fn english(done: &Done) {
-    let all = format!("{}{}{}", done.md, done.svg, done.json);
-    assert!(!all.chars().any(|c| ('а'..='я').contains(&c)), "{all}");
 }
 
 #[test]
@@ -180,7 +184,6 @@ fn soak_takes_numbers_from_samples_inside_the_load() {
     for label in ["0.0391", "50", "12", "minutes under load"] {
         assert!(drawn.contains(&label), "нет «{label}» среди {drawn:?}");
     }
-    english(&done);
 }
 
 /// `closed` неподключившегося клиента стоит раньше первой операции: выборка на 0-й секунде всё равно вне нагрузки.
@@ -189,12 +192,12 @@ fn a_client_that_never_connected_does_not_widen_the_load() {
     let dir = Dir::new("never-connected");
     let folder = dir.run("run", Some(20));
     let history = folder.join("history-redis-1.jsonl");
-    let closed = json!({"client": 2, "conn": 1, "op": "closed", "value": "сброс", "key": "", "call_us": 0,
+    let closed = json!({"client": 2, "conn": 1, "op": "closed", "value": "reset", "key": "", "call_us": 0,
         "return_us": 0, "outcome": "ok"});
     fs::write(&history, lines(&[closed]) + &fs::read_to_string(&history).unwrap()).unwrap();
     let load = folder.join("load-redis-1.json");
     let mut summary: Value = serde_json::from_str(&fs::read_to_string(&load).unwrap()).unwrap();
-    let gone = json!({"client": 2, "group": "plain", "acked": 0, "closed": {"at_us": 0, "why": "сброс"},
+    let gone = json!({"client": 2, "group": "plain", "acked": 0, "closed": {"at_us": 0, "why": "reset"},
         "longest_us": 0});
     summary["clients"].as_array_mut().unwrap().push(gone);
     fs::write(&load, summary.to_string()).unwrap();
@@ -230,7 +233,6 @@ fn curve_has_a_point_per_folder_and_the_bare_one_first() {
     }
     // Без защиты в третьем поле пусто: по две точки на ряд, а на задержке по три.
     assert_eq!(done.svg.matches("r=\"5\"").count(), 3 + 3 + 2 + 2);
-    english(&done);
 }
 
 #[test]

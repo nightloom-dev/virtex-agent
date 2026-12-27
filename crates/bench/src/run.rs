@@ -21,25 +21,25 @@ pub const CONNECT: Duration = Duration::from_secs(10);
 /// Флаги, общие нагрузкам по своим соединениям (`redis`, `postgres`).
 #[derive(clap::Args)]
 pub struct Live {
-    /// Адрес сервера, ХОСТ:ПОРТ.
+    /// Server address, HOST:PORT.
     #[arg(long)]
     pub to: String,
-    /// Файл истории, перезаписывается.
+    /// History file, overwritten.
     #[arg(long)]
     pub history: PathBuf,
-    /// Клиенты с keepalive: половина plain, половина capped.
+    /// Clients with keepalive: half plain, half capped.
     #[arg(long, default_value_t = 4)]
     pub clients: u32,
-    /// Ещё столько клиентов без keepalive.
+    /// This many more clients without keepalive.
     #[arg(long, default_value_t = 0)]
     pub no_keepalive: u32,
-    /// Пауза клиента между записями.
+    /// Pause of a client between writes.
     #[arg(long, default_value_t = 0)]
     pub pause_ms: u64,
-    /// Без него — до SIGTERM или SIGINT.
+    /// Without it the run lasts until SIGTERM or SIGINT.
     #[arg(long)]
     pub seconds: Option<u64>,
-    /// Сколько итоговая сверка ждёт сервер, не продвигаясь.
+    /// How long the final check waits for the server without progress.
     #[arg(long, default_value_t = 10)]
     pub verify_s: u64,
 }
@@ -60,7 +60,7 @@ pub struct History {
 
 impl History {
     pub fn create(path: &Path) -> Result<Self> {
-        let file = File::create(path).context("история не создана")?;
+        let file = File::create(path).context("cannot create the history file")?;
         let start_us = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
         Ok(Self { file: Mutex::new(file), start: Instant::now(), start_us })
     }
@@ -75,7 +75,7 @@ impl History {
         let record = Record { client, conn, op, key: key.into(), call_us, return_us, outcome };
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
-        self.file.lock().expect("история").write_all(&line)
+        self.file.lock().expect("history").write_all(&line)
     }
 
     /// Конец операции клиента: строка истории, счёт в сводку и обрыв, если `broken` называет причину. `true` — по этому
@@ -196,8 +196,8 @@ impl Signals {
 
 /// Хоть один клиент подключился; иначе прогона не было, и названа причина первого.
 pub fn ensure_connected(connected: usize, failed: &[Client]) -> Result<()> {
-    let why = failed.first().and_then(|c| c.closed.as_ref()).map_or("клиентов нет", |c| &c.why);
-    ensure!(connected > 0, "не подключились: {why}");
+    let why = failed.first().and_then(|c| c.closed.as_ref()).map_or("no clients", |c| &c.why);
+    ensure!(connected > 0, "could not connect: {why}");
     Ok(())
 }
 
@@ -220,7 +220,7 @@ pub async fn drive<T: 'static>(
     // Все соединения закрылись — задачи кончились, и ждать конца срока незачем.
     while !tasks.is_empty() {
         tokio::select! {
-            Some(task) = tasks.join_next() => done.push(task?.context("история не записана")?),
+            Some(task) = tasks.join_next() => done.push(task?.context("cannot write the history")?),
             () = &mut time_up, if !*stop.borrow() => { stop.send_replace(true); }
             () = signals.recv() => { stop.send_replace(true); }
         }
@@ -285,7 +285,7 @@ where
 /// Дописывает в сводку то, что известно после сверки, и печатает её.
 pub fn print(mut summary: Summary, unread: usize, refused: &Mutex<Refused>) -> Result<()> {
     summary.unread = unread;
-    summary.refused = std::mem::take(&mut *refused.lock().expect("отказы сервера"));
+    summary.refused = std::mem::take(&mut *refused.lock().expect("server refusals"));
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }

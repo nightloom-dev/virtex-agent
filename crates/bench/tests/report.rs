@@ -43,7 +43,7 @@ fn gone(key: &str, at: i64) -> Value {
 }
 
 fn closed(client: u32, at: i64) -> Value {
-    json!({"client": client, "conn": 1, "op": "closed", "value": "сброс", "key": "", "call_us": at, "return_us": at,
+    json!({"client": client, "conn": 1, "op": "closed", "value": "reset", "key": "", "call_us": at, "return_us": at,
         "outcome": "ok"})
 }
 
@@ -55,7 +55,7 @@ fn load_for(seconds: f64, clients: &[(u32, &str, Option<i64>)], unread: usize) -
     let clients: Vec<Value> = clients
         .iter()
         .map(|(client, group, at)| {
-            let closed = at.map(|at| json!({"at_us": at, "why": "сброс"}));
+            let closed = at.map(|at| json!({"at_us": at, "why": "reset"}));
             json!({"client": client, "group": group, "acked": 1, "closed": closed, "longest_us": 1})
         })
         .collect();
@@ -76,6 +76,10 @@ fn of(unit: &str, mut event: Value) -> Value {
     event["unit"] = json!(unit);
     event
 }
+
+#[path = "common/english.rs"]
+mod english;
+use english::english;
 
 struct Dir(PathBuf);
 
@@ -98,16 +102,21 @@ impl Dir {
     /// Код выхода, БАЗА.json и БАЗА.md, если записаны.
     fn report(&self, folders: &[PathBuf]) -> (i32, Option<(Value, String)>) {
         let out = self.0.join("series.v1");
-        let status = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
+        let done = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"))
             .arg("report")
             .args(folders)
             .arg("--out")
             .arg(&out)
-            .status()
+            .output()
             .unwrap();
+        english("stdout", &String::from_utf8_lossy(&done.stdout));
+        english("stderr", &String::from_utf8_lossy(&done.stderr));
         let read = |ext: &str| fs::read_to_string(format!("{}.{ext}", out.display())).ok();
         let written = read("json").zip(read("md")).map(|(j, m)| (serde_json::from_str(&j).unwrap(), m));
-        (status.code().unwrap(), written)
+        for ext in ["json", "md"] {
+            english(ext, &read(ext).unwrap_or_default());
+        }
+        (done.status.code().unwrap(), written)
     }
 }
 
@@ -219,24 +228,24 @@ fn a_series_of_two_folders_is_told_truthfully() {
     assert_eq!(report["spontaneous"], json!([{"folder": 1, "term": 4}]));
     assert_eq!(report["unfinished"], 1);
     for line in [
-        "**потеряно вне окон, старше базовой точки и неясные: 3**",
+        "**lost outside windows, older than the base point, or unclear: 3**",
         "| reboot | 2 | 3 | 0 |",
         "| reboot-fast | 0 | 0 | 1 |",
         "| vmm | 1 | 0 | 0 |",
-        "отказ без failover: 5 vmm (папка 1, 30000000), reboot-fast (папка 1, 40000000)",
-        "failover без отказа: 1 term 4 (папка 1)",
+        "faults without a failover: 5 vmm (folder 1, 30000000), reboot-fast (folder 1, 40000000)",
+        "failovers without a fault: 1 term 4 (folder 1)",
         "| redis/plain | 2 | 1 | 0 |",
         "| redis/capped | 2 | 0 | reboot: 1, reboot-fast: 1 |",
         "| redis/no-keepalive | 1 | 0 | vmm: 1 |",
-        "клиенты с keepalive, без быстрого возврата и vmm: оборвалось 1 из 4",
-        "отдельно от критерия, reboot-fast: 1",
-        "отдельно от критерия, vmm: 0",
-        "Ширина ошибки часов: 120 мкс",
-        "redis/capped: без ответа после PROMOTED (reboot: 1)",
-        "не вошёл в «всего»: vmm (папка 1, 30000000): failover не было",
-        "машину пересоздавали: 1",
-        "папка 2: окно с 10000000 пересекло разрыв журнала и закрыто первой базовой точкой после него (13000000)",
-        "папка 2: окно с 25000000 без WindowClosed тянется до конца серии",
+        "clients with keepalive, reboot-fast and vmm aside: dropped 1 of 4",
+        "outside the criterion, reboot-fast: 1",
+        "outside the criterion, vmm: 0",
+        "Clock error width: 120 µs",
+        "redis/capped: no answer after PROMOTED (reboot: 1)",
+        "not in \"total\": vmm (folder 1, 30000000): no failover",
+        "times the machine was re-created: 1",
+        "folder 2: the window from 10000000 crossed a journal break and was closed by the first base point after it (13000000)",
+        "folder 2: the window from 25000000 has no WindowClosed and lasts to the end of the series",
     ] {
         assert!(text.contains(line), "нет «{line}» в\n{text}");
     }
@@ -257,17 +266,17 @@ fn a_series_of_two_folders_is_told_truthfully() {
     assert_eq!(
         rows,
         [
-            "reboot обнаружение - 2 12000070 13000070 13000070",
+            "reboot detection - 2 12000070 13000070 13000070",
             "reboot fencing - 2 500000 600000 600000",
-            "reboot диски - 2 400000 500000 500000",
-            "reboot старт - 2 1000000 1000000 1000000",
-            "reboot выпуск - 2 100000 100000 100000",
-            "reboot первый ответ после PROMOTED redis/capped 2 200050 200050 200050",
-            "reboot первый ответ после PROMOTED redis/no-keepalive 1 150050 150050 150050",
-            "reboot первый ответ после PROMOTED redis/plain 2 100050 300050 300050",
-            "reboot всего redis/capped 2 14300000 14300000 14300000",
-            "reboot всего redis/no-keepalive 1 14250000 14250000 14250000",
-            "reboot всего redis/plain 2 14200000 15400000 15400000",
+            "reboot disks - 2 400000 500000 500000",
+            "reboot start - 2 1000000 1000000 1000000",
+            "reboot release - 2 100000 100000 100000",
+            "reboot first answer after PROMOTED redis/capped 2 200050 200050 200050",
+            "reboot first answer after PROMOTED redis/no-keepalive 1 150050 150050 150050",
+            "reboot first answer after PROMOTED redis/plain 2 100050 300050 300050",
+            "reboot total redis/capped 2 14300000 14300000 14300000",
+            "reboot total redis/no-keepalive 1 14250000 14250000 14250000",
+            "reboot total redis/plain 2 14200000 15400000 15400000",
         ]
     );
     // Окна по широким краям ошибки часов: 3 000 240 из 56,4 с и 12 600 120 из 24,6 с.
@@ -289,7 +298,7 @@ fn a_control_run_needs_no_journal_and_shows_losses_and_cuts() {
     let (report, text) = written.unwrap();
     assert_eq!((code, &report["losses"]["outside"], &report["protected_share"]), (1, &json!(1), &Value::Null));
     assert_eq!(report["connections"]["redis/plain"]["closed"], json!({"reboot": 1}));
-    assert!(text.contains("контрольный прогон без защиты") && !text.contains("RTO"), "{text}");
+    assert!(text.contains("control run without protection") && !text.contains("RTO"), "{text}");
 }
 
 #[test]
@@ -371,16 +380,16 @@ fn loads_one_after_another_are_told_apart() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(
         report["connections"]["redis/plain"],
-        json!({"total": 3, "judged": 2, "never_connected": 0, "lost": 0, "closed": {"без отказа": 1}})
+        json!({"total": 3, "judged": 2, "never_connected": 0, "lost": 0, "closed": {"no fault": 1}})
     );
-    assert!(text.contains("оборвалось 1 из 2"), "{text}");
+    assert!(text.contains("dropped 1 of 2"), "{text}");
     assert_eq!(report["unanswered"], json!({}));
     assert_eq!(report["excluded"], json!([]));
     let totals: Vec<(&str, i64, i64)> = report["rto"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| r["stage"] == "всего")
+        .filter(|r| r["stage"] == "total")
         .map(|r| (r["fault"].as_str().unwrap(), r["n"].as_i64().unwrap(), r["p99_us"].as_i64().unwrap()))
         .collect();
     assert_eq!(totals, [("reboot", 1, 5_100_000), ("vmm", 1, 15_100_000)]);
@@ -434,10 +443,10 @@ fn a_gap_and_an_unfinished_failover_are_named() {
     let (report, text) = written.unwrap();
     assert_eq!((code, &report["losses"]["outside"], &report["losses"]["in_window"]), (1, &json!(1), &json!(0)));
     for line in [
-        "закрыто первой базовой точкой после него (13000000)",
-        "не вошёл в «всего»: reboot (папка 1, 20000000): клиент не получил ответа",
-        "не вошёл в «всего»: vmm (папка 1, 30000000): не дошёл до PROMOTED",
-        "redis/plain: без ответа после PROMOTED (reboot: 1)",
+        "closed by the first base point after it (13000000)",
+        "not in \"total\": reboot (folder 1, 20000000): no client got an answer",
+        "not in \"total\": vmm (folder 1, 30000000): did not reach PROMOTED",
+        "redis/plain: no answer after PROMOTED (reboot: 1)",
     ] {
         assert!(text.contains(line), "нет «{line}» в\n{text}");
     }
@@ -466,7 +475,7 @@ fn clients_left_without_an_answer_are_counted_by_kind() {
     let (report, text) = written.unwrap();
     assert_eq!(report["unanswered"], json!({"redis/capped": {"reboot": 1, "vmm": 1}}));
     assert!(
-        text.contains("redis/capped: без ответа после PROMOTED (reboot: 1, vmm: 1), в RTO этих случаев нет"),
+        text.contains("redis/capped: no answer after PROMOTED (reboot: 1, vmm: 1), these cases are not in RTO"),
         "{text}"
     );
 }
@@ -489,7 +498,7 @@ fn a_failover_resumed_by_a_new_run_is_one() {
     let (report, _) = written.unwrap();
     assert_eq!((&report["spontaneous"], &report["unfinished"]), (&json!([]), &json!(0)));
     let stage = |name: &str| report["rto"].as_array().unwrap().iter().find(|r| r["stage"] == name).unwrap().clone();
-    assert_eq!((&stage("диски")["p50_us"], &stage("всего")["n"]), (&json!(4_000_000), &json!(1)));
+    assert_eq!((&stage("disks")["p50_us"], &stage("total")["n"]), (&json!(4_000_000), &json!(1)));
 }
 
 fn moved(term: u64, name: &str, time: i64) -> Value {
@@ -523,7 +532,7 @@ fn a_planned_move_is_not_a_failure() {
     assert_eq!(failovers, [&Value::Null, &json!(4)]);
     let kinds: Vec<&Value> = report["rto"].as_array().unwrap().iter().map(|r| &r["fault"]).collect();
     assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == "reboot"), "{text}");
-    assert!(text.contains("- плановых переездов (не отказы): 2\n"), "{text}");
+    assert!(text.contains("- planned moves (not faults): 2\n"), "{text}");
 }
 
 /// Отказ посреди переезда — обычный failover следующего `term`; брошенный переезд незаконченным failover не считается.
@@ -670,13 +679,13 @@ fn window_at_30(kind: &str, base_epoch: u64) -> Value {
 fn assert_changed(found: (i32, Value, String), why: &str, expected: (i32, bool, bool), case: usize) {
     let ((code, report, text), (expected_code, in_window, unclear)) = (found, expected);
     assert_eq!(code, expected_code, "случай {case}: {text}");
-    let violations = json!([{"folder": 1, "load": "redis", "kind": "Changed", "key": "клиент 1", "value": why,
+    let violations = json!([{"folder": 1, "load": "redis", "kind": "Changed", "key": "client 1", "value": why,
         "acked": false, "lost": false, "in_window": in_window, "unclear": unclear}]);
     assert_eq!(report["violations"], violations, "случай {case}");
     // Это не потерянная запись: счёт потерь не растёт.
     assert_eq!((&report["losses"]["outside"], &report["losses"]["unclear"]), (&json!(0), &json!(0)), "случай {case}");
     let (out, ins) = if in_window { (0, 1) } else { (1, 0) };
-    let line = format!("- Changed: вне окон, старше базовой точки и неясные {out}, в окнах {ins}");
+    let line = format!("- Changed: outside windows, older than the base point, or unclear {out}, inside windows {ins}");
     assert!(text.contains(&line), "случай {case}: {text}");
 }
 
@@ -699,19 +708,19 @@ fn a_session_that_became_another_is_a_violation_outside_windows() {
     let no_epoch_done = [window_at_30("GENERATION", 7)];
     let (cut, none): (&[i64], &[i64]) = (&[32_000_000], &[]);
     let cases: [Case; 9] = [
-        ("uptime назад", &outside, cut, (1, false, false)),
-        ("uptime назад", &generation, cut, (0, true, false)),
-        ("uptime назад", &generation, none, (1, false, false)),
+        ("uptime went back", &outside, cut, (1, false, false)),
+        ("uptime went back", &generation, cut, (0, true, false)),
+        ("uptime went back", &generation, none, (1, false, false)),
         // Прежний ответ старше базовой точки: откат к ней его uptime хранит.
-        ("uptime назад", &base_at_27, cut, (1, false, false)),
+        ("uptime went back", &base_at_27, cut, (1, false, false)),
         // Откат к базовой точке PID и boot_id не меняет.
-        ("другой PID", &generation, cut, (1, false, false)),
-        ("другой boot_id", &generation, cut, (1, false, false)),
-        ("другой PID", &full, cut, (0, true, false)),
+        ("another PID", &generation, cut, (1, false, false)),
+        ("another boot_id", &generation, cut, (1, false, false)),
+        ("another PID", &full, cut, (0, true, false)),
         // Виновны только отказы между прежним ответом и этим: не в 15 с и не в 40 с.
-        ("uptime назад", &closed_at_36, &[15_000_000, 32_000_000, 40_000_000], (0, true, false)),
+        ("uptime went back", &closed_at_36, &[15_000_000, 32_000_000, 40_000_000], (0, true, false)),
         // Миг базовой точки неизвестен.
-        ("uptime назад", &no_epoch_done, cut, (1, false, true)),
+        ("uptime went back", &no_epoch_done, cut, (1, false, true)),
     ];
     for (i, (why, events, cuts, expected)) in cases.into_iter().enumerate() {
         let found = changed_session(&dir, &i.to_string(), why, 5_000_000, &history, events, cuts);
@@ -729,11 +738,13 @@ fn the_first_step_is_compared_with_the_answer_at_opening() {
     let cases = [
         // Причина, ответ при открытии, вызов первого шага; код, внутри окна.
         // Открыта после базовой точки, отказ до первого шага: откат законный.
-        ("uptime назад", 25_000_000, 33_000_000, (0, true, false)),
+        ("uptime went back", 25_000_000, 33_000_000, (0, true, false)),
         // Открыта до базовой точки, отказ во время первого шага: откат глубже неё.
-        ("uptime назад", 15_000_000, 29_000_000, (1, false, false)),
+        ("uptime went back", 15_000_000, 29_000_000, (1, false, false)),
         // Сессии начинают шагать, когда открыты все: первая операция бывает и позже базовой точки.
-        ("другой PID", 5_000_000, 25_000_000, (1, false, false)),
+        ("another PID", 5_000_000, 25_000_000, (1, false, false)),
+        // Открыта после базовой точки, но другой PID откат к ней не объясняет.
+        ("another PID", 25_000_000, 33_000_000, (1, false, false)),
     ];
     for (i, (why, opened, call, expected)) in cases.into_iter().enumerate() {
         let history = [write(1, "a", call, 35_000_000)];
@@ -772,7 +783,7 @@ fn a_machine_lost_in_a_full_window_is_counted_apart() {
     let faults = [fault("reboot", 20_000_000), fault("reboot", 40_000_000), fault("reboot", 60_000_000)];
     let clients = load(&[(1, "plain", None), (2, "plain", Some(21_000_000)), (3, "plain", None)], 2);
     let mut summary: Value = serde_json::from_str(&clients).unwrap();
-    summary["clients"][0]["closed"] = json!({"at_us": 41_000_000, "why": "сброс"});
+    summary["clients"][0]["closed"] = json!({"at_us": 41_000_000, "why": "reset"});
     let files = machine(&events, &faults, &history, summary.to_string());
     let (code, written) = dir.report(&[dir.folder("1", &files)]);
     let (report, text) = written.unwrap();
@@ -789,9 +800,9 @@ fn a_machine_lost_in_a_full_window_is_counted_apart() {
         json!({"total": 3, "judged": 3, "never_connected": 0, "lost": 1, "closed": {"reboot": 1}})
     );
     for line in [
-        "- потеряно внутри окон (отдельно, в сумму не входит): 2\n- машин потеряно отказом в полном окне (SPEC §4.4): 1\n",
+        "- lost inside windows (separate, not in the sum): 2\n- machines lost to a fault in a full window (SPEC §4.4): 1\n",
         "| redis/plain | 3 | 0 | reboot: 1 | 1 |",
-        "не вошёл в «всего»: reboot (папка 1, 40000000): машина потеряна в полном окне",
+        "not in \"total\": reboot (folder 1, 40000000): machine lost in a full window",
     ] {
         assert!(text.contains(line), "нет «{line}» в\n{text}");
     }
@@ -973,7 +984,7 @@ fn a_failure_no_load_met_says_there_was_no_load() {
     let epoch = event("r1", 2_000_000, "epoch", json!({"base": false}));
     let events = [epoch, step(2, "VERDICT", 22_000_000), step(2, "PROMOTED", 24_000_000)];
     let (report, text) = with_loads("idle", &events, &[fault("reboot", 20_000_000)], &[("redis", &history, summary)]);
-    assert_eq!(report["excluded"][0]["reason"], "нагрузки не было", "{text}");
+    assert_eq!(report["excluded"][0]["reason"], "no load running", "{text}");
 }
 
 /// Вид нагрузки — имя без номера; нечисловой хвост — часть имени.

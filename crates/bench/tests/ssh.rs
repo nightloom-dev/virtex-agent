@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Bench, check, closed, free_port, red, signal, stopped_at_once, within};
+use common::{Bench, check, closed, english, free_port, red, signal, stopped_at_once, within};
 use lazarus_bench::check::FailuresFile;
 use lazarus_bench::history::{Op, Outcome, Record, parse};
 use serde_json::Value;
@@ -171,7 +171,7 @@ fn killed_server_closes_every_session_with_the_time() {
         // Секунда — расхождение системных часов с монотонными.
         assert!((killed - 1_000_000..killed + 10_000_000).contains(&at), "{summary}");
         let why = client["closed"]["why"].as_str().unwrap();
-        assert!(why.starts_with("ssh кончил") && !why.contains("127.0.0.1"), "{why}");
+        assert!(why.starts_with("ssh exited") && !why.contains("127.0.0.1"), "{why}");
     }
     assert_eq!(records(&history).iter().filter(|r| matches!(r.op, Op::Closed(_))).count(), 3);
     assert!(check(&history).0.status.success());
@@ -359,7 +359,7 @@ fn another_shell_in_a_live_session_is_not_the_same() {
                 assert!(client["changed"].is_null() && client["opened_us"].is_null(), "{summary}");
                 continue;
             }
-            assert_eq!(client["changed"]["why"], "другой PID", "{summary}");
+            assert_eq!(client["changed"]["why"], "another PID", "{summary}");
             let at = client["changed"]["at_us"].as_i64().unwrap();
             let mine = records.iter().filter(|r| r.client == client["client"]);
             let times: Vec<i64> = mine.filter_map(|r| r.return_us).collect();
@@ -400,7 +400,7 @@ esac
     let (summary, _) = sshd.load("ssh-no-vim", &["--seconds", "1", "--pause-ms", "100"]).summary();
     assert_eq!(closed(&summary), 1, "{summary}");
     let why = summary["clients"][1]["closed"]["why"].as_str().unwrap();
-    assert!(why.ends_with("на экране: sh: 1: exec: vim: not found"), "{why}");
+    assert!(why.ends_with("on screen: sh: 1: exec: vim: not found"), "{why}");
 }
 
 #[test]
@@ -419,7 +419,8 @@ fn refused_key_is_an_error_without_addresses() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let said = String::from_utf8(out.stderr).unwrap() + &std::fs::read_to_string(history).unwrap();
     assert!(said.contains("Permission denied") && !said.contains("127.0.0.1"), "{said}");
-    assert!(!said.contains("на экране"), "экрана не было: {said}");
+    english("отказ в ключе", &said);
+    assert!(!said.contains("on screen"), "экрана не было: {said}");
 }
 
 /// `lazarus-bench ssh` с толчком после секунды тишины: сводка, история и всё сказанное в stderr.
@@ -434,6 +435,9 @@ fn nudged(sshd: &Sshd, name: &str, flags: &[&str]) -> (Value, Vec<Record>, Strin
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+    english("stdout", &String::from_utf8_lossy(&out.stdout));
+    english("stderr", &String::from_utf8_lossy(&out.stderr));
+    english("история", &std::fs::read_to_string(&history).unwrap());
     let summary = serde_json::from_slice(&out.stdout).unwrap();
     (summary, records(&history), String::from_utf8(out.stderr).unwrap())
 }
@@ -478,7 +482,7 @@ fn a_vim_silent_until_a_focus_event_is_nudged_when_it_opens_and_on_a_step() {
     let sshd = Sshd::start("asleep", Some(SILENT_UNTIL_FOCUS));
     let (summary, records, said) = nudged(&sshd, "ssh-asleep", &["--seconds", "3", "--pause-ms", "100"]);
     assert_file_is_the_typed_words(&summary, &records, &said);
-    assert!(said.contains("клиент 2: vim молчит 1 с, послано событие фокуса"), "{said}");
+    assert!(said.contains("client 2: vim silent for 1 s, focus event sent"), "{said}");
 }
 
 /// Настоящий `vim`, занятый 2,5 с на каждом слове: толчки приходят ему посреди вставки.
@@ -495,7 +499,7 @@ fn focus_events_leave_nothing_in_the_file_of_a_real_vim() {
     let sshd = Sshd::start("slow-vim", Some(SLOW_VIM));
     let (summary, records, said) = nudged(&sshd, "ssh-slow-vim", &["--seconds", "4", "--pause-ms", "100"]);
     assert_file_is_the_typed_words(&summary, &records, &said);
-    assert!(said.matches("послано событие фокуса").count() >= 2, "{said}");
+    assert!(said.matches("focus event sent").count() >= 2, "{said}");
 }
 
 /// `vim` выбрасывает всё, что набирают на третьей строке: третьего слова он не получил.
@@ -515,7 +519,7 @@ fn a_word_vim_never_got_stays_unanswered_after_the_nudges() {
     assert_eq!((closed(&summary), &summary["unread"]), (0, &Value::from(1)), "{summary} {said}");
     let last = records.iter().rfind(|r| r.client == 2).unwrap();
     assert!(matches!(&last.op, Op::Append(w) if w == "w3.") && last.outcome == Outcome::Unknown, "{last:?}");
-    assert!(said.matches("послано событие фокуса").count() >= 3, "{said}");
+    assert!(said.matches("focus event sent").count() >= 3, "{said}");
 }
 
 #[test]

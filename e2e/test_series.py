@@ -147,8 +147,8 @@ class Ac8(Judged):
     def test_broken_connection(self):
         self.closed("ssh/plain", reboot=1, vmm=1)
         self.red(self.judge(), "ssh/plain: оборвалось reboot — 1")
-        self.closed("ssh/plain", **{"без отказа": 2})
-        self.red(self.judge(), "ssh/plain: оборвалось без отказа — 2")
+        self.closed("ssh/plain", **{"no fault": 2})
+        self.red(self.judge(), "ssh/plain: оборвалось no fault — 2")
 
     def test_other_failures_are_apart(self):
         self.closed("redis/capped", **{"vmm": 1, "reboot-fast": 1})
@@ -189,7 +189,7 @@ class Ac10(Judged):
         self.assertIn("reboot, redis/capped: p50 / p95 / p99 = 7.11 / 7.12 / 7.12 с, замеров 2", r.lines)
 
     def test_limit(self):
-        (row,) = self.rows("всего", "redis/capped", "cut")
+        (row,) = self.rows("total", "redis/capped", "cut")
         row["p95_us"] = 8_000_000
         self.red(self.judge())
         row["p95_us"] = 8_000_001
@@ -206,24 +206,24 @@ class Ac10(Judged):
                 self.assertRaises(Broken, self.judge)
 
     def test_clients_without_the_cap_are_only_shown(self):
-        (row,) = self.rows("всего", "redis/plain", "reboot")
+        (row,) = self.rows("total", "redis/plain", "reboot")
         row["p95_us"] = 60_000_000
         self.red(self.judge())
 
     def test_missing_rows(self):
-        self.series["rto"] = [r for r in self.series["rto"] if (r["fault"], r["stage"]) != ("cut", "диски")]
-        self.red(self.judge(), "cut: нет этапа «диски»")
+        self.series["rto"] = [r for r in self.series["rto"] if (r["fault"], r["stage"]) != ("cut", "disks")]
+        self.red(self.judge(), "cut: нет этапа «disks»")
         self.series["rto"] = [r for r in self.series["rto"] if r["clients"] != "redis/capped"]
         self.red(
-            self.judge(), "reboot: нет клиентов с пределом", "cut: нет этапа «диски»", "cut: нет клиентов с пределом"
+            self.judge(), "reboot: нет клиентов с пределом", "cut: нет этапа «disks»", "cut: нет клиентов с пределом"
         )
 
     def test_failures_left_out_of_the_percentile(self):
-        miss = {"folder": 1, "kind": "vmm", "from_us": 1, "reason": "не дошёл до PROMOTED"}
+        miss = {"folder": 1, "kind": "vmm", "from_us": 1, "reason": "did not reach PROMOTED"}
         self.series["excluded"] = [miss]
         self.red(self.judge())
         self.series["excluded"] = [{**miss, "kind": "cut"}]
-        self.red(self.judge(), "cut не вошёл в p95: не дошёл до PROMOTED")
+        self.red(self.judge(), "cut не вошёл в p95: did not reach PROMOTED")
 
     def test_client_left_without_an_answer(self):
         self.series["unanswered"] = {"redis/capped": {"vmm": 2, "reboot-fast": 1}, "redis/plain": {"reboot": 1}}

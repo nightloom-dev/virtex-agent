@@ -417,7 +417,7 @@ fn label(window_ms: Option<u64>) -> String {
 
 fn head(out: &mut String, title: &str, h: &Header) -> std::fmt::Result {
     writeln!(out, "# {title}\n")?;
-    h.list(out, ["date", "commit", "virtax", "hardware", "dead_after, s", "layout"])
+    h.list(out)
 }
 
 fn tail(out: &mut String, violations: &[Found], unread: usize, notes: &[String]) -> std::fmt::Result {

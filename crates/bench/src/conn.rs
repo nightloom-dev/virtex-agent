@@ -57,8 +57,8 @@ impl Conn {
     /// Между командами сервер молчит: возвращается, только когда соединение уже не годится, и говорит почему.
     pub async fn broken(&mut self) -> String {
         match self.stream.fill_buf().await {
-            Ok([]) => "сервер закрыл соединение".into(),
-            Ok(_) => "ответ без команды".into(),
+            Ok([]) => "the server closed the connection".into(),
+            Ok(_) => "a reply without a command".into(),
             Err(e) => e.to_string(),
         }
     }
@@ -68,7 +68,7 @@ impl Conn {
         self.stream.read_until(b'\n', &mut line).await?;
         match line.strip_suffix(b"\r\n") {
             Some([kind, rest @ ..]) => Ok((*kind, String::from_utf8_lossy(rest).into_owned())),
-            _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "сервер закрыл соединение")),
+            _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection")),
         }
     }
 
@@ -83,13 +83,13 @@ impl Conn {
                 data.truncate(data.len() - 2);
                 Ok(Reply::Bulk(Some(data)))
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "непонятный ответ RESP")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unreadable RESP reply")),
         }
     }
 }
 
 fn number(text: &str) -> io::Result<usize> {
-    text.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "непонятная длина RESP"))
+    text.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unreadable RESP length"))
 }
 
 /// Сокет нагрузки с настройками группы; второе — почему ядро не приняло предел паузы у `capped`.

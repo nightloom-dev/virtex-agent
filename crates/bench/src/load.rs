@@ -38,11 +38,7 @@ fn payload(key: &str, bytes: usize) -> Vec<u8> {
 /// иначе сошло бы за целое.
 fn seen(key: &str, bytes: usize, data: Option<Vec<u8>>) -> Op {
     Op::Read(data.map(|d| {
-        if d == payload(key, bytes) {
-            key.into()
-        } else {
-            format!("испорчено: {}", String::from_utf8_lossy(&d))
-        }
+        if d == payload(key, bytes) { key.into() } else { format!("corrupted: {}", String::from_utf8_lossy(&d)) }
     }))
 }
 
@@ -56,7 +52,7 @@ struct Load {
 
 impl Load {
     fn keys_of(&self, writer: usize) -> MutexGuard<'_, Vec<String>> {
-        self.keys[writer].lock().expect("ключи")
+        self.keys[writer].lock().expect("keys")
     }
 
     fn new_key(&self, client: u32) -> String {
@@ -84,7 +80,7 @@ impl Load {
     }
 
     fn refuse(&self, why: String) {
-        self.refused.lock().expect("отказы сервера").add(why);
+        self.refused.lock().expect("server refusals").add(why);
     }
 
     /// Пишет и читает, пока прогон идёт и соединение цело. `Err` — не записалась история.
@@ -112,7 +108,7 @@ impl Load {
                             self.refuse(why);
                             (op, Outcome::Fail, None)
                         }
-                        Some(Ok(reply)) => (op, Outcome::Unknown, Some(format!("неожиданный ответ {reply:?}"))),
+                        Some(Ok(reply)) => (op, Outcome::Unknown, Some(format!("unexpected reply {reply:?}"))),
                         Some(Err(e)) => (op, Outcome::Unknown, Some(e.to_string())),
                         None => (op, Outcome::Unknown, None),
                     }
@@ -157,7 +153,7 @@ impl Load {
                 Ok(Ok(Reply::Array(items))) if items.len() == batch.len() => {
                     for (key, item) in batch.iter().zip(items) {
                         let Reply::Bulk(data) = item else {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, "MGET вернул не строку"));
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "MGET returned a non-string"));
                         };
                         let op = seen(key, self.args.value_bytes, data);
                         self.history.write(reader, number, op, key, call, Outcome::Ok)?;
@@ -201,7 +197,7 @@ pub async fn run(args: Args) -> Result<()> {
     .await?;
 
     let keys: Vec<String> = (0..load.keys.len()).flat_map(|w| std::mem::take(&mut *load.keys_of(w))).collect();
-    let unread = load.read_back(live.reader(), &keys).await.context("итоговая сверка")?;
+    let unread = load.read_back(live.reader(), &keys).await.context("final check")?;
     run::print(summary, unread, &load.refused)
 }
 

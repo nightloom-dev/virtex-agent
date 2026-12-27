@@ -25,20 +25,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Нагрузка Redis по живым соединениям без переподключений; в конце — сводка строкой JSON.
+    /// Redis load over live connections without reconnects; prints a JSON summary line at the end.
     Redis(load::Args),
-    /// Переводы между счетами Postgres с журналом, без переподключений; пароль — из LAZARUS_PG_PASSWORD.
+    /// Journaled transfers between Postgres accounts without reconnects; password from LAZARUS_PG_PASSWORD.
     Postgres(postgres::Args),
-    /// Нагрузка на живые сессии системного ssh (оболочка и vim) без переподключений; в конце — сводка строкой JSON.
+    /// Load on live system ssh sessions (a shell and vim) without reconnects; prints a JSON summary line.
     Ssh(ssh::Args),
-    /// Проверить историю: отчёт строкой JSON, код 1 при нарушениях.
+    /// Check a history: a JSON report line, exit code 1 on violations.
     Check {
         history: PathBuf,
-        /// Отказы и окна; без файла отказов не было.
+        /// Faults and windows; without this file there were no faults.
         #[arg(long)]
         failures: Option<PathBuf>,
     },
-    /// Отчёт серии отказов по папкам прогонов: БАЗА.json и БАЗА.md, код 1 при нарушениях в главной строке.
+    /// Fault series report from run folders: BASE.json and BASE.md, exit code 1 on headline violations.
     Report {
         #[arg(required = true)]
         folders: Vec<PathBuf>,
@@ -85,14 +85,13 @@ async fn main() -> ExitCode {
 }
 
 fn read(p: &Path) -> Result<String> {
-    std::fs::read_to_string(p).with_context(|| format!("не прочитан {}", p.display()))
+    std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))
 }
 
 /// Все файлы одной папки прогона, имя -> содержимое.
 fn folder(dir: &Path) -> Result<Folder> {
     let mut files = Folder::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("не прочитана папка {}", dir.display()))?
-    {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read folder {}", dir.display()))? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
         if name.ends_with(".json") || name.ends_with(".jsonl") || name == "gaps.txt" {
@@ -114,18 +113,18 @@ fn publish(out: &str, json: &impl serde::Serialize, md: String, svg: Option<Stri
     for (ext, text) in [("json", Some(json)), ("md", Some(md)), ("svg", svg)] {
         let Some(text) = text else { continue };
         let path = format!("{out}.{ext}");
-        std::fs::write(&path, text).with_context(|| format!("не записан {path}"))?;
+        std::fs::write(&path, text).with_context(|| format!("cannot write {path}"))?;
     }
     Ok(if broken { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 fn verify(history: &Path, failures: Option<&Path>) -> Result<ExitCode> {
     let failures: FailuresFile = match failures {
-        Some(p) => serde_json::from_str(&read(p)?).context("файл отказов")?,
+        Some(p) => serde_json::from_str(&read(p)?).context("failures file")?,
         None => FailuresFile::default(),
     };
-    let history = parse(&read(history)?).map_err(|e| anyhow!("история: {e}"))?;
-    let report = check(&history, failures.failures()).map_err(|e| anyhow!("история: {e}"))?;
+    let history = parse(&read(history)?).map_err(|e| anyhow!("history: {e}"))?;
+    let report = check(&history, failures.failures()).map_err(|e| anyhow!("history: {e}"))?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(if report.violations.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

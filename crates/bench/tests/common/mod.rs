@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod english;
+pub use english::english;
+
 /// Срок — чтобы тест не висел вечно; на занятой машине чужой процесс и полминуты бывает медленным.
 pub fn within(what: &str, mut ready: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(60);
@@ -54,6 +57,7 @@ impl Bench {
             .args(flags)
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         Self { child, history }
@@ -68,7 +72,12 @@ impl Bench {
         let status = self.child.wait().unwrap();
         let mut stdout = Vec::new();
         self.child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
-        assert!(status.success(), "{status}");
+        let mut said = String::new();
+        self.child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+        assert!(status.success(), "{status}: {said}");
+        english("stderr", &said);
+        english("stdout", &String::from_utf8_lossy(&stdout));
+        english("история", &std::fs::read_to_string(&self.history).unwrap());
         (serde_json::from_slice(&stdout).unwrap(), self.history.clone())
     }
 }
@@ -81,6 +90,8 @@ pub fn check_with(history: &Path, flags: &[&str]) -> (Output, Value) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"));
     let out = command.arg("check").arg(history).args(flags).output().unwrap();
     let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    english("stdout check", &String::from_utf8_lossy(&out.stdout));
+    english("stderr check", &String::from_utf8_lossy(&out.stderr));
     (out, report)
 }
 
