@@ -102,6 +102,40 @@ fn clean_run_is_green() {
 }
 
 #[test]
+fn half_of_the_reads_are_of_the_latest_keys() {
+    let redis = Redis::fresh();
+    let (_, history) = load("recent", &redis, &["--seconds", "2", "--pause-ms", "1"]).summary();
+    let records = parse(&std::fs::read_to_string(&history).unwrap()).unwrap();
+    // Ключ — `b<начало>:<писатель>:<номер>`.
+    let named = |r: &Record| -> (u32, usize) {
+        let mut parts = r.key.split(':').skip(1);
+        (parts.next().unwrap().parse().unwrap(), parts.next().unwrap().parse().unwrap())
+    };
+    let mut sent: [Vec<i64>; 4] = Default::default();
+    for r in records.iter().filter(|r| matches!(r.op, Op::Write(_))) {
+        sent[named(r).0 as usize - 1].push(r.call_us);
+    }
+    let (mut reads, mut latest, mut foreign, mut old) = (0, 0, 0, 0);
+    for r in records.iter().filter(|r| r.client <= 4 && matches!(r.op, Op::Read(_))) {
+        let (writer, number) = named(r);
+        // Сколько ключей писателя послано после прочитанного, к мигу чтения.
+        let behind = sent[writer as usize - 1].partition_point(|&at| at <= r.call_us).saturating_sub(number + 1);
+        reads += 1;
+        // Восемь последних и запас на ключи, посланные между выбором ключа и посылкой чтения.
+        if behind < 10 {
+            latest += 1;
+            foreign += usize::from(writer != r.client);
+        }
+        old += usize::from(behind >= 100);
+    }
+    assert!(latest * 2 >= reads, "из последних {latest} из {reads}");
+    assert!(foreign * 4 >= latest, "чужих {foreign} из {latest}");
+    assert!(old * 10 >= reads, "давних {old} из {reads}");
+    let (out, report) = check(&history);
+    assert!(out.status.success(), "{report}");
+}
+
+#[test]
 fn restart_without_save_under_load_loses_named_keys() {
     let mut redis = Redis::fresh();
     let bench = load("restart", &redis, &["--pause-ms", "1"]);

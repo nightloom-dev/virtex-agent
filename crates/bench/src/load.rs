@@ -16,6 +16,8 @@ use crate::conn::{Conn, Reply};
 use crate::run::{self, DRAIN, History, Live, Signals, Waited};
 
 const READ_BATCH: usize = 500;
+/// Сколько самых новых ключей писателя считаются последними.
+const RECENT: usize = 8;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -65,8 +67,9 @@ impl Load {
     }
 
     /// Ключ для чтения: примерно поровну свой и чужой. Только по своим ключам и своему соединению параллельных операций
-    /// нет, и линеаризуемость выполнялась бы по построению.
-    fn pick_key(&self, client: u32) -> String {
+    /// нет, и линеаризуемость выполнялась бы по построению. `recent` — из последних ключей писателя: среди всех ключей
+    /// длинного прогона свежие почти не выпадают, и ответ старого primary, который потом исправился, не виден.
+    fn pick_key(&self, client: u32, recent: bool) -> String {
         let (own, writers) = (client as usize - 1, self.keys.len());
         let mut from = own;
         if writers > 1 && fastrand::bool() {
@@ -76,7 +79,8 @@ impl Load {
             }
         }
         let keys = self.keys_of(from);
-        keys[fastrand::usize(..keys.len())].clone()
+        let among = if recent { keys.len().min(RECENT) } else { keys.len() };
+        keys[keys.len() - 1 - fastrand::usize(..among)].clone()
     }
 
     fn refuse(&self, why: String) {
@@ -86,9 +90,15 @@ impl Load {
     /// Пишет и читает, пока прогон идёт и соединение цело. `Err` — не записалась история.
     async fn client(&self, mut me: Client, mut conn: Conn, stop: watch::Receiver<bool>) -> io::Result<Client> {
         let bytes = self.args.value_bytes;
-        let mut write = true;
+        let (mut write, mut recent) = (true, false);
         while !*stop.borrow() {
-            let key = if write { self.new_key(me.client) } else { self.pick_key(me.client) };
+            let key = if write {
+                self.new_key(me.client)
+            } else {
+                // Чтения через одно: из последних ключей и из всех.
+                recent = !recent;
+                self.pick_key(me.client, recent)
+            };
             let value = payload(&key, bytes);
             let command: &[&[u8]] = if write { &[b"SET", key.as_bytes(), &value] } else { &[b"GET", key.as_bytes()] };
             let Waited { reply, at } = run::wait_reply(&self.history, &mut me, &stop, DRAIN, conn.call(command)).await;
