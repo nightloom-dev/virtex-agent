@@ -1483,13 +1483,7 @@ async fn twin_of_the_decided_point_is_not_taken_by_the_next_controller() {
 
     rig.cloud.kill.arm(Some(("raise".to_owned(), 1)));
     rig.fake.kill_vmm(&unit).expect("VMM убит");
-    tokio::time::timeout(WITHIN, async {
-        while !rig.cloud.kill.dead.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("машина создана");
+    rig.controller_killed().await;
     let [made] = &rig.machines().await[..] else { panic!("старой машины нет, новая одна") };
     let _hosts = relieve(&mut rig, hosts).await;
     rig.state(&unit, State::Protected).await;
@@ -2296,17 +2290,6 @@ async fn fifth_new_machine_lost_in_a_row_leaves_the_point_to_the_operator() {
 }
 
 impl Doomed {
-    /// Ждёт, пока [`Kill`] не убьёт контроллер.
-    async fn killed(&self) {
-        tokio::time::timeout(WITHIN, async {
-            while !self.rig.cloud.kill.dead.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("контроллер убит");
-    }
-
     /// Новый контроллер; хосты подключаются к нему заново.
     async fn restarted(&mut self) {
         self.hosts = relieve(&mut self.rig, std::mem::take(&mut self.hosts)).await.map(Some);
@@ -2316,6 +2299,17 @@ impl Doomed {
         let units = self.rig.fleet.journal().units(unit);
         let [unit] = &units[..] else { panic!("{units:?}") };
         seen(unit.clone())
+    }
+
+    /// Попытки вышли, защита в `FAILED`, но последняя машина жива: она перезагрузилась. Отдаёт защиту до того.
+    async fn given_up_alive(&mut self) -> Unit {
+        lose_new_machines(self, 5).await;
+        let now = self.rig.unit();
+        let host = usize::from(now.worker != WORKERS[0]);
+        self.rig.reboot(&now.worker);
+        self.rig.dirty(self.hosts[host].as_ref().expect("хост"), &now.machine, "lost").await;
+        self.rig.state(&self.unit, State::Failed).await;
+        now
     }
 
     /// Потеряны все попытки, защита в `FAILED`. Отдаёт её вид и последнюю машину.
@@ -2330,6 +2324,17 @@ impl Doomed {
 }
 
 impl Rig {
+    /// Ждёт, пока [`Kill`] не убьёт контроллер.
+    async fn controller_killed(&self) {
+        tokio::time::timeout(WITHIN, async {
+            while !self.cloud.kill.dead.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("контроллер убит");
+    }
+
     /// Чужая машина, которая держит этот диск.
     async fn holder(&self, disk: &DiskId) -> String {
         let create = self.client.machines().create_oci(disk, Size::default()).on(WORKERS[1]);
@@ -2399,13 +2404,7 @@ async fn new_controller_raises_nothing_after_a_human_removed_the_last_lost_machi
 #[tokio::test]
 async fn protection_started_anew_after_failed_is_not_failed_for_the_next_controller() {
     let mut case = doomed(settings()).await;
-    lose_new_machines(&mut case, 5).await;
-    let now = case.rig.unit();
-    let host = usize::from(now.worker != WORKERS[0]);
-    case.rig.reboot(&now.worker);
-    case.rig.dirty(case.hosts[host].as_ref().expect("хост"), &now.machine, "lost").await;
-    case.rig.state(&case.unit, State::Failed).await;
-
+    let now = case.given_up_alive().await;
     case.rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
     case.rig.fleet.protect(&case.unit, &now.standby).recv().await.expect("ответ").expect("Protect");
     assert_eq!(case.shown(&case.unit).alarm, "");
@@ -2432,7 +2431,7 @@ async fn given_up_protection_keeps_only_the_disks_of_its_last_attempt() {
             // Этот контроллер успеет только записать `FAILED`.
             case.rig.cloud.kill.arm(Some(("end".to_owned(), 1)));
             case.rig.fake.kill_vmm(&case.rig.unit().machine).expect("VMM пятой убит");
-            case.killed().await;
+            case.rig.controller_killed().await;
             let first = case.rig.client.disks().list().label("lazarus.term", "2").await.expect("диски").remove(0);
             case.rig.holder(&first.id).await;
             before.push(first);
@@ -2470,12 +2469,7 @@ async fn given_up_protection_keeps_only_the_disks_of_its_last_attempt() {
 async fn protection_started_anew_after_failed_cleans_up_what_the_former_one_left() {
     for anew in [false, true] {
         let mut case = doomed(settings()).await;
-        lose_new_machines(&mut case, 5).await;
-        let now = case.rig.unit();
-        let host = usize::from(now.worker != WORKERS[0]);
-        case.rig.reboot(&now.worker);
-        case.rig.dirty(case.hosts[host].as_ref().expect("хост"), &now.machine, "lost").await;
-        case.rig.state(&case.unit, State::Failed).await;
+        let now = case.given_up_alive().await;
         case.rig.fake.set_delays(Delays::default());
         if anew {
             case.restarted().await;
@@ -2501,13 +2495,13 @@ async fn refused_protect_after_failed_does_not_overwrite_where_to_raise_from() {
     for anew in [false, true] {
         let mut case = doomed(settings()).await;
         let failed = case.given_up().await;
-        assert!(failed.alarm.contains("поднимайте руками из точки"), "{failed:?}");
+        assert!(failed.alarm.contains("restore it by hand from point"), "{failed:?}");
         if anew {
             case.restarted().await;
             case.rig.state(&case.unit, State::Failed).await;
         }
         let refused = case.rig.refused(&case.unit).await;
-        assert!(refused.message().contains("машина не работает"), "{refused}");
+        assert!(refused.message().contains("the machine is not running"), "{refused}");
         assert_eq!(case.shown(&case.unit), failed);
         case.rig.switch_off(&failed.machine).await;
         case.rig.state(&case.unit, State::Unspecified).await;
@@ -2977,7 +2971,7 @@ async fn clean_copy_is_tried_once_and_then_the_disk_of_the_point_is_taken() {
             });
             let failed = failed.await.expect("копия заведена");
             rig.fake.set_delays(Delays::default());
-            rig.fake.fail_disk(&failed, "пул не записал").expect("отказ");
+            rig.fake.fail_disk(&failed, "the pool did not write it").expect("отказ");
         }
         let (term, onto) = if short == Short::Lost { (3, WORKERS[1]) } else { (2, WORKERS[0]) };
         rig.step(term, Step::Promoted).await;
@@ -3006,7 +3000,7 @@ async fn machine_without_a_parking_for_its_port_is_not_moved() {
     rig.serve(&hosts, 11, &mut Vec::new()).await;
     let now = rig.unit();
     assert_eq!((now.machine, now.term), (unit, 1));
-    assert!(now.alarm.contains("стоянки нет"), "{}", now.alarm);
+    assert!(now.alarm.contains("no parking machine"), "{}", now.alarm);
     let text = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
     assert_eq!(text.matches("стоянки портов нет").count(), 2, "{text}");
 }
@@ -3099,13 +3093,7 @@ async fn late_machine_of_a_move_does_not_hold_the_cleanup_of_the_former_one() {
         rig.fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
         if anew {
             rig.cloud.kill.arm(Some(("detach".to_owned(), 1)));
-            tokio::time::timeout(WITHIN, async {
-                while !rig.cloud.kill.dead.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("контроллер убит");
+            rig.controller_killed().await;
             hosts = relieve(&mut rig, hosts).await.map(Some);
         }
         rig.step(3, Step::Promoted).await;
@@ -3881,14 +3869,21 @@ async fn served_deaf() -> (Rig, String, [Option<Host>; 2]) {
     (rig, unit, hosts)
 }
 
+impl Rig {
+    /// Метку поставили, событие о ней прошло мимо, а узел машины умер: защита кончается по метке.
+    async fn ends_by_the_label_on_a_dead_node(&mut self, unit: &str) {
+        self.switch_off(unit).await;
+        self.fake.kill_worker(WORKERS[0]);
+        self.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
+        assert!(self.ended(unit).await.contains("lazarus.protect=off"));
+    }
+}
+
 /// Событие о метке прошло мимо: её видит первый шаг failover, до решения.
 #[tokio::test]
 async fn dead_node_of_a_switched_off_machine_is_not_failed_over() {
     let (mut rig, unit, _hosts) = served_deaf().await;
-    rig.switch_off(&unit).await;
-    rig.fake.kill_worker(WORKERS[0]);
-    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
-    assert!(rig.ended(&unit).await.contains("lazarus.protect=off"));
+    rig.ends_by_the_label_on_a_dead_node(&unit).await;
     assert_eq!(rig.machines().await, [unit]);
 }
 
@@ -4161,15 +4156,21 @@ async fn given_up_protection_ends_by_the_label_on_its_last_machine() {
     }
 }
 
+/// `Protect` принят, а готовых точек у машины нет.
+async fn never_ready() -> (Rig, String, [Option<Host>; 2]) {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = placed(&mut rig).await;
+    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+    rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    (rig, unit, hosts)
+}
+
 /// Точки нет, и из `FAILED` поднимать не из чего: защиту кончает и метка, и удаление машины без неё. Старый запуск её
 /// бросил или новый — всё равно.
 #[tokio::test]
 async fn protection_failed_without_a_point_ends_with_its_machine() {
     for (label, anew) in [(true, false), (false, false), (true, true), (false, true)] {
-        let mut rig = rig(settings()).await;
-        let (unit, _hosts, _port) = placed(&mut rig).await;
-        rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-        rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+        let (mut rig, unit, _hosts) = never_ready().await;
         rig.fake.kill_vmm(&unit).expect("VMM убит");
         rig.state(&unit, State::Failed).await;
         if anew {
@@ -4189,15 +4190,9 @@ async fn protection_failed_without_a_point_ends_with_its_machine() {
 /// `FAILED`.
 #[tokio::test]
 async fn machine_switched_off_before_it_is_given_up_is_not_failed() {
-    let mut rig = rig(settings()).await;
-    let (unit, _hosts, _port) = placed(&mut rig).await;
-    rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
-    rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    let (mut rig, unit, _hosts) = never_ready().await;
     rig.cloud.deaf.store(true, Ordering::SeqCst);
-    rig.switch_off(&unit).await;
-    rig.fake.kill_worker(WORKERS[0]);
-    rig.inject(CloudEvent::NodeHealth { node: WORKERS[0].into(), alive: false }).await;
-    assert!(rig.ended(&unit).await.contains("lazarus.protect=off"));
+    rig.ends_by_the_label_on_a_dead_node(&unit).await;
 
     let mut case = doomed(settings()).await;
     lose_new_machines(&mut case, 5).await;
@@ -4244,6 +4239,20 @@ async fn label_on_the_new_machine_ends_the_protection_in_the_middle_of_the_failo
         let Some(case) = running.join_next().await else { return };
         case.expect("случай");
     }
+}
+
+/// Новую машину остановили, не дав ей запуститься: срока её старта защита не ждёт и тревоги о нём не поднимает.
+// Поломки: `running` не смотрит на `wanted`; `start` поднимает тревогу раньше, чем прочтёт запись. Проверено.
+#[tokio::test]
+async fn new_machine_stopped_before_it_starts_ends_the_protection_at_once() {
+    let mut case = doomed(Settings { start_within: HOUR, ..settings() }).await;
+    case.rig.fake.set_delays(Delays { start: HOUR, ..Delays::default() });
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    let made = case.rig.step(2, Step::Ports).await;
+    // Шаг уже ждёт запуска: проверку метки он прошёл до неё.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    case.called_off(&made, false, Relieved::Never, settings()).await;
+    assert!(case.rig.alarms().is_empty(), "{:?}", case.rig.alarms());
 }
 
 /// Метки новой машины заменили своими посреди подъёма: она та же, и защита кончается на ней, а не на второй такой.
@@ -5223,7 +5232,7 @@ async fn machine_stranded_by_a_fast_reboot_is_replaced_and_removed_once_it_can_b
     let why = case.rig.state(&unit, State::Fencing).await;
     assert!(why.starts_with(&format!("no machine on {}: ", WORKERS[0])), "{why}");
     let why = case.rig.state(&unit, State::Restoring).await;
-    assert_eq!(why, "the old machine cannot be removed: its network cards are unplugged");
+    assert_eq!(why, "virtax does not remove the old machine, so its network cards are unplugged instead");
     case.rig.state(&unit, State::Protected).await;
     let new = case.rig.replaced(&old, &case.port, 2, epoch, WORKERS[1]).await;
     assert_eq!(case.rig.fake.written(&new), ["before"]);
@@ -5357,7 +5366,7 @@ impl Doomed {
         self.rig.strand(WORKERS[1], lost.id.as_ref());
         self.rig.cloud.kill.arm(Some(("stop".to_owned(), 1)));
         *self.rig.cloud.agent.refusal.lock().unwrap() = None;
-        self.killed().await;
+        self.rig.controller_killed().await;
         assert!(!is_detached(&self.rig.record(lost.id.as_ref()).await), "ещё не отделена");
 
         self.succeeded().await;

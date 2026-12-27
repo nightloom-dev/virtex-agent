@@ -199,7 +199,8 @@ pub trait Failover: Send + Sync {
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
     /// выходом. Ответ не значит, что она работает.
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure>;
-    /// Ждёт фазу `running` не дольше `within`. Кластер отменил старт — сразу `Refused` с его причиной.
+    /// Ждёт фазу `running` не дольше `within`. Кластер отменил старт — сразу `Refused` с его причиной, машину остановили —
+    /// сразу `Retry`.
     async fn running(&self, machine: &str, within: Duration) -> Result<(), Failure>;
     /// Публичные порты, ведущие на машину.
     async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure>;
@@ -408,7 +409,7 @@ impl Failover for Virtax {
             let mut changes = handle.watch();
             while let Some(now) = changes.next().await {
                 let now = now?;
-                if now.phase == Phase::Running {
+                if now.phase == Phase::Running && now.wanted != Phase::Stopped {
                     return Ok(());
                 }
                 if let Some(off) = now.called_off.filter(|off| off.doing == Doing::Start) {
@@ -416,6 +417,9 @@ impl Failover for Virtax {
                         "the cluster called off the start of the new machine: {}",
                         off.why
                     )));
+                }
+                if now.wanted == Phase::Stopped {
+                    return Err(Failure::Retry("the new machine was stopped before it was ready".to_owned()));
                 }
             }
             Err(Failure::Refused(format!("no such machine: {machine}")))

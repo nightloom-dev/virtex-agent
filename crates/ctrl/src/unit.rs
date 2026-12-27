@@ -224,7 +224,7 @@ pub(crate) async fn run(
         }
         Some(past) => {
             runner.inherit(past);
-            runner.changed(proto::State::Unspecified, "защита продолжена новым запуском контроллера");
+            runner.changed(proto::State::Unspecified, "protection resumed by a new controller run");
         }
         None => runner.changed(proto::State::Unspecified, "protect"),
     }
@@ -1081,7 +1081,7 @@ impl Runner {
                 }
                 _ if self.state() == proto::State::Restoring => match &self.failover {
                     Some(failover) if failover.detached() => {
-                        "the old machine cannot be removed: its network cards are unplugged".to_owned()
+                        "virtax does not remove the old machine, so its network cards are unplugged instead".to_owned()
                     }
                     _ => "the old machine is removed".to_owned(),
                 },

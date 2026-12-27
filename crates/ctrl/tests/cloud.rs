@@ -2,6 +2,7 @@
 //! проматывает часы.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::time::Duration;
 
 use contracts::GuardCall;
@@ -763,30 +764,42 @@ async fn making(client: &Client, (key, value): (&str, &str)) -> DiskId {
     tokio::time::timeout(WITHIN, made).await.expect("копия заведена")
 }
 
+/// Первую копию с этой меткой, которую заводит `call`, проваливают: он отказывает, а следующий заводит вторую и ждёт её.
+/// Отдаёт вторую, уже готовую.
+async fn failed_and_made_anew<T: Debug, F: Future<Output = Result<T, Failure>>>(
+    (fake, client): (&Fake, &Client),
+    mark: (&str, &str),
+    call: impl Fn() -> F,
+) -> DiskId {
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+    let (refused, failed) = tokio::join!(call(), async {
+        let copy = making(client, mark).await;
+        fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
+        copy
+    });
+    assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
+    let second = tokio::select! {
+        copies = call() => panic!("новая копия ещё не готова: {copies:?}"),
+        copy = making(client, mark) => copy,
+    };
+    assert_ne!(second, failed);
+    an_hour_later().await;
+    let again = tokio::time::timeout(WITHIN, call()).await.expect("ещё одной не ждём");
+    again.expect("копия");
+    assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
+    second
+}
+
 // Поломки: `copy_disks` не ждёт, пока копия готова; отдаёт проваленную, пока ждал; берёт проваленную прошлым вызовом.
 // Проверено всеми тремя правками: тест красный.
 #[tokio::test]
 async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
     let (fake, client, cloud) = start().await;
     let point = kept(&client, &cloud).await;
-    let (none, of_point) = (BTreeMap::new(), ("lazarus.point", point.as_str()));
-    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-    let (refused, failed) = tokio::join!(cloud.copy_disks(&point, 4, &none, None), async {
-        let copy = making(&client, of_point).await;
-        fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
-        copy
-    });
-    assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
-
-    let second = tokio::select! {
-        copies = cloud.copy_disks(&point, 4, &none, None) => panic!("новая копия ещё не готова: {copies:?}"),
-        copy = making(&client, of_point) => copy,
-    };
-    assert_ne!(second, failed);
-    an_hour_later().await;
-    let copies = cloud.copy_disks(&point, 4, &none, None).await.expect("копии");
-    assert_eq!(copies["boot"], second, "та же, что завёл прошлый вызов");
-    assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
+    let none = BTreeMap::new();
+    let call = || cloud.copy_disks(&point, 4, &none, None);
+    let second = failed_and_made_anew((&fake, &client), ("lazarus.point", &point), call).await;
+    assert_eq!(call().await.expect("копии")["boot"], second, "та же, что завёл прошлый вызов");
 }
 
 /// То же у чистой копии: переезд на неготовую ждал бы её дольше, чем снимают новую.
@@ -795,24 +808,8 @@ async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
 async fn clean_copy_is_waited_for_and_a_failed_one_is_replaced() {
     let (fake, client, cloud) = start().await;
     let point = kept(&client, &cloud).await;
-    let (now, marked) = (clean("u", "boot-1", 5), ("lazarus", "clean"));
-    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-    let (refused, failed) = tokio::join!(cloud.copy_clean(&point, &now), async {
-        let copy = making(&client, marked).await;
-        fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
-        copy
-    });
-    assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
-
-    let second = tokio::select! {
-        taken = cloud.copy_clean(&point, &now) => panic!("новая копия ещё не готова: {taken:?}"),
-        copy = making(&client, marked) => copy,
-    };
-    assert_ne!(second, failed);
-    an_hour_later().await;
-    let again = tokio::time::timeout(WITHIN, cloud.copy_clean(&point, &now));
-    again.await.expect("новой не ждём").expect("копия");
-    assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
+    let (now, mark) = (clean("u", "boot-1", 5), ("lazarus", "clean"));
+    let second = failed_and_made_anew((&fake, &client), mark, || cloud.copy_clean(&point, &now)).await;
     let all = client.disks().list().label("lazarus", "clean").await.expect("диски");
     let usable = all.iter().filter(|disk| disk.state == DiskState::Ready).map(|disk| &disk.id);
     assert_eq!(usable.collect::<Vec<_>>(), [&second], "та же, что завёл прошлый вызов");
