@@ -3,9 +3,9 @@
 - Пути: `crates/ctrl/`
 - Контракты: `link-host-ctrl.proto`, `guard-guest-host-ctrl.proto`, `operator-ctrl-cli-bench.proto`
 - Связанные ADR: ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0012, ADR-0013, ADR-0014, ADR-0016,
-  ADR-0017, ADR-0019, ADR-0021, ADR-0022, ADR-0023
+  ADR-0017, ADR-0019, ADR-0021, ADR-0022, ADR-0023, ADR-0026
 - Устройство — исполнитель, журнал, тревоги, кластер, failover, поток `Link`, догадки о virtax: `ctrl-inside.md`
-- Что переживает рестарт контроллера и чем это проверено: `ctrl-restart.md`
+- Рестарт контроллера и номера эпох: `ctrl-restart.md`
 - Застрявшая машина (`running`, но не запущена): `ctrl-stuck.md`
 - Чистая копия диска, плановый переезд на неё и `LAZARUS_RELOCATE_EPOCHS` (без неё выключено): `ctrl-relocate.md`
 
@@ -91,7 +91,7 @@
 | `Machine` | `lazarus.worker` | где машина работает: у остановленной virtax этого не говорит |
 | `Machine` | `lazarus.boot_id` | загрузка, которую защищают: до первой точки сверить больше не с чем |
 | `Machine` | `lazarus.failed` | `FAILED` без `E_last`: слова тревоги; снимает новый `Protect` |
-| `Machine` | `lazarus.window` | вид открытого окна: от первого удаления точек до первого `Release` после него |
+| `Machine` | `lazarus.window`, `lazarus.window.epoch` | вид открытого окна и последняя запечатанная эпоха: от первого удаления точек до первого `Release` после него |
 | `Machine` | `lazarus.protect` | `off`, ставит человек: защита окончена |
 | `Machine` | `lazarus.term` | поколение; пишет новая защита: не меньше `StatusAnswer.term` агента |
 | новая `Machine` | `lazarus.unit` | id защиты |
@@ -109,6 +109,6 @@
 | старая `Machine` без карт | `lazarus` | `detached` |
 
 Метки `Capture` заменяют унаследованные, поэтому свои добавляются к меткам машины. Поднятая из точки машина
-получает и `lazarus.epoch`, `lazarus.boot_id` этой точки. `standby`, `window`, `failed`, `unit`, `protect` и `failover*` на точку и с точки на
+получает и `lazarus.epoch`, `lazarus.boot_id` этой точки. `standby`, `window*`, `failed`, `unit`, `protect` и `failover*` на точку и с точки на
 машину не переходят. id в `lazarus.failover.point` выдаёт метки, скопированные virtax с другой точки.
 

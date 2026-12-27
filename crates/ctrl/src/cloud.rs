@@ -29,6 +29,8 @@ pub(crate) const STANDBY: &str = "lazarus.standby";
 pub(crate) const WORKER: &str = "lazarus.worker";
 /// Вид открытого окна без гарантии: журнал умирает вместе с контроллером, а закрыть окно должен следующий.
 pub(crate) const WINDOW: &str = "lazarus.window";
+/// Последняя запечатанная эпоха при открытом окне: точек, по которым её узнал бы новый запуск, уже нет (ADR-0026).
+const WINDOW_EPOCH: &str = "lazarus.window.epoch";
 /// Машину потеряли, когда поднимать было не из чего: слова тревоги.
 pub(crate) const FAILED: &str = "lazarus.failed";
 /// До скольких байт режем значение метки: с запасом, virtax берёт 255 знаков (замер на 0.1.18 в эмуляции).
@@ -55,7 +57,7 @@ pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
 /// Метка о самой машине: на точку, а с точки на другую машину она не переходит. Иначе машина, поднятая из точки человеком,
 /// сошла бы за защищаемую.
 pub(crate) fn own(label: &str) -> bool {
-    [STANDBY, UNIT, WINDOW, FAILED, PROTECT.0].contains(&label) || label.starts_with(DECIDED)
+    [STANDBY, UNIT, WINDOW, WINDOW_EPOCH, FAILED, PROTECT.0].contains(&label) || label.starts_with(DECIDED)
 }
 
 /// Наших меток на машине под защитой нет: `vx machine update --label` заменяет все разом.
@@ -71,6 +73,15 @@ pub(crate) fn fitting(words: &str) -> &str {
 /// Окно, которое прошлый запуск открыл и не закрыл.
 pub(crate) fn window(labels: &BTreeMap<String, String>) -> Option<WindowKind> {
     labels.get(WINDOW).and_then(|kind| WindowKind::from_str_name(kind))
+}
+
+/// Последняя запечатанная эпоха, которую помнит метка окна; окна нет — 0.
+pub(crate) fn window_epoch(labels: &BTreeMap<String, String>) -> u64 {
+    labels.get(WINDOW_EPOCH).and_then(|epoch| epoch.parse().ok()).unwrap_or_default()
+}
+
+fn window_labels((kind, epoch): (WindowKind, u64)) -> [(String, String); 2] {
+    [(WINDOW, kind.as_str_name().to_owned()), (WINDOW_EPOCH, epoch.to_string())].map(|(key, value)| (key.into(), value))
 }
 
 /// Почему действие не вышло.
@@ -167,6 +178,9 @@ pub struct Everything {
     pub ports: Vec<PublicPort>,
 }
 
+/// Называет открытое сейчас окно: вид и последнюю запечатанную эпоху.
+pub type Opened<'a> = &'a (dyn Fn() -> Option<(WindowKind, u64)> + Sync);
+
 /// Всё, что контроллер просит у кластера. [`Inside`] — запасной путь до агента.
 #[tonic::async_trait]
 pub trait Cloud: Inside {
@@ -185,13 +199,14 @@ pub trait Cloud: Inside {
     /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются. `begun` — защита начата заново:
     /// её загрузка и поколение, а прошлый `FAILED` снят.
     async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure>;
-    /// Возвращает стёртые метки защиты; имеющиеся не меняет. `false` — нечего или нельзя: метки на месте, машины нет,
-    /// она отделена или на ней `lazarus.protect=off`.
-    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure>;
+    /// Возвращает стёртые метки защиты; имеющиеся не меняет. `open` спрашивают в миг записи: раньше окно
+    /// могло быть другим. `false` — нечего или нельзя: метки на месте, машины нет, она отделена или на ней
+    /// `lazarus.protect=off`.
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure>;
     /// Помечает машину потерянной без возврата; машины уже нет — успех.
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure>;
-    /// Помечает машину открытым окном этого вида; `None` — окна нет.
-    async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure>;
+    /// Помечает машину открытым окном: его вид и последняя запечатанная эпоха. `None` — окна нет.
+    async fn set_window(&self, machine: &str, window: Option<(WindowKind, u64)>) -> Result<(), Failure>;
     async fn nodes(&self) -> Result<Vec<Node>, Failure>;
     async fn pool(&self) -> Result<Pool, Failure>;
     /// Поток событий кластера; живёт, пока жив получатель, и сам переживает обрывы.
@@ -330,15 +345,16 @@ impl Cloud for Virtax {
         if marked.await? { Ok(()) } else { Err(Failure::Refused(format!("машины {machine} нет"))) }
     }
 
-    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure> {
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure> {
         let mut written = false;
         let restored = |now: &Machine, labels: &mut BTreeMap<_, _>| {
             // Запись перечитана: `off` мог появиться после той, по которой решили возвращать.
             if unprotected(Some(now)).is_some() || detached(labels) || !stripped(labels) {
                 return;
             }
-            for (key, value) in marks {
-                labels.entry((*key).to_owned()).or_insert_with(|| value.clone());
+            let marks = marks.iter().map(|(key, value)| ((*key).to_owned(), value.clone()));
+            for (key, value) in marks.chain(open().into_iter().flat_map(window_labels)) {
+                labels.entry(key).or_insert(value);
             }
             written = true;
         };
@@ -353,12 +369,12 @@ impl Cloud for Virtax {
         self.relabel(machine, failed).await.map(drop)
     }
 
-    async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure> {
-        let window = |_: &Machine, labels: &mut BTreeMap<_, _>| {
-            labels.remove(WINDOW);
-            labels.extend(kind.map(|kind| (WINDOW.to_owned(), kind.as_str_name().to_owned())));
+    async fn set_window(&self, machine: &str, window: Option<(WindowKind, u64)>) -> Result<(), Failure> {
+        let change = |_: &Machine, labels: &mut BTreeMap<_, _>| {
+            labels.retain(|key: &String, _| ![WINDOW, WINDOW_EPOCH].contains(&key.as_str()));
+            labels.extend(window.into_iter().flat_map(window_labels));
         };
-        self.relabel(machine, window).await.map(drop)
+        self.relabel(machine, change).await.map(drop)
     }
 
     async fn nodes(&self) -> Result<Vec<Node>, Failure> {

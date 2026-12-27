@@ -17,10 +17,10 @@ use tonic::{Code, Status};
 use virtax::{Phase, Point, PointState};
 
 use crate::alarms::{self, Absence, Alarms, Cause};
-use crate::cloud::{self, BOOT_ID, Failure, Mark, STANDBY, TERM, WINDOW, WORKER};
+use crate::cloud::{self, BOOT_ID, Failure, Mark, STANDBY, TERM, WORKER};
 use crate::failover::{self, Clean, End, FROM, UNIT};
 use crate::fleet::{Common, Place, lock};
-use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State};
+use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State, UNSEEN};
 use crate::past::{self, Gone, Past};
 use crate::recover::{Memo, Raised, Recovery};
 
@@ -71,7 +71,7 @@ struct Armed {
     worker: String,
     boot_id: String,
     term: u64,
-    /// Выше этого номера эпох ещё не было.
+    /// Выше этого номера начинать эпохи.
     epoch: u64,
     name: String,
     /// Сколько пакетов очередь агента потеряла до защиты.
@@ -323,7 +323,7 @@ impl Runner {
     fn inherit(&mut self, past: Past) {
         let (settings, window) = (self.common.settings.machine, past.window.and_then(kind));
         self.machine = Machine::inherit(settings, past.term, past.points, past.boot_id, window);
-        (self.term, self.worker, self.old) = (past.term, past.worker, past.old);
+        (self.term, self.worker, self.old, self.anchor) = (past.term, past.worker, past.old, past.from);
         self.resumed = true;
         self.last_changed(false);
         let (Some(midway), Some((epoch, point))) = (past.midway, self.machine.e_last()) else { return };
@@ -554,13 +554,14 @@ impl Runner {
         // Поднятая failover: id защиты у неё не свой, а из какой точки она — нужно, пока та не удалена.
         marks.extend((self.unit != self.id).then(|| (UNIT, self.unit.clone())));
         marks.extend(self.anchor.clone().map(|point| (FROM, point)));
-        let window = self.common.journal.opened(&self.unit).filter(|_| self.marked);
-        marks.extend(window.map(|kind| (WINDOW, kind.as_str_name().to_owned())));
         let (common, id) = (self.common.clone(), self.id.clone());
+        // В окне номер не меньше записанного при его открытии, а кончиться оно может и раньше, чем метки запишут.
+        let (unit, epoch) = (self.unit.clone(), self.machine.epoch());
         self.reread("метки защиты не возвращены", move || {
-            let (common, id, marks) = (common.clone(), id.clone(), marks.clone());
+            let (common, id, marks, unit) = (common.clone(), id.clone(), marks.clone(), unit.clone());
             async move {
-                if common.cloud.restore_marks(&id, &marks).await? {
+                let window = || common.journal.opened(&unit).map(|kind| (kind, epoch));
+                if common.cloud.restore_marks(&id, &marks, &window).await? {
                     tracing::warn!(machine = id, "метки защиты были стёрты: возвращены");
                 }
                 Ok(Done::Marked)
@@ -1252,7 +1253,7 @@ impl Runner {
         self.spawn(async move {
             let marking = async {
                 match (&action, closing) {
-                    (Action::Probe { .. }, _) => common.cloud.set_window(&id, opened).await,
+                    (Action::Probe { upto }, _) => common.cloud.set_window(&id, opened.map(|kind| (kind, *upto))).await,
                     (Action::Release { .. } | Action::RemovePoint(_), _) if marked && opened.is_none() => {
                         common.cloud.set_window(&id, None).await
                     }
@@ -1535,8 +1536,11 @@ async fn attempt(
             cloud.failover().end(point, marked, End::Protected).await?;
         }
     }
-    let epoch = taken(&cloud.points(id).await?, &status);
     let e_last = machine.labels.get(failover::E_LAST).and_then(|epoch| epoch.parse().ok());
+    let known = taken(&cloud.points(id).await?, &status, cloud::window_epoch(&machine.labels)).max(e_last.unwrap_or(0));
+    // Без следов прежней защиты пропускать нечего, а следующий запуск начал бы с того же номера.
+    let led = resumed || known > 0 || machine.labels.contains_key(TERM);
+    let epoch = known + if led { UNSEEN } else { 0 };
     let (boot_id, dropped, writes, name) = (status.boot_id, status.dropped, status.disk_writes, machine.name);
     Ok(Done::Prepared(Ok(Armed { worker, boot_id, term, epoch, name, dropped, e_last, writes })))
 }
@@ -1569,8 +1573,9 @@ fn reserved(range: &str, address: &str) -> bool {
     parsed().unwrap_or(false)
 }
 
-/// Последний занятый номер эпохи: её уже запечатал агент или для неё снимали точку (ADR-0016).
-pub(crate) fn taken(points: &[Point], status: &StatusAnswer) -> u64 {
+/// Последний известный номер эпохи (ADR-0026): для неё есть точка, её запечатал агент или это `noted` — из метки окна, а у
+/// поднятой машины `E_last`.
+pub(crate) fn taken(points: &[Point], status: &StatusAnswer, noted: u64) -> u64 {
     let marks = points.iter().filter_map(|point| Mark::read(&point.labels));
-    marks.map(|mark| mark.epoch).max().unwrap_or_default().max(status.sealed)
+    marks.map(|mark| mark.epoch).fold(status.sealed.max(noted), u64::max)
 }

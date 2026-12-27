@@ -123,12 +123,14 @@ async fn labels_set_at_once_do_not_erase_each_other() {
     let machine = machine(&client).await;
     for n in 0..20 {
         let standby = format!("worker-{n}");
-        let window = [None, Some(WindowKind::Full)][n % 2];
+        let window = [None, Some((WindowKind::Full, 7))][n % 2];
         let (first, second) =
             tokio::join!(cloud.set_standby(&machine, &standby, None), cloud.set_window(&machine, window));
         first.and(second).expect("метки");
         let labels = read(&client, &machine).await.labels;
-        assert_eq!((&labels["lazarus.standby"], labels.contains_key("lazarus.window")), (&standby, n % 2 == 1));
+        assert_eq!(&labels["lazarus.standby"], &standby);
+        let window = ["lazarus.window", "lazarus.window.epoch"].map(|key| labels.get(key).map(String::as_str));
+        assert_eq!(window, [[None; 2], [Some("WINDOW_KIND_FULL"), Some("7")]][n % 2]);
     }
 }
 

@@ -27,6 +27,8 @@ pub(crate) struct Past {
     /// Загрузка, которую защищали: без точек больше не с чем сверить, та ли машина.
     pub(crate) boot_id: Option<String>,
     pub(crate) window: Option<WindowKind>,
+    /// Точка, из которой подняли эту машину.
+    pub(crate) from: Option<String>,
     /// Что удалить, когда новая базовая точка выпущена: от старых машин к новым.
     pub(crate) old: Vec<Gone>,
     pub(crate) midway: Option<Midway>,
@@ -147,10 +149,11 @@ impl Seen<'_> {
         let (labels, shape) = old.map_or((&point.labels, &point.shape), |old| (&old.labels, &old.shape));
         let worker = labels.get(WORKER).unwrap_or(&decision.standby).clone();
         let standby = if decision.to == worker { &decision.standby } else { &decision.to }.clone();
-        // `E_last` выбирают один раз (ADR-0006): это точка с решением, а не другая готовая той же эпохи.
-        let mut points = self.ready(&of);
-        points.retain(|left| left.epoch < mark.epoch);
-        points.push(left(point, &mark));
+        // `E_last` выбирают один раз (ADR-0006): это точка с решением. Её саму могли снять после перезагрузки, поэтому
+        // вторую готовую той же эпохи помним: отступают сначала к ней (ADR-0026).
+        let (decided, mut points) = (left(point, &mark), self.ready(&of));
+        points.retain(|left| left.epoch <= mark.epoch && left.point != decided.point);
+        points.push(decided);
         let ports = self.all.ports.iter().filter_map(|port| {
             let (net, number) = decision.ports.get(port.id.as_ref())?;
             let mut port = port.clone();
@@ -167,6 +170,7 @@ impl Seen<'_> {
             points,
             boot_id: None,
             window: decision.window,
+            from: None,
             old: self.old(&decision.unit, term),
             failed: None,
             midway: Some(Midway {
@@ -192,6 +196,7 @@ impl Seen<'_> {
             points: vec![left(point, &Mark::read(&point.labels)?)],
             boot_id: None,
             window: decision.window,
+            from: None,
             old: self.old(&decision.unit, decision.term),
             midway: None,
             failed: Some(words.to_owned()),
@@ -209,13 +214,13 @@ impl Seen<'_> {
         if let Some((point, _)) = from.filter(|_| window.is_none() && !points.is_empty()) {
             points.splice(0..0, Mark::read(&point.labels).map(|mark| left(point, &mark)));
         }
-        let (boot_id, failed) = (labels.get(BOOT_ID).cloned(), labels.get(FAILED).cloned());
+        let (boot_id, failed, midway) = (labels.get(BOOT_ID).cloned(), labels.get(FAILED).cloned(), None);
         // Точки прежней защиты этой машины, брошенной без `E_last`: готовыми они могли стать и потом, а память в них не та.
         let earlier = |left: &&Left| failed.is_some() || boot_id.as_ref().is_some_and(|known| left.boot_id != *known);
         points.drain(..points.iter().take_while(earlier).count());
         let worker = labels.get(WORKER).unwrap_or(&standby).clone();
-        let (name, old) = (machine.name.clone(), self.old(&unit, term));
-        Past { unit, machine: id, name, worker, standby, term, points, boot_id, window, old, midway: None, failed }
+        let (name, from, old) = (machine.name.clone(), labels.get(FROM).cloned(), self.old(&unit, term));
+        Past { unit, machine: id, name, worker, standby, term, points, boot_id, window, from, old, midway, failed }
     }
 
     /// Удалённые и отделённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий.
