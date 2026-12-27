@@ -16,7 +16,7 @@ use crate::cloud::{Cloud, CloudEvent, Failure, Node, Pool};
 use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
-use crate::past::{self, Past};
+use crate::past::{self, Gone, Past};
 use crate::unit::{self, Input, Reply, within};
 
 /// Сроки исполнителя. Значения по умолчанию — догадки, не замеры.
@@ -84,6 +84,8 @@ pub(crate) struct Common {
     pub(crate) pool: Mutex<Pool>,
     /// Отделили ещё одну старую машину.
     pub(crate) detached: Notify,
+    /// Сюда — старые машины законченных защит: чего кластер не дал удалить сразу, доделают без исполнителя.
+    pub(crate) left: mpsc::UnboundedSender<Vec<Gone>>,
 }
 
 impl Common {
@@ -151,7 +153,8 @@ impl Fleet {
         settings: Settings,
     ) -> Self {
         let (journal, nodes, silent, pool, detached) = Default::default();
-        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent, pool, detached });
+        let (left, leaving) = mpsc::unbounded_channel();
+        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent, pool, detached, left });
         let units = Units::default();
         let stale = Arc::new(Notify::new());
         let mut routing = JoinSet::new();
@@ -159,6 +162,7 @@ impl Fleet {
         routing.spawn(route_cloud(common.clone(), common.cloud.events(), units.clone(), stale.clone()));
         routing.spawn(follow_nodes(common.clone(), units.clone(), stale, table));
         routing.spawn(follow_pool(common.clone(), units.clone()));
+        routing.spawn(clean_up(common.clone(), leaving));
         let early: Early = Arc::new(Mutex::new(Some(Vec::new())));
         routing.spawn(restore(common.clone(), units.clone(), early.clone()));
         Self { common, units, early, _routing: routing }
@@ -201,10 +205,7 @@ fn protect(common: &Arc<Common>, units: &Units, machine: &str, standby: String, 
         // Исполнитель, не успевший прочитать, уронит `reply`: спросивший это увидит.
         let _ = unit.inbox.send(Input::Protect { standby, reply });
     } else {
-        // Окно, в котором машину потеряли, закроет только та же защита. На пустой id журнал отдал бы всех.
-        let known = common.journal.units(machine).into_iter().find(|_| !machine.is_empty());
-        let (unit, machine) = known.map_or((machine.to_owned(), machine.to_owned()), |u| (u.unit, u.machine));
-        begin(common, &mut units, unit, machine, (standby, Some(reply)), None);
+        begin(common, &mut units, machine.to_owned(), machine.to_owned(), (standby, Some(reply)), None);
     }
 }
 
@@ -245,10 +246,6 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
     let stray = past::stray_copies(&all, copied);
     for past in pasts {
         common.journal.expect(&past);
-        // Из FAILED выводит только новый Protect (SPEC §3.5).
-        if past.failed.is_some() {
-            continue;
-        }
         let (id, machine, standby) = (past.unit.clone(), past.machine.clone(), past.standby.clone());
         begin(&common, &mut lock(&units), id, machine, (standby, None), Some(past));
     }
@@ -260,8 +257,22 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
             unit::drop_clean(&common, unit).await;
         }
     };
+    let discarded = async {
+        unit::conclude(&common, &ended).await;
+        unit::discard(&common, &ended).await;
+    };
     // Не раньше: диски отделённой машины нужны failover, который прошлый запуск не довёл.
-    tokio::join!(unit::discard(&common, &ended), copies, bury(&common, &units));
+    tokio::join!(discarded, copies, bury(&common, &units));
+}
+
+/// Доделывает уборку законченных защит, каждую отдельно. Не кончается.
+async fn clean_up(common: Arc<Common>, mut leaving: mpsc::UnboundedReceiver<Vec<Gone>>) {
+    let mut jobs = JoinSet::new();
+    while let Some(gone) = leaving.recv().await {
+        let common = common.clone();
+        jobs.spawn(async move { unit::discard(&common, &gone).await });
+        while jobs.try_join_next().is_some() {}
+    }
 }
 
 /// Удаляет отделённые машины вместе с дисками, как только virtax даст, и говорит защитам, какие ещё остались (ADR-0022).
