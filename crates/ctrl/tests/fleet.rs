@@ -4967,7 +4967,10 @@ impl Restarted {
                 return true;
             }
             let moved = self.epochs() || unit.machine != self.unit && self.rig.cloud.doomed.lock().unwrap().is_none();
-            unit.state() == State::Protected && moved && self.leftovers(&unit.machine).await.is_empty()
+            // Беда бывает и на последнем пакете: о смерти машины контроллер узнает позже, чем спросят здесь.
+            let alive = Some(Reach::Machine(unit.machine.clone()));
+            let alive = !matches!(self.how, Killed::Moved(_)) || self.rig.fake.reach(&self.port) == alive;
+            unit.state() == State::Protected && moved && alive && self.leftovers(&unit.machine).await.is_empty()
         })
         .await
     }
