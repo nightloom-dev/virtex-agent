@@ -146,6 +146,8 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
     ctrl.status(&machine).await?;
     let mut seen = None;
     let mut lost = String::new();
+    // Ответа на `Protect` не было ни разу — вызов мог и не дойти, и обещать продолжение нельзя.
+    let mut rest = format!("whether the protection began is unknown, see lazarus status {machine}");
     let protected = async {
         let asked = ProtectRequest { machine: machine.clone(), standby };
         let answer = loop {
@@ -157,6 +159,7 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
             tokio::time::sleep(POLL).await;
         };
         lost.clear();
+        rest = "the controller carries on by itself".into();
         let id = answer.unit.map_or(machine, |unit| unit.unit);
         // Запуск контроллера, в ответе которого машина была.
         let mut listed_by = None;
@@ -194,10 +197,7 @@ async fn protect(ctrl: &Ctrl, machine: String, standby: String, limit: Duration)
         Ok(done) => done,
         Err(_) => {
             let state = seen.map_or("unknown", |state| json::state_name(state as i32));
-            bail!(
-                "not PROTECTED within {} s (state: {state}{lost}); the controller carries on by itself",
-                limit.as_secs()
-            )
+            bail!("not PROTECTED within {} s (state: {state}{lost}); {rest}", limit.as_secs())
         }
     }
 }
