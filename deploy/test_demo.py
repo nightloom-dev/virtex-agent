@@ -183,7 +183,7 @@ class Demo(Show):
             stand.shut = True
 
         for want, odd in [
-            ("не подключились", {"on": {"protect": refuse}}),
+            ("could not connect", {"on": {"protect": refuse}}),
             ("the machine was lost in a full compaction window", {"failed": {1: "FULL"}}),
             ("protection FAILED", {"failed": {1: None}}),
         ]:

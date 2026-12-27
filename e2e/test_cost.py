@@ -485,7 +485,7 @@ class Scripts(stands.Play):
         cut = {"ss -tinH": lambda stand: stand.epochs() > 100 and stand.disconnect()}
         _, out = self.red("ac-13.sh", "НАРУШЕНИЕ: нагрузка шла 0.", on=cut)
         self.assertIn("error: load redis-1 ended too early", out)
-        self.red("ac-13.sh", "load redis-1: lazarus-bench: не подключились", beside=(), shut=True)
+        self.red("ac-13.sh", "load redis-1: lazarus-bench: could not connect", beside=(), shut=True)
 
     def test_no_report(self):
         for script in ("ac-13.sh", "ac-14.sh"):

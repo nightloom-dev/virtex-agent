@@ -238,7 +238,7 @@ class Stand:
                     self.wrong.append(f"tcpdump ловит не с отрезанного воркера: {line}")
                 call.say("2", "listening on any")
             elif self.shut or args[0] == "ssh" and not self.shell():
-                call.say("2", "lazarus-bench: не подключились: timed out")
+                call.say("2", "lazarus-bench: could not connect: timed out")
                 return 2
             else:
                 self.record(args)
@@ -670,7 +670,7 @@ class Scripts(Play):
     def test_load_that_did_not_connect_ends_the_run(self):
         stand = Stand(shut=True)
         code, out = self.play("ac-2.sh", stand)
-        self.assertEqual((code, "не подключились: timed out. The public port" in out), (1, True), out)
+        self.assertEqual((code, "could not connect: timed out. The public port" in out), (1, True), out)
         self.assertEqual(stand.back, 0, "агента уже незачем трогать")
 
     def test_load_that_died_before_its_first_write(self):
@@ -679,7 +679,7 @@ class Scripts(Play):
             load_start ssh && loads_written"""
         (self.home / "e2e/try.sh").write_text(script, encoding="utf-8")
         for why, stand in [
-            ("load ssh-1: lazarus-bench: не подключились: timed out", Stand(shut=True)),
+            ("load ssh-1: lazarus-bench: could not connect: timed out", Stand(shut=True)),
             ("load ssh-1 ended before its first write", Stand(unwritten="ssh", on={"": Stand.disconnect})),  # первой же паузой
         ]:
             with self.subTest(why):
@@ -694,7 +694,7 @@ class Scripts(Play):
             load_alive"""
         (self.home / "e2e/try.sh").write_text(script, encoding="utf-8")
         code, out = self.play("try.sh", Stand(shut=True))
-        self.assertEqual((code, "load ssh-1 ended too early: lazarus-bench: не подключились" in out), (1, True), out)
+        self.assertEqual((code, "load ssh-1 ended too early: lazarus-bench: could not connect" in out), (1, True), out)
 
     def test_more_epochs_asked_inside_a_window(self):
         """Номер эпохи в открытом окне отступает к базовой: считай мы по нему, хватило бы конца окна."""
