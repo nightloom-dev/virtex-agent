@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use contracts::lazarus::WindowKind;
 use virtax::{
-    Bytes, Conflict, Device, DiskId, DiskState, Doing, Egress, Error, Machine, Net, Phase, Point, PublicPort, Size,
-    Target,
+    Bytes, Conflict, Device, Disk, DiskId, DiskState, Doing, Egress, Error, Machine, Net, Phase, Point, PublicPort,
+    Size, Target,
 };
 
-use crate::cloud::{Failure, TERM, Virtax, fitting, found, own};
+use crate::cloud::{BOOT_ID, Failure, TERM, Virtax, fitting, found, own};
 
 /// Эпоха `E_last` на машине, поднятой из её точки.
 const E_LAST: &str = "lazarus.e_last";
@@ -19,7 +19,7 @@ const E_LAST: &str = "lazarus.e_last";
 pub(crate) const DECIDED: &str = "lazarus.failover";
 /// Из какой точки сделаны копия диска и новая машина: `term` у разных защищаемых машин совпадает.
 pub(crate) const FROM: &str = "lazarus.point";
-/// Номер блока точки у копии его диска.
+/// Номер блока точки у копии его диска; у чистой копии — имя блока.
 const BLOCK: &str = "lazarus.block";
 /// Id защиты на поднятой машине: у неё самой id уже другой.
 pub const UNIT: &str = "lazarus.unit";
@@ -27,6 +27,10 @@ pub const UNIT: &str = "lazarus.unit";
 const PARKING: (&str, &str) = ("lazarus", "parking");
 /// Метка старой машины без карт, которую осталось удалить (ADR-0022).
 const DETACHED: (&str, &str) = ("lazarus", "detached");
+/// Метка чистой копии диска (ADR-0023).
+const CLEAN: (&str, &str) = ("lazarus", "clean");
+/// Счёт записей на диск, при котором снята чистая копия.
+const WRITES: &str = "lazarus.writes";
 /// Имя машин-стоянок и их сети.
 const PARKING_NAME: &str = "lazarus-parking";
 
@@ -39,6 +43,35 @@ pub fn decided(labels: &BTreeMap<String, String>) -> Option<u64> {
 pub(crate) fn detached(labels: &BTreeMap<String, String>) -> bool {
     let (key, value) = DETACHED;
     labels.get(key).is_some_and(|mark| mark == value)
+}
+
+/// Чистая копия дисков машины: чья она и что на ней (ADR-0023).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clean {
+    /// Id защиты.
+    pub unit: String,
+    /// Счёт записей живёт с памятью машины: у другой загрузки то же число — другое содержимое.
+    pub boot_id: String,
+    pub writes: u64,
+}
+
+impl Clean {
+    /// Id защиты, чья это чистая копия.
+    pub(crate) fn of(disk: &Disk) -> Option<&String> {
+        let (key, value) = CLEAN;
+        disk.labels.get(UNIT).filter(|_| disk.labels.get(key).is_some_and(|mark| mark == value))
+    }
+
+    fn labels(&self) -> [(&'static str, String); 4] {
+        let (key, value) = CLEAN;
+        let writes = self.writes.to_string();
+        [(key, value.to_owned()), (UNIT, self.unit.clone()), (BOOT_ID, self.boot_id.clone()), (WRITES, writes)]
+    }
+
+    fn matches(&self, disk: &Disk) -> bool {
+        let same = |(key, value): &(&str, String)| disk.labels.get(*key) == Some(value);
+        !matches!(disk.state, DiskState::Failed { .. }) && self.labels().iter().all(same)
+    }
 }
 
 /// Чем кончился failover, если не своей базовой точкой.
@@ -143,6 +176,10 @@ pub trait Failover: Send + Sync {
         term: u64,
         old: &BTreeMap<String, DiskId>,
     ) -> Result<BTreeMap<String, DiskId>, Failure>;
+    /// Чистая копия каждого диска точки: уже сделанная или новая.
+    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(), Failure>;
+    /// Удаляет чистые копии этой защиты, кроме `but`.
+    async fn drop_clean(&self, unit: &str, but: Option<&Clean>) -> Result<(), Failure>;
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
     /// выходом. Ответ не значит, что она работает.
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure>;
@@ -267,6 +304,33 @@ impl Failover for Virtax {
             copies.insert(held.name.clone(), copy);
         }
         Ok(copies)
+    }
+
+    async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(), Failure> {
+        let kept = self.client.point(point).get().await?;
+        let made = self.clean(&clean.unit).await?;
+        for held in kept.disks {
+            let known = made.iter().find(|disk| clean.matches(disk) && disk.labels.get(BLOCK) == Some(&held.name));
+            let copy = match known {
+                Some(disk) => disk.id.clone(),
+                None => {
+                    let labels = clean.labels().into_iter().chain([(BLOCK, held.name)]);
+                    let copy = self.client.disk(&held.disk).copy();
+                    labels.fold(copy, |copy, (key, value)| copy.label(key, value)).await?.id
+                }
+            };
+            self.usable(&copy).await?;
+        }
+        Ok(())
+    }
+
+    async fn drop_clean(&self, unit: &str, but: Option<&Clean>) -> Result<(), Failure> {
+        for disk in self.clean(unit).await? {
+            if !but.is_some_and(|clean| clean.matches(&disk)) {
+                self.remove_disk(disk.id.as_ref()).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure> {
@@ -399,6 +463,12 @@ impl Virtax {
         let update = self.client.point(&now.id).update();
         labels.into_iter().fold(update, |update, (key, value)| update.label(key, value)).await?;
         Ok(())
+    }
+
+    /// Чистые копии дисков этой защиты.
+    async fn clean(&self, unit: &str) -> Result<Vec<Disk>, Failure> {
+        let (key, value) = CLEAN;
+        Ok(self.client.disks().list().label(key, value).label(UNIT, unit).await?)
     }
 
     /// Ждёт, пока диск станет готов.

@@ -30,6 +30,8 @@ pub struct Settings {
     pub ready: Duration,
     /// Столько новых машин подряд потеряно до их базовой точки — и следующую не поднимаем (ADR-0006).
     pub attempts: u32,
+    /// Через сколько эпох машине пора на диск с короткой цепочкой (ADR-0023). 0 — выключено: чистых копий нет.
+    pub relocate: u64,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             merge: Duration::from_secs(2),
             ready: Duration::from_secs(10),
             attempts: 5,
+            relocate: 0,
         }
     }
 }
@@ -147,6 +150,16 @@ pub enum Action {
         keep: Option<PointId>,
         upto: u64,
     },
+    /// Назвать счёт записей на диск ещё раз: изредка он на миг меньше настоящего, и одному ответу верить нельзя.
+    Recount {
+        point: PointId,
+        writes: u64,
+    },
+    /// Чистая копия дисков этой точки вместо прежних (ADR-0023); `writes` — счёт записей, при котором они сняты.
+    Copy {
+        point: PointId,
+        writes: u64,
+    },
     /// Решение о failover на точке `E_last`, старая машина остановлена, порты на стоянке, машина удалена (ADR-0017).
     Fence {
         term: u64,
@@ -195,9 +208,11 @@ pub enum Event {
         epoch: u64,
         point: PointId,
     },
+    /// `writes` здесь и дальше — счёт записей на диск; `None` — агент его не знает.
     Status {
         epoch: u64,
         boot_id: String,
+        writes: Option<u64>,
     },
     Released {
         epoch: u64,
@@ -215,10 +230,21 @@ pub enum Event {
     Probed {
         upto: u64,
         boot_id: String,
+        writes: Option<u64>,
     },
     /// [`Action::Compact`] выполнено.
     Compacted {
         epoch: u64,
+    },
+    /// Агент ответил на [`Action::Recount`].
+    Recounted {
+        point: PointId,
+        boot_id: String,
+        writes: Option<u64>,
+    },
+    /// [`Action::Copy`] выполнено.
+    Copied {
+        point: PointId,
     },
     /// Отказ или тайм-аут вызова.
     Failed(Action),
@@ -305,6 +331,10 @@ pub struct Machine {
     failed_points: Vec<PointId>,
     removals: Vec<PointId>,
     remove_at: Option<Duration>,
+    /// Счёт записей на диск до снимка базовой точки: его назвала машина в открытом окне.
+    writes: Option<u64>,
+    /// Вызов ради чистой копии, который сейчас идёт: `Recount` или `Copy`. Не вышел — копию сделает следующее окно.
+    copying: Option<Action>,
 }
 
 impl Machine {
@@ -338,6 +368,8 @@ impl Machine {
             failed_points: Vec::new(),
             removals: Vec::new(),
             remove_at: None,
+            writes: None,
+            copying: None,
         }
     }
 
@@ -559,7 +591,7 @@ impl Machine {
                     return vec![Action::RemovePoint(point)];
                 }
             }
-            Event::Status { epoch, boot_id } => {
+            Event::Status { epoch, boot_id, writes } => {
                 if let Some(lost) = self.rebooted(&boot_id) {
                     return lost;
                 }
@@ -567,7 +599,7 @@ impl Machine {
                     && *e == epoch
                 {
                     let point = point.clone();
-                    return self.confirm(epoch, point);
+                    return self.confirm(epoch, point, writes);
                 }
             }
             Event::Released { epoch } | Event::ReleaseRefused { epoch } => {
@@ -597,13 +629,34 @@ impl Machine {
                     (*until, *late) = (now.checked_add(self.settings.ready), false);
                 }
             }
-            Event::Probed { upto, boot_id } => {
+            Event::Probed { upto, boot_id, writes } => {
                 if let Some(lost) = self.rebooted(&boot_id) {
                     return lost;
                 }
                 if matches!(self.step, Step::Probe { upto: asked } if asked == upto) && self.silent.is_none() {
+                    // Базовую точку ещё копируют, а окно её удалит: спросим снова.
+                    if self.copying.is_some() {
+                        self.retry_at = Some(now + self.settings.retry);
+                        return Vec::new();
+                    }
+                    self.writes = writes;
                     return self.compact();
                 }
+            }
+            Event::Recounted { point, boot_id, writes: counted } => {
+                if let Some(lost) = self.rebooted(&boot_id) {
+                    return lost;
+                }
+                if let Some(Action::Recount { point: asked, writes }) = &self.copying
+                    && *asked == point
+                {
+                    let same = counted == Some(*writes);
+                    self.copying = same.then_some(Action::Copy { point, writes: *writes });
+                    return self.copying.clone().into_iter().collect();
+                }
+            }
+            Event::Copied { point } => {
+                self.copying.take_if(|now| matches!(now, Action::Copy { point: copied, .. } if *copied == point));
             }
             Event::Compacted { epoch } => {
                 if matches!(self.step, Step::Compact { upto } if upto == epoch) {
@@ -616,6 +669,7 @@ impl Machine {
                 }
                 self.remove_at.get_or_insert(now + self.settings.retry);
             }
+            Event::Failed(action) if self.copying.as_ref() == Some(&action) => self.copying = None,
             Event::Failed(action) => {
                 if self.call() == Some(action) {
                     self.retry_at = Some(now + self.settings.retry);
@@ -713,13 +767,18 @@ impl Machine {
         self.term += 1;
         // Молчал воркер старой машины. Окно остаётся открытым, пока не поднята новая.
         (self.silent, self.chain, self.stuck) = (None, 0, 0);
+        (self.writes, self.copying) = (None, None);
         self.go(Step::Fence)
     }
 
     /// Точка этой эпохи готова, и машина та же: она E_last. Первая без базовой — базовая, в окне она закрывает его.
-    fn confirm(&mut self, epoch: u64, point: PointId) -> Vec<Action> {
+    /// `counted` — счёт записей на диск после снимка.
+    fn confirm(&mut self, epoch: u64, point: PointId, counted: Option<u64>) -> Vec<Action> {
         self.depth = self.depth.saturating_add(1);
         (self.stuck, self.lost, self.raised) = (0, 0, false);
+        // До снимка и после него счёт один: что на дисках точки, известно точно (ADR-0023).
+        let known = self.writes.take().filter(|writes| self.settings.relocate > 0 && counted == Some(*writes));
+        let recount = known.map(|writes| Action::Recount { point: point.clone(), writes });
         let kept = Kept { epoch, point, depth: self.depth };
         let closing = self.compaction.take();
         if std::mem::take(&mut self.inherited) && closing.is_none() {
@@ -739,6 +798,10 @@ impl Machine {
         }
         let previous = self.last.replace(kept).map(|old| old.point);
         actions.extend(self.go(Step::Release { epoch, previous }));
+        if let Some(recount) = recount {
+            self.copying = Some(recount.clone());
+            actions.push(recount);
+        }
         actions
     }
 

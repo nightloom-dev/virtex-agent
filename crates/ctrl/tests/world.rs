@@ -3,7 +3,8 @@
 //! становится снимком `E_last`, а старые вызовы ещё в пути. Проверяется обещание целиком: всё, что вышло наружу, есть в
 //! `E_last` той же загрузки, `Release` прошлого поколения не выдаётся, а когда сбои кончились, автомат ничего не держит.
 //! Поколения короткие, чтобы окна компактификации случались часто. В окне нет `Release`, а гарантии нет только с удаления
-//! точек: оно начинается, когда машина ответила уже в этом окне.
+//! точек: оно начинается, когда машина ответила уже в этом окне. Чистая копия диска (ADR-0023) — того содержимого, что
+//! обещает её счёт записей, даже если агент изредка называет на одну меньше.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -39,6 +40,9 @@ struct Memory {
     sealed: Option<(u64, u64)>,
     /// Выпущено и потеряно вместе с упавшим агентом.
     gone: u64,
+    /// Записей на диск с загрузки и что на нём теперь: у каждой записи содержимое своё.
+    writes: u64,
+    content: u64,
 }
 
 /// То, что ещё в пути; доставляется в случайном порядке.
@@ -77,6 +81,10 @@ struct Seen {
     layers: u32,
     /// Точек, которые не станут ни готовыми, ни проваленными: машина перезагрузилась до снимка.
     never: u32,
+    /// Чистые копии; сколько раз машина потом стояла на том же счёте записей и сколько ответов со счётом были неверны.
+    copies: u32,
+    fits: u32,
+    short: u32,
 }
 
 struct World {
@@ -105,6 +113,10 @@ struct World {
     /// Точки окна удаляются: обещания нет до его конца или до подъёма из базовой.
     emptied: bool,
     points: Vec<Point>,
+    /// Содержимое диска: номера не повторяются.
+    contents: u64,
+    /// Чистая копия: загрузка, счёт записей и содержимое.
+    clean: Option<(u32, u64, u64)>,
 }
 
 impl World {
@@ -121,6 +133,7 @@ impl World {
                     idle_from: 2,
                     merge: Duration::from_millis(10),
                     ready: Duration::from_millis(200),
+                    relocate: 1,
                     ..Settings::default()
                 },
                 7,
@@ -131,7 +144,7 @@ impl World {
             silent: false,
             dead: false,
             removed: false,
-            memory: Memory { boot: 1, run: 1, term: 0, sealed: None, gone: 0 },
+            memory: Memory { boot: 1, run: 1, term: 0, sealed: None, gone: 0, writes: 0, content: 0 },
             packets: 0,
             boots: 1,
             runs: 1,
@@ -140,6 +153,8 @@ impl World {
             answered: HashSet::new(),
             emptied: false,
             points: Vec::new(),
+            contents: 0,
+            clean: None,
         }
     }
 
@@ -172,7 +187,18 @@ impl World {
     fn reboot(&mut self) {
         (self.boots, self.packets) = (self.boots + 1, 0);
         self.restart_agent();
-        (self.memory.boot, self.memory.gone) = (self.boots, 0);
+        (self.memory.boot, self.memory.gone, self.memory.writes) = (self.boots, 0, 0);
+    }
+    fn write(&mut self) {
+        self.contents += 1;
+        (self.memory.writes, self.memory.content) = (self.memory.writes + 1, self.contents);
+    }
+    /// Счёт записей со слов агента. Два неверных ответа о базовой точке подряд — вне обещания: ошибается либо `Status`,
+    /// либо `Recount`, смотря по эпохе.
+    fn counted(&mut self, may_err: bool, seen: &mut Seen) -> Option<u64> {
+        let short = may_err && self.memory.writes > 0 && self.chance(20);
+        seen.short += u32::from(short);
+        Some(self.memory.writes - u64::from(short))
     }
 
     /// Событие — автомату, его действия — в путь: часть вызовов не уложится в тайм-аут, но исполнится потом.
@@ -211,6 +237,12 @@ impl World {
             self.emptied = true;
         }
         self.check();
+        if let Some((boot, writes, content)) = self.clean
+            && (self.memory.boot, self.memory.writes) == (boot, writes)
+        {
+            seen.fits += 1;
+            assert_eq!(self.memory.content, content, "на чистой копии не то, что на диске при том же счёте");
+        }
         let term = self.machine.term();
         for action in actions {
             if let Action::RemovePoint(point) = &action {
@@ -299,6 +331,17 @@ impl World {
             assert!(self.points.iter().all(|p| Some(&p.id) != last || p.state != Kept::Removed), "удалили E_last");
             return (!past).then_some(Event::Compacted { epoch: *upto });
         }
+        if let Action::Copy { point, writes } = &action {
+            // Исполняется и опоздавшая; точки уже нет — копировать нечего.
+            let kept = self.points.iter().find(|p| p.id == *point && p.state == Kept::Ready);
+            let event = kept.map_or(Event::Failed(action.clone()), |kept| {
+                assert_eq!(kept.memory.writes, *writes, "счёт не тот, при котором снята точка");
+                seen.copies += 1;
+                self.clean = Some((kept.memory.boot, *writes, kept.memory.content));
+                Event::Copied { point: point.clone() }
+            });
+            return (!past).then_some(event);
+        }
         if past || to_agent && (self.dead || self.removed) {
             return None;
         }
@@ -339,11 +382,19 @@ impl World {
                 }
                 Event::Captured { epoch, point: self.points[at].id.clone() }
             }
-            Action::Status { .. } | Action::Probe { .. } if self.dead || self.removed => return None,
-            Action::Status { epoch } => Event::Status { epoch, boot_id },
+            Action::Status { .. } | Action::Probe { .. } | Action::Recount { .. } if self.dead || self.removed => {
+                return None;
+            }
+            Action::Status { epoch } => {
+                Event::Status { epoch, boot_id, writes: self.counted(epoch.is_multiple_of(2), seen) }
+            }
+            Action::Recount { point, .. } => {
+                let epoch = self.points.iter().find(|p| p.id == point).expect("базовая точка есть").epoch;
+                Event::Recounted { point, boot_id, writes: self.counted(!epoch.is_multiple_of(2), seen) }
+            }
             Action::Probe { upto } => {
                 self.answered.insert(self.memory.boot);
-                Event::Probed { upto, boot_id }
+                Event::Probed { upto, boot_id, writes: self.counted(true, seen) }
             }
             Action::Explain { point } => {
                 // Исполнитель спрашивает и агента: другой `boot_id` — всё равно что `Dirty`.
@@ -419,7 +470,7 @@ impl World {
                 }
                 Event::Restored { boot_id: self.boot_id() }
             }
-            Action::RemovePoint(_) | Action::Compact { .. } => unreachable!("разобраны выше"),
+            Action::RemovePoint(_) | Action::Compact { .. } | Action::Copy { .. } => unreachable!("разобраны выше"),
         })
     }
 
@@ -452,6 +503,7 @@ impl World {
                 self.dead = true;
                 self.send(Event::NodeDead);
             }
+            1720..1760 if !self.dead && !self.removed => self.write(),
             1701..1704 => {
                 // Второй воркер во время failover мир не роняет: автомату это ничего не говорит.
                 self.dead |= !self.failing();
@@ -537,4 +589,5 @@ fn released_output_is_always_in_the_last_point() {
     assert!(restored > 500 && again > 10 && promoted > 100, "failover не испытан: {seen:?}");
     assert!(seen.given_up > 0, "предел попыток не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
+    assert!(seen.copies > 1000 && seen.fits > 1000 && seen.short > 1000, "чистые копии не испытаны: {seen:?}");
 }

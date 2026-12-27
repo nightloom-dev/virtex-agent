@@ -1,6 +1,7 @@
 //! `lazarus-ctrl` без аргументов, всё из окружения (docs/modules/deploy.md): `Link` и `Operator` на порту 7600 под TLS.
 //! Всё, чего не хватает, названо до открытия порта; значения секретов в вывод не попадают.
-//! Необязательные `LAZARUS_WINDOW_MS` и `LAZARUS_MERGE_MS` — окно коалесцинга и выдержка на слияние.
+//! Необязательные `LAZARUS_WINDOW_MS` и `LAZARUS_MERGE_MS` — окно коалесцинга и выдержка на слияние,
+//! `LAZARUS_RELOCATE_EPOCHS` — через сколько эпох машине пора на короткий диск (ADR-0023), 0 — выключено.
 
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -29,21 +30,23 @@ fn required(name: &str) -> anyhow::Result<String> {
     value.with_context(|| format!("нет переменной {name}"))
 }
 
-/// Настройки по умолчанию с окнами из окружения; пустая переменная — как не заданная.
+/// Настройки по умолчанию с тем, что задано в окружении; пустая переменная — как не заданная.
 fn settings(variable: impl Fn(&str) -> Option<OsString>) -> anyhow::Result<Settings> {
     // Значение в отказ не попадает: в переменную по ошибке мог попасть секрет.
-    let millis = |name: &str, range: RangeInclusive<u64>, default: Duration| {
-        let Some(value) = variable(name).filter(|value| !value.is_empty()) else { return Ok(default) };
+    let number = |name: &str, range: RangeInclusive<u64>, of: &str| {
+        let Some(value) = variable(name).filter(|value| !value.is_empty()) else { return Ok(None) };
         let number = value.to_str().and_then(|value| value.parse().ok()).filter(|number| range.contains(number));
         let (from, to) = (range.start(), range.end());
-        number
-            .map(Duration::from_millis)
-            .with_context(|| format!("{name}: нужно целое число миллисекунд от {from} до {to}"))
+        number.map(Some).with_context(|| format!("{name}: нужно целое число {of} от {from} до {to}"))
+    };
+    let millis = |name: &str, range: RangeInclusive<u64>, default: Duration| {
+        anyhow::Ok(number(name, range, "миллисекунд")?.map_or(default, Duration::from_millis))
     };
     let mut settings = Settings::default();
     let machine = &mut settings.machine;
     machine.window = millis("LAZARUS_WINDOW_MS", 1..=1000, machine.window)?;
     machine.merge = millis("LAZARUS_MERGE_MS", 0..=10_000, machine.merge)?;
+    machine.relocate = number("LAZARUS_RELOCATE_EPOCHS", 0..=1_000_000, "эпох")?.unwrap_or(machine.relocate);
     Ok(settings)
 }
 
@@ -84,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
     let operator = Operator::new(operator, fleet).service();
     let serving = server.add_service(link.service()).add_service(operator).serve_with_incoming(incoming);
     let (window, merge) = (settings.machine.window.as_millis(), settings.machine.merge.as_millis());
-    tracing::info!("действуют LAZARUS_WINDOW_MS={window} LAZARUS_MERGE_MS={merge}");
+    let relocate = settings.machine.relocate;
+    tracing::info!("действуют LAZARUS_WINDOW_MS={window} LAZARUS_MERGE_MS={merge} LAZARUS_RELOCATE_EPOCHS={relocate}");
     tracing::info!(%at, "lazarus-ctrl слушает");
     // Без плавного закрытия: потоки хостов не кончаются. Защищаемые машины остаются запертыми, как при падении.
     tokio::select! {
@@ -116,6 +120,15 @@ mod tests {
         for (value, millis) in [("1", 1), ("1000", 1000)] {
             let machine = with("LAZARUS_WINDOW_MS", value).unwrap().machine;
             assert_eq!((machine.window, machine.merge), (Duration::from_millis(millis), default.merge));
+        }
+        let relocate = |value| with("LAZARUS_RELOCATE_EPOCHS", value).map(|settings| settings.machine.relocate);
+        assert_eq!(default.relocate, 0);
+        for (value, epochs) in [("", 0), ("0", 0), ("80", 80), ("1000000", 1_000_000)] {
+            assert_eq!(relocate(value).unwrap(), epochs, "{value}");
+        }
+        for value in ["-1", "80.5", "1000001"] {
+            let why = relocate(value).unwrap_err().to_string();
+            assert_eq!(why, "LAZARUS_RELOCATE_EPOCHS: нужно целое число эпох от 0 до 1000000");
         }
     }
 }

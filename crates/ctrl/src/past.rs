@@ -1,13 +1,13 @@
 //! Что прошлый запуск контроллера оставил в кластере (ADR-0007): по меткам машин и точек — какие защиты продолжать и с какого
 //! места, а чьи точки и диски остались без хозяина. Только разбор прочитанного, сам ничего не меняет.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use contracts::lazarus::WindowKind;
 use virtax::{Disk, DiskId, Machine, Point, PointState, PublicPort, Target};
 
 use crate::cloud::{self, BOOT_ID, Everything, FAILED, Mark, STANDBY, WORKER};
-use crate::failover::{Decision, End, FROM, UNIT, detached};
+use crate::failover::{Clean, Decision, End, FROM, UNIT, detached};
 use crate::machine::{Left, PointId};
 
 /// Машина, которой больше нет, и диски, оставшиеся от неё.
@@ -82,6 +82,12 @@ pub(crate) fn read(all: &Everything) -> (Vec<Past>, Vec<Gone>) {
         }
     }
     (units, ended)
+}
+
+/// Защиты, чьи чистые копии больше не нужны: среди продолженных `units` их нет.
+pub(crate) fn stray_copies(all: &Everything, units: &[Past]) -> BTreeSet<String> {
+    let owners = all.disks.iter().filter_map(Clean::of);
+    owners.filter(|owner| !units.iter().any(|past| past.unit == **owner)).cloned().collect()
 }
 
 struct Seen<'a> {

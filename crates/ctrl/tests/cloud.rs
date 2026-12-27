@@ -7,14 +7,14 @@ use std::time::Duration;
 use contracts::GuardCall;
 use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest, WindowKind};
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Pool, Virtax};
-use lazarus_ctrl::failover::{Decision, End, Failover, Raise, decided};
+use lazarus_ctrl::failover::{Clean, Decision, End, Failover, Raise, decided};
 use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
 use prost::Message;
 use tokio::sync::mpsc::Receiver;
 use tonic::{Code, Status};
 use virtax::{
-    Block, Bytes, Client, DiskId, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size, Target,
+    Block, Bytes, Client, Disk, DiskId, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size, Target,
     UsesService,
 };
 
@@ -418,6 +418,72 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
     let seen = fake.reached(&public);
     assert!(!seen.contains(&Reach::Refused), "{seen:?}");
     assert_eq!(seen.last(), Some(&Reach::Machine(new)));
+}
+
+fn clean(unit: &str, boot_id: &str, writes: u64) -> Clean {
+    Clean { unit: unit.to_owned(), boot_id: boot_id.to_owned(), writes }
+}
+
+/// Чистые копии защиты по именам блоков.
+async fn clean_of(client: &Client, unit: &str) -> BTreeMap<String, DiskId> {
+    let listed = client.disks().list().label("lazarus", "clean").label("lazarus.unit", unit).await.expect("диски");
+    let named = |disk: Disk| (disk.labels["lazarus.block"].clone(), disk.id);
+    let count = listed.len();
+    let named: BTreeMap<_, _> = listed.into_iter().map(named).collect();
+    assert_eq!(named.len(), count, "по одной на блок");
+    named
+}
+
+/// На копии то, что было в точке, а не то, что на диске машины сейчас; поднятая на ней машина разницы не видит.
+#[tokio::test]
+async fn clean_copy_holds_every_disk_of_the_point_and_is_made_once() {
+    let (fake, client, cloud) = start().await;
+    let old = with_data(&client).await;
+    let point = cloud.capture(&old, &mark(7)).await.expect("снимок").id.to_string();
+    ready(&client, &point).await;
+    fake.write_disk(&old).expect("запись");
+    let first = clean("u", "boot-1", 5);
+    cloud.copy_clean(&point, &first).await.expect("копии");
+    let copies = clean_of(&client, "u").await;
+    assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
+    let labels = client.disk(&copies["data"]).get().await.expect("копия").labels;
+    let expected = [("", "clean"), (".unit", "u"), (".boot_id", "boot-1"), (".writes", "5"), (".block", "data")];
+    assert_eq!(labels, expected.map(|(key, value)| (format!("lazarus{key}"), value.to_owned())).into());
+
+    // Одну из двух унесло: недостающая делается, готовая остаётся.
+    cloud.remove_disk(copies["data"].as_ref()).await.expect("удаление");
+    cloud.copy_clean(&point, &first).await.expect("повтор");
+    let again = clean_of(&client, "u").await;
+    assert!(again["boot"] == copies["boot"] && again["data"] != copies["data"], "{again:?}");
+
+    cloud.stop(&old).await.expect("остановка");
+    until(&client, &old, Phase::Stopped).await;
+    cloud.remove(&old).await.expect("удаление");
+    let new = cloud.raise(&point, &again, &onto(7)).await.expect("машина");
+    assert!(!fake.wrong_disk(&new));
+}
+
+/// То же число у другой загрузки — другое содержимое: счёт в ней начался заново.
+#[tokio::test]
+async fn clean_copy_of_another_count_or_boot_is_not_taken_and_only_the_named_one_stays() {
+    let (_fake, client, cloud) = start().await;
+    let machine = machine(&client).await;
+    let point = cloud.capture(&machine, &mark(1)).await.expect("снимок").id.to_string();
+    ready(&client, &point).await;
+    let [first, second, rebooted] = [("boot-1", 5), ("boot-1", 6), ("boot-2", 6)].map(|(boot, n)| clean("u", boot, n));
+    cloud.copy_clean(&point, &clean("other", "boot-1", 5)).await.expect("чужая копия");
+    let other = clean_of(&client, "other").await;
+    let mut seen = Vec::new();
+    for now in [&first, &second, &rebooted] {
+        cloud.copy_clean(&point, now).await.expect("копия");
+        cloud.drop_clean("u", Some(now)).await.expect("прежние удалены");
+        cloud.drop_clean("u", Some(now)).await.expect("повтор");
+        seen.push(clean_of(&client, "u").await["boot"].clone());
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2], "{seen:?}");
+    cloud.drop_clean("u", None).await.expect("удалены все");
+    assert!(clean_of(&client, "u").await.is_empty());
+    assert_eq!(clean_of(&client, "other").await, other, "чужую не трогаем");
 }
 
 #[tokio::test]
