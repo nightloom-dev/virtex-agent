@@ -516,6 +516,7 @@ impl Runner {
                 let again = self.parking.take() == Some(true);
                 // О машине прошлого поколения тревогу не трогаем, а новую проверяем заново.
                 if !past {
+                    self.machine.parked(parked.is_ok());
                     let text = parked.err().map(|(Failure::Retry(why) | Failure::Refused(why))| {
                         format!("no parking machine, a failover will reset client connections: {why}")
                     });

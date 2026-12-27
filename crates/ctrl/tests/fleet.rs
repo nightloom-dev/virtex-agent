@@ -2933,6 +2933,84 @@ async fn service_log_says_once_a_window_why_the_machine_stays() {
     assert_eq!((said(" отложен "), said("писали после чистой копии"), said("снята поздно")), (3, 1, 2), "{text}");
 }
 
+/// Чем кончилась попытка на чистой копии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Short {
+    Taken,
+    /// Диск с неё не снялся.
+    Uncopied,
+    /// Машина умерла раньше своей базовой точки.
+    Lost,
+}
+
+/// На чистой копии переезд пробуют один раз, дальше диски самой точки: они верны всегда. Откуда взяли, видно по слоям в пуле:
+/// у чистой копии их меньше, чем эпох.
+// Поломки: `restore` берёт копию и на повторе (`clean.clone()`); поколение после потери — тоже переезд. Проверено.
+#[tokio::test]
+async fn clean_copy_is_tried_once_and_then_the_disk_of_the_point_is_taken() {
+    let mut layers = Vec::new();
+    for short in [Short::Taken, Short::Uncopied, Short::Lost] {
+        let mut rig = rig(brisk(moving())).await;
+        let (unit, hosts, port) = served(&mut rig).await;
+        let old = rig.record(&unit).await;
+        let mut packets = Vec::new();
+        rig.serve(&hosts, 5, &mut packets).await;
+        let copy = if short == Short::Uncopied { HOUR } else { Delays::default().copy };
+        rig.fake.set_delays(Delays { copy, ..Delays::default() });
+        rig.serve(&hosts, 7, &mut packets).await;
+        if short == Short::Lost {
+            rig.step(2, Step::Verdict).await;
+            rig.fake.set_delays(Delays { ready: HOUR, ..Delays::default() });
+            rig.state(&unit, State::Arming).await;
+            rig.fake.kill_vmm(&rig.unit().machine).expect("VMM новой убит");
+            rig.fake.set_delays(Delays::default());
+        }
+        if short == Short::Uncopied {
+            let failed = tokio::time::timeout(WITHIN, async {
+                loop {
+                    let made = rig.client.disks().list().label("lazarus.term", "2").label("lazarus.block", "0").await;
+                    if let [made] = &made.expect("диски")[..] {
+                        return made.id.to_string();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let failed = failed.await.expect("копия заведена");
+            rig.fake.set_delays(Delays::default());
+            rig.fake.fail_disk(&failed, "пул не записал").expect("отказ");
+        }
+        let (term, onto) = if short == Short::Lost { (3, WORKERS[1]) } else { (2, WORKERS[0]) };
+        rig.step(term, Step::Promoted).await;
+        rig.state(&unit, State::Protected).await;
+        let new = rig.moved(&old, &port, term, 7, onto).await;
+        let written = rig.fake.written(&new);
+        assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&new), "{short:?}");
+        layers.push(rig.client.pool().await.expect("пул").volumes[0].used.get() / (64 << 20));
+    }
+    let [taken, uncopied, lost] = layers[..] else { panic!("{layers:?}") };
+    assert!(taken + 3 < uncopied.min(lost), "{layers:?}");
+}
+
+/// Стоянку портов завести не вышло: здоровую машину не переставляют, а причина в журнале службы (ADR-0017).
+// Поломка: `Done::Parked` говорит автомату, что стоянка есть, при любом ответе. Проверено.
+#[tokio::test]
+async fn machine_without_a_parking_for_its_port_is_not_moved() {
+    let (log, _guard) = service_log();
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_millis(500), ..brisk(moving()) }).await;
+    rig.fake.set_delays(Delays { empty: HOUR, ..Delays::default() });
+    let unit = rig.machine().await;
+    let hosts = [Some(rig.host(0).await), Some(rig.host(1).await)];
+    published(&rig, &unit).await;
+    rig.protected(&unit).await;
+    // Окна с базовыми точками 7 и 10: обычная машина переехала бы уже у первого.
+    rig.serve(&hosts, 11, &mut Vec::new()).await;
+    let now = rig.unit();
+    assert_eq!((now.machine, now.term), (unit, 1));
+    assert!(now.alarm.contains("стоянки нет"), "{}", now.alarm);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert_eq!(text.matches("стоянки портов нет").count(), 2, "{text}");
+}
+
 /// Почему машины переезда на прежнем воркере не будет.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stuck {

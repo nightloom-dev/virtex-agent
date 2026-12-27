@@ -789,6 +789,35 @@ async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
     assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
 }
 
+/// То же у чистой копии: переезд на неготовую ждал бы её дольше, чем снимают новую.
+// Поломки: `copy_clean` не ждёт, пока копия готова; берёт и проваленную; каждый раз делает новую. Проверено.
+#[tokio::test]
+async fn clean_copy_is_waited_for_and_a_failed_one_is_replaced() {
+    let (fake, client, cloud) = start().await;
+    let point = kept(&client, &cloud).await;
+    let (now, marked) = (clean("u", "boot-1", 5), ("lazarus", "clean"));
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+    let (refused, failed) = tokio::join!(cloud.copy_clean(&point, &now), async {
+        let copy = making(&client, marked).await;
+        fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
+        copy
+    });
+    assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
+
+    let second = tokio::select! {
+        taken = cloud.copy_clean(&point, &now) => panic!("новая копия ещё не готова: {taken:?}"),
+        copy = making(&client, marked) => copy,
+    };
+    assert_ne!(second, failed);
+    an_hour_later().await;
+    let again = tokio::time::timeout(WITHIN, cloud.copy_clean(&point, &now));
+    again.await.expect("новой не ждём").expect("копия");
+    assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
+    let all = client.disks().list().label("lazarus", "clean").await.expect("диски");
+    let usable = all.iter().filter(|disk| disk.state == DiskState::Ready).map(|disk| &disk.id);
+    assert_eq!(usable.collect::<Vec<_>>(), [&second], "та же, что завёл прошлый вызов");
+}
+
 /// Вызов агента запасным путём: `Inside/Call`.
 async fn ask<C: GuardCall>(cloud: &Virtax, machine: &str, request: C) -> Result<C::Answer, Status> {
     let answer = cloud.call(machine, C::METHOD, request.encode_to_vec()).await?;
