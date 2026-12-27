@@ -72,7 +72,7 @@
 
 ## История и верификатор
 
-Крейт `lazarus_bench`: `history::{Record, Op, parse}`, `check::check(история, Failures)`, `report::build`. Строка:
+Крейт `lazarus_bench`: `history::{Record, Op, parse}`, `check::check(история, Failures)`, `report::build`, `cost::{soak, curve}`. Строка:
 `{"client":1,"conn":1,"op":"write","value":"c1-1","key":"k","call_us":1,"return_us":2,"outcome":"ok"}`, времена — часы
 bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `fund`/`total` (начальная и увиденная сумма счетов); у
 ключа один вид. `outcome`: `ok`, `fail` (не применена), `unknown` (когда угодно или никогда). `closed` — не операция.
@@ -99,12 +99,5 @@ bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `f
 ## Зависит от
 
 `contracts`; от контроллера — только время окон и этапов failover,
-`base_epoch` окна и `epoch`, `base` из `EpochDone`.
-
-## Заметки для воркера
-
-- Обязательны тесты, где проверка **находит** потерю и нарушение порядка: всегда зелёный верификатор хуже никакого.
-- Время отказа и подтверждения берёт у себя; часы контроллера сверяет по `now_us` (ADR-0014).
-- Отказы внутри окон — отдельная строка, никогда не в общей сумме.
-- Образец банковской проверки — `worker/try/move-pg.py` в репозитории virtax.
-- Каждый файл результата: дата, коммит, версия virtax, железо, `dead_after`; без адресов серверов (ADR-0010).
+`base_epoch` окна и `epoch`, `base` из `EpochDone`. `soak` и `curve` читают ещё этапы и `chain` из `EpochDone`, `run` и
+`counters` из `UnitsAnswer`.

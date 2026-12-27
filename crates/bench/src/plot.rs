@@ -159,23 +159,34 @@ fn linear(x: f64, y: f64, w: f64, h: f64, values: impl Iterator<Item = f64>) -> 
     (Panel { x, y, w, h, low: 0.0, high: f64::from(n) * step, log: false }, ticks)
 }
 
-pub(crate) fn soak(minutes: f64, used: &[(f64, f64)], epochs: &[(f64, f64)], closed: &[f64]) -> String {
+/// `epochs` — отрезки линии времени эпохи: между ними минуты без эпох.
+pub(crate) fn soak(minutes: f64, used: &[(f64, f64)], epochs: &[Vec<(f64, f64)>], closed: &[f64]) -> String {
     let (left, width, height) = (60.0, 660.0, 140.0);
     let total = minutes.ceil().max(1.0);
     let x_of = |minute: f64| left + minute / total * width;
     let every = step(total / 2.0).ceil();
     let mut svg = Svg::new(800, 600);
-    let lines = [("Pool space used, GiB", used), ("Epoch time, p50 of each minute, ms", epochs)];
-    for (i, (title, values)) in lines.into_iter().enumerate() {
+    let lines = [
+        ("Pool space used, GiB", vec![used]),
+        ("Epoch time, p50 of each minute, ms", epochs.iter().map(Vec::as_slice).collect()),
+    ];
+    for (i, (title, runs)) in lines.into_iter().enumerate() {
         let top = 40.0 + 190.0 * i as f64;
-        let (panel, ticks) = linear(left, top, width, height, values.iter().map(|v| v.1));
+        let (panel, ticks) = linear(left, top, width, height, runs.iter().copied().flatten().map(|v| v.1));
         svg.title(left, top - 18.0, title);
         svg.frame(&panel, &ticks);
-        let points: Vec<(f64, f64)> = values.iter().map(|&(m, v)| (x_of(m.min(total)), panel.y_of(v))).collect();
-        svg.path(&panel, &points, FIRST, true);
-        if let Some((&(x, y), &(_, value))) = points.last().zip(values.last()) {
-            svg.dot(x, y, FIRST);
-            svg.text(x + 9.0, y + 4.0, "start", INK, &short(value));
+        for (n, values) in runs.iter().enumerate() {
+            let points: Vec<(f64, f64)> = values.iter().map(|&(m, v)| (x_of(m.min(total)), panel.y_of(v))).collect();
+            svg.path(&panel, &points, FIRST, true);
+            let Some((&(x, y), &(_, value))) = points.last().zip(values.last()) else { continue };
+            let end = n + 1 == runs.len();
+            // Отрезок из одной точки линией не виден.
+            if end || points.len() == 1 {
+                svg.dot(x, y, FIRST);
+            }
+            if end {
+                svg.text(x + 9.0, y + 4.0, "start", INK, &short(value));
+            }
         }
     }
     let top = 420.0;

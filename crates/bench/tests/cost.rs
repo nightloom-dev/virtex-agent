@@ -259,3 +259,63 @@ fn missing_numbers_are_null_with_a_note() {
         assert!(done.md.contains("| — | — | 512 |"), "{}", done.md);
     }
 }
+
+#[test]
+fn a_minute_without_epochs_is_null_noted_and_breaks_the_line() {
+    let dir = Dir::new("idle");
+    let folder = dir.run("run", Some(20));
+    let write = |key: &str, call: i64| {
+        json!({"client": 1, "conn": 1, "op": "write", "value": key, "key": key, "call_us": call * SECOND,
+            "return_us": (call + 1) * SECOND, "outcome": "ok"})
+    };
+    // Нагрузка 360 с — шесть минут; эпохи только в первой, второй, четвёртой и шестой.
+    let events = [epoch(10, 10, 1, false), epoch(70, 20, 2, false), epoch(200, 30, 3, false), epoch(330, 40, 4, false)];
+    Dir(folder.clone())
+        .put("history-redis-1.jsonl", &lines(&[write("a", 1), write("b", 360)]))
+        .put("events.jsonl", &lines(&events))
+        .put("samples.jsonl", &lines(&samples(true)[..6]));
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    let minute =
+        |minute: u64, ms: Option<f64>| json!({"minute": minute, "n": u64::from(ms.is_some()), "p50": ms, "p95": ms});
+    let ms = [Some(10.0), Some(20.0), None, Some(30.0), None, Some(40.0)];
+    let want: Vec<Value> = (0..).zip(ms).map(|(m, ms)| minute(m, ms)).collect();
+    assert_eq!(done.json["epoch_ms"], Value::from(want));
+    assert_eq!(done.json["notes"], json!(["no epochs in 2 of 6 minutes under load"]));
+    // Занятое в пуле — одна линия, время эпохи — три отрезка; точки: конец пула, одинокая минута и конец эпох.
+    assert_eq!(done.svg.matches("<polyline").count(), 1 + 3);
+    assert_eq!(done.svg.matches("r=\"5\"").count(), 3);
+
+    // Без защиты эпох нет по построению: заметки о минутах нет, только про остановки.
+    let bare = dir.run("bare", None);
+    let done = bench("soak", &[&bare], &dir);
+    assert_eq!(done.json["notes"], json!(["no gaps.txt: machine pauses are unknown"]), "{}", done.errors);
+}
+
+#[test]
+fn soak_notes_that_there_are_fewer_pauses_than_epochs() {
+    let dir = Dir::new("pauses");
+    let folder = dir.run("run", Some(20));
+    Dir(folder.clone()).put("gaps.txt", "3.0\n9.5\n");
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!(done.code, 0, "{}", done.errors);
+    assert_eq!(done.json["pauses_ms"]["n"], json!(2));
+    assert_eq!(done.json["notes"], json!(["gaps.txt: 2 pauses for 3 epochs"]));
+}
+
+#[test]
+fn soak_returns_one_for_a_violation_outside_windows() {
+    let dir = Dir::new("lost");
+    let folder = dir.run("run", Some(20));
+    let op = |op: &str, value: Value, at: i64| {
+        json!({"client": 1, "conn": 1, "op": op, "value": value, "key": "a", "call_us": at * SECOND,
+            "return_us": (at + 1) * SECOND, "outcome": "ok"})
+    };
+    // Запись подтверждена, а позже ключа нет; окно поколения давно закрыто.
+    let history = [op("write", json!("v"), 70), op("read", Value::Null, 120), op("read", Value::Null, 1)];
+    Dir(folder.clone()).put("history-redis-1.jsonl", &lines(&history));
+    let done = bench("soak", &[&folder], &dir);
+    assert_eq!(done.code, 1, "{}", done.errors);
+    assert_eq!(done.json["violations"][0]["in_window"], json!(false));
+    assert!(done.md.contains("- violations outside windows: 1"), "{}", done.md);
+}

@@ -1,7 +1,7 @@
 //! Цена защиты и soak по папкам прогонов (AC-13, AC-14) — чистая логика: на входе тексты файлов, на выходе только числа,
 //! порогов здесь нет. Что в папке и как считается каждое поле — docs/modules/bench-internals.md. Вывод — английский (A-47).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -81,13 +81,13 @@ pub struct Load {
     pub p99_us: Option<i64>,
 }
 
-/// Эпохи одной минуты нагрузки, мс: сумма всех этапов.
+/// Эпохи одной минуты нагрузки, мс: сумма всех этапов. Без эпох — `n: 0` и `null`.
 #[derive(Debug, Serialize)]
 pub struct Minute {
     pub minute: i64,
     pub n: usize,
-    pub p50: f64,
-    pub p95: f64,
+    pub p50: Option<f64>,
+    pub p95: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -255,7 +255,9 @@ pub fn soak(folder: &Folder) -> Result<Soak, String> {
     let pauses_ms = pauses(folder, run.counted.epochs, &mut notes)?;
 
     let middle = (offset.min_us + offset.max_us) / 2;
-    let mut minutes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    // Все минуты нагрузки, и те, где эпох не было: простой защиты должен быть виден.
+    let count = (to - from + MINUTE_US - 1) / MINUTE_US;
+    let mut minutes: Vec<Vec<i64>> = (0..count).map(|_| Vec::new()).collect();
     let mut chain_max = 0;
     for e in &run.events {
         let (at, Some(done)) = (e.time_us - middle, &e.epoch) else { continue };
@@ -265,21 +267,27 @@ pub fn soak(folder: &Folder) -> Result<Soak, String> {
         chain_max = chain_max.max(done.chain);
         if !done.base {
             let stages = [done.seal_us, done.capture_us, done.ready_us, done.confirm_us, done.release_us];
-            minutes.entry((at - from) / MINUTE_US).or_default().push(stages.into_iter().map(i64::from).sum());
+            // Эпоха ровно на последней операции — в последней минуте.
+            let minute = ((at - from) / MINUTE_US).min(count - 1);
+            minutes[minute as usize].push(stages.into_iter().map(i64::from).sum());
         }
     }
-    let epoch_ms = minutes
-        .into_iter()
+    let empty = minutes.iter().filter(|all| all.is_empty()).count();
+    if run.base.header.protected && empty > 0 {
+        notes.push(format!("no epochs in {empty} of {count} minutes under load"));
+    }
+    let epoch_ms = (0..)
+        .zip(minutes)
         .map(|(minute, mut all)| {
             all.sort_unstable();
-            let ms = |p| percentile(&all, p).unwrap_or_default() as f64 / 1e3;
-            Minute { minute, n: all.len(), p50: ms(50), p95: ms(95) }
+            let at = |p| ms(percentile(&all, p));
+            Minute { minute, n: all.len(), p50: at(50), p95: at(95) }
         })
         .collect();
 
     // Окна заново по тому же журналу; заметки о них уже есть из `base`.
     let windows = report::windows(&run.events, 1, &mut Vec::new());
-    let closed = (0..(to - from + MINUTE_US - 1) / MINUTE_US)
+    let closed = (0..count)
         .map(|m| {
             let start = from + m * MINUTE_US;
             seconds(report::unprotected(&windows, offset, (start, to.min(start + MINUTE_US))))
@@ -479,7 +487,13 @@ impl Text for Soak {
 
 impl Soak {
     pub fn svg(&self) -> String {
-        let epochs: Vec<(f64, f64)> = self.epoch_ms.iter().map(|m| (m.minute as f64 + 0.5, m.p50)).collect();
+        // Отрезки подряд идущих минут с эпохами: на минуте без них линия рвётся.
+        let epochs: Vec<Vec<(f64, f64)>> = self
+            .epoch_ms
+            .split(|m| m.p50.is_none())
+            .filter(|run| !run.is_empty())
+            .map(|run| run.iter().filter_map(|m| Some((m.minute as f64 + 0.5, m.p50?))).collect())
+            .collect();
         plot::soak(self.seconds / 60.0, &self.used, &epochs, &self.closed)
     }
 }
