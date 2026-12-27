@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use contracts::GuardCall;
 use contracts::lazarus::{ReleaseRequest, SealAnswer, SealRequest, StatusAnswer, StatusRequest, WindowKind};
-use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Pool, Virtax};
+use lazarus_ctrl::cloud::{Cloud, CloudEvent, Failure, Mark, Node, Pool, Share, Virtax};
 use lazarus_ctrl::failover::{Clean, Decision, End, Failover, Raise, decided};
 use lazarus_ctrl::link::Inside;
 use lazarus_fake_virtax::{Delays, Fake, NETWORK, Reach, WORKERS};
@@ -227,12 +227,19 @@ async fn missing_machine_and_missing_api_are_told_apart() {
     assert!(matches!(unreachable, Err(Failure::Retry(_))), "{unreachable:?}");
 }
 
-/// Кому сколько роздано, подделка не говорит: эту часть ответа проверит только virtax.
+/// Как место раздаёт virtax, подделка не изображает: числа называет тест.
 #[tokio::test]
-async fn pool_is_read_with_its_reserve_and_a_failed_read_is_a_failure() {
+async fn pool_is_read_with_its_shares_and_reserve_and_a_failed_read_is_a_failure() {
     let (fake, _client, cloud) = start().await;
-    let pool = Pool { size: 1 << 40, reserve: 64 << 30, ..Pool::default() };
-    assert_eq!(cloud.pool().await, Ok(pool));
+    let empty = Pool { size: 1 << 40, reserve: 64 << 30, ..Pool::default() };
+    assert_eq!(cloud.pool().await, Ok(empty.clone()));
+    let told = [(WORKERS[0], 640 << 30, 100 << 30), (WORKERS[1], 128 << 30, 7 << 30)];
+    fake.set_pool(&told);
+    let shares = told.map(|(worker, handed, used)| Share { worker: worker.to_owned(), handed, used }).into();
+    let pool = Pool { handed: 768 << 30, shares, ..empty };
+    assert_eq!(cloud.pool().await, Ok(pool.clone()));
+    // Остаток своего и не розданное никому, без запаса.
+    assert_eq!(WORKERS.map(|worker| pool.room(worker) >> 30), [540 + 256 - 64, 121 + 256 - 64]);
     fake.stop().await;
     let failed = tokio::time::timeout(WITHIN, cloud.pool()).await.expect("вовремя");
     assert!(matches!(failed, Err(Failure::Retry(_))), "{failed:?}");
