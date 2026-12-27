@@ -1011,3 +1011,35 @@ fn failover_of_the_former_run_goes_on_in_its_term_and_keeps_the_count_of_lost_ma
         assert_eq!(m.lost(), 3);
     }
 }
+
+/// Пустая эпоха занимает номер без следа, и больше восьми таких подряд не бывает (ADR-0026).
+#[test]
+fn ninth_empty_epoch_in_a_row_takes_a_point() {
+    let mut m = protected();
+    let mut epoch = 1;
+    for _ in 0..2 {
+        for _ in 0..8 {
+            epoch += 1;
+            open_epoch(&mut m, 100 * epoch, epoch);
+            assert_eq!(m.handle(ms(0), sealed(epoch, 0)), [], "эпоха {epoch}");
+        }
+        epoch += 1;
+        open_epoch(&mut m, 100 * epoch, epoch);
+        assert_eq!(m.handle(ms(0), sealed(epoch, 0)), [capture(epoch)]);
+        assert_eq!(m.handle(ms(0), ready(epoch, "empty")), [Action::Status { epoch }]);
+        assert_eq!(m.handle(ms(0), status(epoch)), [release(epoch)]);
+        m.handle(ms(0), Event::Released { epoch });
+    }
+
+    // Счёт начинает заново и обычная эпоха.
+    for held in [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0] {
+        epoch += 1;
+        open_epoch(&mut m, 100 * epoch, epoch);
+        if held > 0 {
+            confirm(&mut m, epoch, "full");
+            m.handle(ms(0), Event::Released { epoch });
+        } else {
+            assert_eq!(m.handle(ms(0), sealed(epoch, 0)), [], "эпоха {epoch}");
+        }
+    }
+}

@@ -56,6 +56,12 @@ impl Default for Settings {
 /// Цепочку не длиннее этой воркер не сливает (`longest` по умолчанию, virtax-0.1.18.md).
 const LONGEST: u32 = 8;
 
+/// Столько пустых эпох подряд закрывают без точки, следующую снимают всегда: номер, от которого нет следа, новый запуск
+/// контроллера не узнает (ADR-0026).
+const EMPTY: u64 = 8;
+/// Столько номеров мог занять без следа прежний запуск: пустые эпохи и одна, чей `Capture` ещё в пути. Новый их пропускает.
+pub(crate) const UNSEEN: u64 = EMPTY + 1;
+
 /// Вид окна без гарантии (SPEC §4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -291,6 +297,8 @@ pub struct Machine {
     term: u64,
     /// Номер последней начатой эпохи.
     epoch: u64,
+    /// Пустых эпох подряд, закрытых без точки.
+    empties: u64,
     /// Одна незавершённая эпоха: шаг у машины один.
     step: Step,
     boot_id: Option<String>,
@@ -344,6 +352,7 @@ impl Machine {
             settings,
             term,
             epoch: 0,
+            empties: 0,
             step: Step::Prepare,
             boot_id: None,
             run: String::new(),
@@ -400,7 +409,7 @@ impl Machine {
     }
 
     /// Что стало известно до [`Event::Prepared`] или [`Event::Restored`]: поколение машины и номер, выше которого начинать
-    /// эпохи, — прошлый запуск контроллера мог оставить точки и запечатанные агентом эпохи (ADR-0016).
+    /// эпохи, — прошлый запуск контроллера мог занять и те, от которых следа нет (ADR-0026).
     pub fn resume(&mut self, term: u64, epoch: u64) {
         self.term = term;
         (self.epoch, self.taken) = (epoch, epoch);
@@ -433,6 +442,11 @@ impl Machine {
     /// Защита брошена, но это ещё не записано.
     pub fn giving_up(&self) -> bool {
         matches!(self.step, Step::GiveUp { .. }) && !self.failed
+    }
+
+    /// Номер последней начатой эпохи.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Поколение: растёт с каждым решением о failover.
@@ -551,11 +565,13 @@ impl Machine {
                 if matches!(self.step, Step::Seal { epoch: e } if e == epoch) {
                     self.run = run;
                     // Базовая точка нужна и при пустой очереди; пустая эпоха в цикле закрывается без снимка.
-                    return if held == 0 && self.base.is_some() && !self.inherited && self.compaction.is_none() {
-                        self.next_epoch(now)
-                    } else {
-                        self.go(Step::Capture { epoch })
-                    };
+                    let empty = held == 0 && self.base.is_some() && !self.inherited && self.compaction.is_none();
+                    if empty && self.empties < EMPTY {
+                        self.empties += 1;
+                        return self.next_epoch(now);
+                    }
+                    self.empties = 0;
+                    return self.go(Step::Capture { epoch });
                 }
             }
             Event::Captured { epoch, point } => {
