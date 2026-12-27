@@ -5360,15 +5360,24 @@ async fn late_capture_of_the_former_run_is_not_taken_for_a_point_of_the_new_one(
     }
 }
 
-/// Застрял снимок самой первой базовой точки: номеров не помнит ничто, и первая защита их пропускать не должна.
+/// Застрял снимок самой первой базовой точки: номеров не помнит ничто, и первая защита их пропускать не должна. В том числе
+/// когда `Protect` записал метки, а точки прочесть не вышло: повтор видит на машине `lazarus.term`, но поставил его сам.
 #[tokio::test]
 async fn late_capture_of_the_first_point_is_not_taken_for_a_point_of_the_new_run() {
-    for next in [Next::Run, Next::Refused] {
+    for (next, repeated) in [(Next::Run, false), (Next::Refused, false), (Next::Run, true)] {
         let mut rig = rig(settings()).await;
         let (unit, hosts, _port) = placed(&mut rig).await;
+        if repeated {
+            let fake = rig.fake.clone();
+            *rig.cloud.kill.blow.lock().unwrap() = Some(Box::new(move || fake.refuse_next()));
+        }
+        rig.cloud.kill.arm(repeated.then(|| ("set_standby".to_owned(), 1)));
         let held = rig.hold_seal();
         rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
         let late = rig.capture_sticks(&unit, held).await;
+        let (done, _) = rig.cloud.kill.spare();
+        assert_eq!(done.contains(&("set_standby".to_owned(), 2)), repeated, "{done:?}");
+        assert_eq!(late.epoch, 1, "{repeated}");
         rig.outlives_a_late_capture(hosts, late, next).await;
     }
 }
@@ -5391,6 +5400,31 @@ async fn late_capture_of_a_raised_machine_is_not_taken_for_a_point_of_the_new_ru
     let late = rig.capture_sticks(&machine, held).await;
     assert_eq!((late.term, late.epoch), (2, known + 1));
     rig.outlives_a_late_capture(hosts, late, Next::Run).await;
+}
+
+/// Поднятая машина перезагрузилась раньше, чем ответил агент, попытки вышли, и её защитили заново. Точек у неё нет, агент
+/// ничего не запечатал: номера помнит только `lazarus.e_last`.
+#[tokio::test]
+async fn new_protection_of_a_raised_machine_numbers_epochs_above_the_point_it_was_raised_from() {
+    let mut rig =
+        rig(Settings { machine: machine::Settings { attempts: 1, ..settings().machine }, ..settings() }).await;
+    let (unit, hosts, port) = placed(&mut rig).await;
+    rig.sealed_before(&unit, 1, 100).await;
+    rig.protected(&unit).await;
+    let (epoch, old) = (rig.unit().epoch, rig.record(&unit).await);
+    assert!(epoch > 100);
+    let mut case = Doomed { rig, unit, hosts, port, epoch, old };
+    let raised = case.stuck().await.id.to_string();
+    case.rig.fake.reboot_guest(&raised).expect("перезагрузка");
+    case.answers();
+    case.rig.state(&case.unit, State::Failed).await;
+    assert_eq!(case.rig.status(&raised).await.sealed, 0);
+    assert!(case.rig.cloud.points(&raised).await.expect("точки").is_empty());
+
+    case.rig.fleet.protect(&case.unit, WORKERS[0]);
+    let base = case.rig.epoch(&case.unit).await.epoch;
+    assert_eq!(case.rig.unit().machine, raised);
+    assert!(base > epoch, "{base} после {epoch}");
 }
 
 /// Полное окно удалило все точки, агент и контроллер перезапустились: номера помнит только метка окна, и стёртой она
