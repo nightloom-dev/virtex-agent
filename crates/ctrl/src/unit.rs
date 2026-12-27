@@ -318,7 +318,7 @@ impl Runner {
     fn inherit(&mut self, past: Past) {
         let (settings, window) = (self.common.settings.machine, past.window.and_then(kind));
         self.machine = Machine::inherit(settings, past.term, past.points, past.boot_id, window);
-        (self.term, self.worker, self.old) = (past.term, past.worker, past.old);
+        (self.term, self.worker, self.old, self.anchor) = (past.term, past.worker, past.old, past.from);
         self.resumed = true;
         self.last_changed(false);
         let (Some(midway), Some((epoch, point))) = (past.midway, self.machine.e_last()) else { return };
