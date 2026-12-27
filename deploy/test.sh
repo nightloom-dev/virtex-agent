@@ -73,8 +73,8 @@ case $last in
     *installed-server-version-control*) echo "${STUB_RELEASE:-0.1.18}" ;;
     *'tar -x'*) cat >"$HOME/stage.tar" ;;
     *'uname -r && '* | *'sudo -n true'*) echo 6.17.0 ;;
-    *'echo "ядро'*) [ -z "${STUB_NO_KVM:-}" ] || exit 1
-        echo "ядро 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.lab.example, время 12:34:56" ;;
+    *'echo "kernel'*) [ -z "${STUB_NO_KVM:-}" ] || exit 1
+        echo "kernel 6.17.0, адреса 192.0.2.10 fd00::a1:2 2001:db8:0:0:0:0:0:1, имя stand-host.lab.example, время 12:34:56" ;;
     *apt-get*) [ -z "${STUB_NO_LISTS:-}" ] ;;
     *'ip -o -4 addr'*) echo "2: eth0    inet 192.0.2.10/24 scope global eth0"
         echo "3: eth1    inet 192.0.2.11/32 scope global eth1"
@@ -152,7 +152,7 @@ Dec 24 00:12:01 <адрес> lazarus-host[812]: <адрес>, <адрес>, <а�
     ((code == $2)) || die "прогон $1: код $code вместо $2"
     [[ -z ${4:-} || $(<"$copy/err") == *"$4"* ]] || die "прогон $1: в stderr нет '$4': $(<"$copy/err")"
     report=$(cat "$copy"/results/*-probe.md)
-    for want in "- дата:" "- коммит:" "- virtax: 0.1.18, сборка b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
+    for want in "- дата:" "- коммит:" "- virtax: 0.1.18, build b987270b0e13a273" "- команда: deploy/run/probe.sh $1" \
         "адреса <адрес> <адрес> <адрес>, имя <адрес>, время 12:34:56" "$tidied" "итог: $3"; do
         [[ $report == *"$want"* ]] || die "прогон $1: в файле результата нет '$want': $report"
     done

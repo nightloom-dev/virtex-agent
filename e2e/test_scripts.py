@@ -405,7 +405,7 @@ class Stand:
             "random/boot_id": f"boot-{len(self.faults)}",
             "uname -n": "stand-node",
             "installed-server-version-control": "0.1.18",
-            "/dev/kvm": "ядро 6.17.0",
+            "/dev/kvm": "kernel 6.17.0",
             "date +%s%6N": self.run.now,
             "SSH_CONNECTION": "198.51.100.7",
             " ask ": self.ahead,

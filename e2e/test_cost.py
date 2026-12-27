@@ -17,7 +17,7 @@ HEADER = {
     "date": ["2026-12-28T120000Z"],
     "commit": ["0123abc"],
     "virtax": ["0.1.18"],
-    "hardware": ["worker1: CPU 8, виртуализация none"],
+    "hardware": ["worker1: CPU 8, virtualization none"],
     "dead_after_s": ["5"],
     "layout": ["cluster"],
     "protected": True,
@@ -367,7 +367,7 @@ class Scripts(stands.Play):
         code, out, beside = self.play("ac-13.sh", stand)
         self.assertEqual(code, 0, out)
         self.assertEqual(beside, [".json", ".svg"])
-        self.assertIn("отчёт soak\n\n![график](", out)
+        self.assertIn("отчёт soak\n\n![chart](", out)
         self.assertIn("## AC-13", out)
         self.assertEqual(stand.gaps, ("mch_1", "1"))
         self.assertAlmostEqual(stand.took, 120, delta=1)

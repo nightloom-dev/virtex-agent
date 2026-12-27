@@ -113,7 +113,7 @@ class Ac7(Judged):
                     self.red(self.judge(), f"с другого стенда, {key}: {named}")
 
     def test_kernel_updated_in_the_middle_of_the_series(self):
-        self.series["header"]["hardware"].append("worker1: ядро 6.17.1, виртуализация none")
+        self.series["header"]["hardware"].append("worker1: kernel 6.17.1, virtualization none")
         self.red(self.judge())
 
     def test_reports_mixed_up(self):
@@ -180,7 +180,7 @@ class Ac10(Judged):
         return s.recovery(self.series)
 
     def where(self, *kinds):
-        self.series["header"]["hardware"] = [f"worker{n}: CPU 8, виртуализация {k}" for n, k in enumerate(kinds, 1)]
+        self.series["header"]["hardware"] = [f"worker{n}: CPU 8, virtualization {k}" for n, k in enumerate(kinds, 1)]
 
     def test_whole(self):
         r = self.judge()

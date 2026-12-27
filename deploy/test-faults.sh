@@ -28,7 +28,7 @@ echo "$name: $command" >>"$STUB/log"
 case $command in
     *'uname -n'*) echo stand-node ;;
     *installed-server-version-control*) echo 0.1.18 ;;
-    *'echo "ядро'*) echo "ядро 6.17.0, CPU 8" ;;
+    *'echo "kernel'*) echo "kernel 6.17.0, CPU 8" ;;
     *control.toml*) sh -c "$(sed "s#^sudo -n ##; s#/etc/virtax/#$NODE/#" <<<"$command")" | tee -a "$STUB/from-toml" ;;
     *'bash -s'*)
         set -o pipefail
@@ -384,8 +384,8 @@ run 'fault_pool 4; touch "$STUB/worker1/nft-broken"; kill -TERM $$' LAZARUS_FAUL
 run 'run_meta "$STUB" true; clock_follow "$STUB/clock.jsonl"; sleep 4; echo "$CLOCK"'
 ((code == 0)) || fail "папка прогона"
 if kill -0 "$out" 2>/dev/null; then fail "часы спрашивают и после прогона"; fi
-jq -e '(.date | startswith("20")) and (.commit | length > 6) and .virtax == "0.1.18, сборка b987270b0e13a273" and
-    .layout == "cluster" and .hardware == ["worker1: ядро 6.17.0, CPU 8", "worker2: ядро 6.17.0, CPU 8"] and
+jq -e '(.date | startswith("20")) and (.commit | length > 6) and .virtax == "0.1.18, build b987270b0e13a273" and
+    .layout == "cluster" and .hardware == ["worker1: kernel 6.17.0, CPU 8", "worker2: kernel 6.17.0, CPU 8"] and
     .dead_after_s == 12 and .protected == true' "$state/meta.json" >/dev/null || fail "meta.json: $(<"$state/meta.json")"
 [[ $(<"$state/from-toml") == 12 ]] || fail "из control.toml вышло лишнее: $(<"$state/from-toml")"
 lines=$(wc -l <"$state/clock.jsonl")
