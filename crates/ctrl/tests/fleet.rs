@@ -21,7 +21,7 @@ use contracts::lazarus::{
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
-use lazarus_ctrl::cloud::{Cloud, CloudEvent, Everything, Failure, Mark, Node, Pool, Share, Virtax};
+use lazarus_ctrl::cloud::{Cloud, CloudEvent, Everything, Failure, Mark, Node, Opened, Pool, Share, Virtax};
 use lazarus_ctrl::failover::{Clean, Decision, End, Failover, Raise};
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::journal::Journal;
@@ -396,17 +396,12 @@ impl Cloud for Wrapped {
         self.act("set_standby", self.real.set_standby(machine, standby, begun)).await
     }
 
-    async fn restore_marks(
-        &self,
-        machine: &str,
-        marks: &[(&str, String)],
-        window: &(dyn Fn() -> Option<(WindowKind, u64)> + Sync),
-    ) -> Result<bool, Failure> {
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure> {
         if let Some(times) = self.unmarked.lock().unwrap().as_mut() {
             *times += 1;
             return Err(Failure::Retry("кластер недоступен".into()));
         }
-        self.act("restore_marks", self.real.restore_marks(machine, marks, window)).await
+        self.act("restore_marks", self.real.restore_marks(machine, marks, open)).await
     }
 
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure> {

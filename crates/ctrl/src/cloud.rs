@@ -178,6 +178,9 @@ pub struct Everything {
     pub ports: Vec<PublicPort>,
 }
 
+/// Называет открытое сейчас окно: вид и последнюю запечатанную эпоху.
+pub type Opened<'a> = &'a (dyn Fn() -> Option<(WindowKind, u64)> + Sync);
+
 /// Всё, что контроллер просит у кластера. [`Inside`] — запасной путь до агента.
 #[tonic::async_trait]
 pub trait Cloud: Inside {
@@ -196,15 +199,10 @@ pub trait Cloud: Inside {
     /// Помечает машину защищаемой с этим резервным воркером, остальные метки остаются. `begun` — защита начата заново:
     /// её загрузка и поколение, а прошлый `FAILED` снят.
     async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure>;
-    /// Возвращает стёртые метки защиты; имеющиеся не меняет. `window` — открытое окно, как в [`Cloud::set_window`]: его
-    /// спрашивают в миг записи, раньше оно могло быть другим. `false` — нечего или нельзя: метки на месте, машины нет, она
-    /// отделена или на ней `lazarus.protect=off`.
-    async fn restore_marks(
-        &self,
-        machine: &str,
-        marks: &[(&str, String)],
-        window: &(dyn Fn() -> Option<(WindowKind, u64)> + Sync),
-    ) -> Result<bool, Failure>;
+    /// Возвращает стёртые метки защиты; имеющиеся не меняет. `open` спрашивают в миг записи: раньше окно
+    /// могло быть другим. `false` — нечего или нельзя: метки на месте, машины нет, она отделена или на ней
+    /// `lazarus.protect=off`.
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure>;
     /// Помечает машину потерянной без возврата; машины уже нет — успех.
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure>;
     /// Помечает машину открытым окном: его вид и последняя запечатанная эпоха. `None` — окна нет.
@@ -347,12 +345,7 @@ impl Cloud for Virtax {
         if marked.await? { Ok(()) } else { Err(Failure::Refused(format!("машины {machine} нет"))) }
     }
 
-    async fn restore_marks(
-        &self,
-        machine: &str,
-        marks: &[(&str, String)],
-        window: &(dyn Fn() -> Option<(WindowKind, u64)> + Sync),
-    ) -> Result<bool, Failure> {
+    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure> {
         let mut written = false;
         let restored = |now: &Machine, labels: &mut BTreeMap<_, _>| {
             // Запись перечитана: `off` мог появиться после той, по которой решили возвращать.
@@ -360,7 +353,7 @@ impl Cloud for Virtax {
                 return;
             }
             let marks = marks.iter().map(|(key, value)| ((*key).to_owned(), value.clone()));
-            for (key, value) in marks.chain(window().into_iter().flat_map(window_labels)) {
+            for (key, value) in marks.chain(open().into_iter().flat_map(window_labels)) {
                 labels.entry(key).or_insert(value);
             }
             written = true;
