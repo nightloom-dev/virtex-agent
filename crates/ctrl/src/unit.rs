@@ -1452,10 +1452,10 @@ fn said(status: Status) -> Failure {
 async fn prepare(common: &Common, id: &str, standby: &str, resumed: bool) -> Done {
     let refused = |why: String| Done::Prepared(Err(Status::failed_precondition(why)));
     let mut last = "кластер не ответил".to_owned();
-    let mut absence = Absence::default();
+    let (mut absence, mut led) = (Absence::default(), None);
     let trying = async {
         loop {
-            match attempt(common, id, standby, resumed, &mut absence).await {
+            match attempt(common, id, standby, resumed, &mut absence, &mut led).await {
                 Ok(done) => return done,
                 Err(Failure::Refused(why)) => return refused(why),
                 Err(Failure::Retry(why)) => last = why,
@@ -1476,12 +1476,15 @@ async fn known_worker(common: &Common, name: &str) -> Result<(), Failure> {
     Err(Failure::Refused(format!("резервного воркера {name} нет")))
 }
 
+/// Одна попытка подготовки. `led` — вели ли машину раньше. Решает первая попытка, до своей метки, а прочие помнят: они
+/// видят уже её.
 async fn attempt(
     common: &Common,
     id: &str,
     standby: &str,
     resumed: bool,
     absence: &mut Absence,
+    led: &mut Option<bool>,
 ) -> Result<Done, Failure> {
     let refused = |why: String| Err(Failure::Refused(why));
     let cloud = &common.cloud;
@@ -1492,6 +1495,7 @@ async fn attempt(
     let Some(machine) = machine else {
         return Ok(Done::Prepared(Err(Status::not_found(format!("машины {id} нет")))));
     };
+    let led = *led.get_or_insert_with(|| resumed || machine.labels.contains_key(TERM));
     if resumed {
         common.read_nodes().await?;
         if machine.phase == Phase::Stopped {
@@ -1539,8 +1543,7 @@ async fn attempt(
     let e_last = machine.labels.get(failover::E_LAST).and_then(|epoch| epoch.parse().ok());
     let known = taken(&cloud.points(id).await?, &status, cloud::window_epoch(&machine.labels)).max(e_last.unwrap_or(0));
     // Без следов прежней защиты пропускать нечего, а следующий запуск начал бы с того же номера.
-    let led = resumed || known > 0 || machine.labels.contains_key(TERM);
-    let epoch = known + if led { UNSEEN } else { 0 };
+    let epoch = known + if led || known > 0 { UNSEEN } else { 0 };
     let (boot_id, dropped, writes, name) = (status.boot_id, status.dropped, status.disk_writes, machine.name);
     Ok(Done::Prepared(Ok(Armed { worker, boot_id, term, epoch, name, dropped, e_last, writes })))
 }

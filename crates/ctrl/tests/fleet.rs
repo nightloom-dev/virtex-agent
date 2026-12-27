@@ -5373,6 +5373,24 @@ async fn late_capture_of_the_first_point_is_not_taken_for_a_point_of_the_new_run
     }
 }
 
+/// Первый `Protect` записал метки, а точки прочесть не вышло. Повтор видит на машине `lazarus.term`, но поставил его сам:
+/// прежнего запуска не было, и застрявший снимок не должен получить номер, с которого начнёт следующий.
+#[tokio::test]
+async fn repeated_first_protect_does_not_take_its_own_label_for_a_former_run() {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = placed(&mut rig).await;
+    let fake = rig.fake.clone();
+    *rig.cloud.kill.blow.lock().unwrap() = Some(Box::new(move || fake.refuse_next()));
+    rig.cloud.kill.arm(Some(("set_standby".to_owned(), 1)));
+    let held = rig.hold_seal();
+    rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+    let late = rig.capture_sticks(&unit, held).await;
+    let (done, _) = rig.cloud.kill.spare();
+    assert!(done.contains(&("set_standby".to_owned(), 2)), "подготовку повторили: {done:?}");
+    assert_eq!(late.epoch, 1);
+    rig.outlives_a_late_capture(hosts, late, Next::Run).await;
+}
+
 /// То же посреди failover: застрял снимок базовой точки новой машины, и у неё самой о номерах не помнит ничто.
 #[tokio::test]
 async fn late_capture_of_a_raised_machine_is_not_taken_for_a_point_of_the_new_run() {
