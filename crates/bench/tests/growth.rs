@@ -1,5 +1,6 @@
 //! Время проверки растёт как история, а не как «пропавшие записи × чтения». Меряем процессорное время своего потока и
-//! сравниваем его на истории и на вчетверо большей: занятая машина такому сравнению не мешает.
+//! сравниваем его на истории и на восьмикратной. Занятая машина растягивает и процессорное время, до 2,3 раза, поэтому оба
+//! замера идут подряд, пар три, и судим по лучшей.
 
 use lazarus_bench::check::{Failures, Offset, check};
 use lazarus_bench::history::{Op, Outcome, Record};
@@ -24,20 +25,21 @@ fn faults(n: usize, parts: usize, after: impl Fn(usize, usize) -> Vec<Op>) -> Ve
     ops
 }
 
-/// Процессорное время проверки, лучшее из трёх, и сколько нарушений нашлось.
-fn cost(ops: Vec<Op>) -> (f64, usize) {
+fn history(ops: Vec<Op>) -> Vec<Record> {
     let record = |(op, i): (Op, i64)| {
         let (key, call_us, return_us) = ("k".into(), i * 10 + 1, Some(i * 10 + 5));
         Record { client: 1, conn: 1, op, key, call_us, return_us, outcome: Outcome::Ok }
     };
-    let history: Vec<Record> = ops.into_iter().zip(0..).map(record).collect();
+    ops.into_iter().zip(0..).map(record).collect()
+}
+
+/// Процессорное время проверки.
+fn cost(history: &[Record]) -> f64 {
     let none = Failures { faults: &[], windows: &[], offset: Offset { min_us: 0, max_us: 0 } };
-    let run = || {
-        let start = cpu();
-        let found = check(&history, none).unwrap().violations.len();
-        (cpu() - start, found)
-    };
-    [run(), run(), run()].into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+    let start = cpu();
+    let found = check(history, none).unwrap().violations.len();
+    assert!(found > 0, "нарушений нет, мерить нечего");
+    cpu() - start
 }
 
 fn cpu() -> f64 {
@@ -81,9 +83,12 @@ fn work_grows_with_the_history_not_with_its_square() {
         }),
     ];
     for (name, shape) in shapes {
-        let ((small, few), (big, many)) = (cost(shape(2_000)), cost(shape(8_000)));
-        assert!(few > 0 && many > 0, "{name}: нарушений нет, мерить нечего");
-        // Рост как у истории — около 4 раз, как у её квадрата — 16.
-        assert!(big < small * 9.0, "{name}: {small:.4} с на 2 000 операций, {big:.4} с на 8 000");
+        let (small, big) = (history(shape(2_000)), history(shape(16_000)));
+        let pairs = [(); 3].map(|()| (cost(&small), cost(&big)));
+        // Рост как у истории — около 8 раз, как у её квадрата — 64.
+        assert!(
+            pairs.iter().any(|(small, big)| big / small < 22.0),
+            "{name}: с на 2 000 и на 16 000 операций: {pairs:.4?}"
+        );
     }
 }
