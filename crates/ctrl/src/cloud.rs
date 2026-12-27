@@ -167,6 +167,8 @@ pub struct Everything {
 pub trait Cloud: Inside {
     /// `None` — такой машины нет.
     async fn machine(&self, machine: &str) -> Result<Option<Machine>, Failure>;
+    /// Свой блок адресов сети; `None` — сеть без него, адреса раздаёт кластер.
+    async fn range(&self, network: &str) -> Result<Option<String>, Failure>;
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure>;
     /// Точка с этими метками: уже снятая и не проваленная или новая. Ответ не значит, что она готова.
     async fn capture(&self, machine: &str, mark: &Mark) -> Result<Point, Failure>;
@@ -252,6 +254,10 @@ pub(crate) fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, Failure> {
 impl Cloud for Virtax {
     async fn machine(&self, machine: &str) -> Result<Option<Machine>, Failure> {
         found(self.client.machines().get(machine).await)
+    }
+
+    async fn range(&self, network: &str) -> Result<Option<String>, Failure> {
+        Ok(self.client.network(network).get().await?.range)
     }
 
     async fn points(&self, machine: &str) -> Result<Vec<Point>, Failure> {
