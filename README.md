@@ -54,7 +54,8 @@ sequenceDiagram
   point with the same address on another worker, points the ports at it and lets it speak. The guest kernel still has
   the TCP state, so connections carry on.
 - **Split brain.** An isolated worker keeps running the old machine, but nothing leaves it: output needs a release from
-  the controller, and the old machine never gets another one.
+  the controller, and the old machine never gets another one. Removing the old machine from the cluster is not enough: in
+  two emulated runs without the agent, a worker that came back let 4 packets and 1 packet out before it ended the machine.
 
 | Part | Where it runs | What it does |
 | --- | --- | --- |
