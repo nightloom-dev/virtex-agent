@@ -15,6 +15,11 @@ pub fn signed<T>(message: T, token: &str) -> Request<T> {
     request
 }
 
+/// Слова контроллера на дашборде и в видео читают судьи: кириллицы в них нет (A-47).
+pub fn english(text: &str) {
+    assert!(!text.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)), "не по-английски: {text}");
+}
+
 /// Новая работающая `oci`-машина на первом воркере.
 pub async fn machine(client: &Client) -> String {
     machine_on(client, WORKERS[0]).await

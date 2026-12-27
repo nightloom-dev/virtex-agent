@@ -62,7 +62,7 @@ impl Absence {
 
     /// Прошёл ли срок: тогда машина потеряна, и это — почему.
     pub(crate) fn lost(&self, worker: &str, limit: Duration) -> Option<String> {
-        let text = || format!("машины нет на {worker}: хост отвечает так {} с", self.lasted.as_secs());
+        let text = || format!("no machine on {worker}: its host has been saying so for {} s", self.lasted.as_secs());
         (self.since.is_some() && self.lasted >= limit).then(text)
     }
 }
@@ -114,7 +114,7 @@ impl Alarms {
         let quiet = silence.since.get_or_insert(began).elapsed();
         let told = lock(&self.raised).contains_key(&Cause::Agent);
         if quiet >= limit && !told {
-            let text = format!("агент не отвечает {} с: {}", quiet.as_secs(), refusal.message());
+            let text = format!("the agent has not answered for {} s: {}", quiet.as_secs(), refusal.message());
             self.set(Cause::Agent, Some(text));
         }
     }
@@ -188,7 +188,10 @@ mod tests {
             assert_eq!(asked(broken, 9).await, None);
         }
         assert_eq!(asked(Some(&not_found), 9).await, None);
-        assert_eq!(asked(Some(&not_found), 1).await.as_deref(), Some("машины нет на w: хост отвечает так 10 с"));
+        assert_eq!(
+            asked(Some(&not_found), 1).await.as_deref(),
+            Some("no machine on w: its host has been saying so for 10 s")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -196,7 +199,7 @@ mod tests {
         let journal = Arc::new(Journal::default());
         let alarms = Alarms::new(journal.clone(), "u".to_owned());
         let (limit, second) = (Duration::from_secs(10), Duration::from_secs(1));
-        let lost = Status::deadline_exceeded("нет ответа");
+        let lost = Status::deadline_exceeded("no answer");
         let texts = || lock(&alarms.raised).values().cloned().collect::<Vec<_>>();
         let fail = async |wait: u32| {
             let began = Instant::now();
@@ -207,9 +210,9 @@ mod tests {
         fail(9).await;
         assert!(texts().is_empty());
         fail(1).await;
-        assert_eq!(texts(), ["агент не отвечает 10 с: нет ответа"]);
+        assert_eq!(texts(), ["the agent has not answered for 10 s: no answer"]);
         fail(5).await;
-        assert_eq!(texts(), ["агент не отвечает 10 с: нет ответа"]);
+        assert_eq!(texts(), ["the agent has not answered for 10 s: no answer"]);
         assert_eq!(journal.read(0).len(), 1);
         alarms.heard(Instant::now(), None, limit);
         assert!(texts().is_empty());
