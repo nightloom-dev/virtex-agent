@@ -648,7 +648,7 @@ class Scripts(Play):
             run.wire[60] -= 20 * MS
 
         code, out = self.play("ac-1.sh", Stand(ahead=20 * MS))
-        self.assertEqual((code, "итог: успех" in out), (0, True), out)
+        self.assertEqual((code, "result: success" in out), (0, True), out)
         logs = [p.read_text(encoding="utf-8") for p in (self.home / ".lazarus-state/runs").glob("*/machine.log")]
         self.assertIn("Ready to accept connections tcp", "".join(logs))
         code, out = self.play("ac-1.sh", Stand(spoil=early))
@@ -658,8 +658,8 @@ class Scripts(Play):
 
     def test_ac2(self):
         for why, want, stand in [
-            ("итог: успех", 0, Stand(ahead=20 * MS)),
-            ("итог: ПРОВАЛ", 1, Stand(leak=True)),
+            ("result: success", 0, Stand(ahead=20 * MS)),
+            ("result: FAILED", 1, Stand(leak=True)),
             ("соединение клиента не пережило", 1, Stand(broken=True)),
             ("соединение клиента не пережило", 1, Stand(on={"/dev/udp/": Stand.disconnect})),
         ]:
@@ -717,11 +717,11 @@ class Scripts(Play):
     def test_interrupted_run_leaves_nothing(self):
         """Прервали, пока контроллер на паузе: он снова работает, машина снята с защиты и убрана."""
         code, out = self.play("ac-2.sh", Stand(on={"sysrq-trigger": lambda stand: stand.script.terminate()}))
-        self.assertEqual((code, "итог: ПРОВАЛ, код 143" in out), (143, True), out)
+        self.assertEqual((code, "result: FAILED, code 143" in out), (143, True), out)
 
     def test_ac5(self):
         code, out = self.play("ac-5.sh", Stand(windows=True))
-        self.assertEqual((code, "итог: успех" in out), (0, True), out)
+        self.assertEqual((code, "result: success" in out), (0, True), out)
         volume = {"size": 80 << 30, "handed": 64 << 30, "by": [{"node": "worker-1", "handed": 64 << 30, "used": 0}]}
         stand = Stand(pool=json.dumps({"reserve": 64 << 30, "volumes": [volume]}))
         code, out = self.play("ac-5.sh", stand)
@@ -791,7 +791,7 @@ class Scripts(Play):
         for stand, faults in [(Stand(failed={1: "FULL"}), ["vmm"]), (Stand(on={"protect mch": early}), [])]:
             with self.subTest(faults=faults):
                 code, out = self.play("ac-6.sh", stand)
-                self.assertEqual((code, "защита FAILED: окно нечем закрыть" in out), (1, True), out)
+                self.assertEqual((code, "protection FAILED: окно нечем закрыть" in out), (1, True), out)
                 self.assertNotIn("timed out waiting for", out)
                 self.assertEqual(stand.faults, faults)
                 self.assertLessEqual(stand.asked, 5, "один опрос, тревога и журнал — а не весь срок ожидания")
@@ -837,7 +837,7 @@ class Scripts(Play):
             ("ctrl", "failover: 1 из 1", 0, Stand(dies=True), {}),
             ("ctrl", "рестарт мимо", 1, Stand(), {}),
             ("ctrl", "отчёт по папке прогона", 1, Stand(dies=True, lossy=True), {}),
-            ("ctrl", "итог: ПРОВАЛ, код 143", 143, Stand(on={"reboot worker1": interrupted}), {}),
+            ("ctrl", "result: FAILED, code 143", 143, Stand(on={"reboot worker1": interrupted}), {}),
         ]:
             with self.subTest(why, row=row):
                 code, out = self.play("ac-11.sh", stand, row, **env)
