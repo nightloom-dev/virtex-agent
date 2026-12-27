@@ -147,10 +147,11 @@ impl Seen<'_> {
         let (labels, shape) = old.map_or((&point.labels, &point.shape), |old| (&old.labels, &old.shape));
         let worker = labels.get(WORKER).unwrap_or(&decision.standby).clone();
         let standby = if decision.to == worker { &decision.standby } else { &decision.to }.clone();
-        // `E_last` выбирают один раз (ADR-0006): это точка с решением, а не другая готовая той же эпохи.
-        let mut points = self.ready(&of);
-        points.retain(|left| left.epoch < mark.epoch);
-        points.push(left(point, &mark));
+        // `E_last` выбирают один раз (ADR-0006): это точка с решением. Её саму могли снять после перезагрузки, поэтому
+        // вторую готовую той же эпохи помним: отступают сначала к ней (ADR-0026).
+        let (decided, mut points) = (left(point, &mark), self.ready(&of));
+        points.retain(|left| left.epoch <= mark.epoch && left.point != decided.point);
+        points.push(decided);
         let ports = self.all.ports.iter().filter_map(|port| {
             let (net, number) = decision.ports.get(port.id.as_ref())?;
             let mut port = port.clone();

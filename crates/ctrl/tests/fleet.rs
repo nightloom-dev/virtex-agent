@@ -66,6 +66,9 @@ type Holds = Arc<Mutex<Option<(String, Arc<Notify>)>>>;
 /// Машина, сигнал «прочитана» и сигнал, после которого прочитанное отдают.
 type Late = Arc<Mutex<Option<(String, Arc<Notify>, Arc<Notify>)>>>;
 
+/// Сигнал «вызов дошёл» и сигнал, после которого его исполняют.
+type Gate = (Arc<Notify>, Arc<Notify>);
+
 /// Подделка и сколько ещё машин в ней умрёт, едва запустившись.
 type Losing = (Arc<Fake>, u32);
 
@@ -135,6 +138,8 @@ struct Wrapped {
     pool: Arc<Mutex<Option<Result<Pool, Failure>>>>,
     /// Сколько раз о нём спросили.
     pool_asked: Arc<AtomicU32>,
+    /// Придерживает следующий `Seal`.
+    seal: Arc<Mutex<Option<Gate>>>,
 }
 
 /// Действие и который раз оно сделано.
@@ -338,6 +343,11 @@ impl Inside for Wrapped {
         if self.agent.mute.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let held = self.seal.lock().unwrap().take_if(|_| method == SealRequest::METHOD);
+        if let Some((sealing, go)) = held {
+            sealing.notify_one();
+            go.notified().await;
+        }
         let answer = self.act(method, self.real.call(machine, method, request)).await;
         let lag = self.agent.lag.lock().unwrap().take_if(|_| status);
         if let Some(lag) = lag {
@@ -438,9 +448,9 @@ impl Cloud for Wrapped {
         Ok(all)
     }
 
-    async fn set_window(&self, machine: &str, kind: Option<WindowKind>) -> Result<(), Failure> {
+    async fn set_window(&self, machine: &str, window: Option<(WindowKind, u64)>) -> Result<(), Failure> {
         self.together().await;
-        self.act("set_window", self.real.set_window(machine, kind)).await
+        self.act("set_window", self.real.set_window(machine, window)).await
     }
 
     async fn set_standby(&self, machine: &str, standby: &str, begun: Option<(&str, u64)>) -> Result<(), Failure> {
@@ -448,8 +458,13 @@ impl Cloud for Wrapped {
         self.act("set_standby", self.real.set_standby(machine, standby, begun)).await
     }
 
-    async fn restore_marks(&self, machine: &str, marks: &[(&str, String)]) -> Result<bool, Failure> {
-        self.act("restore_marks", self.real.restore_marks(machine, marks)).await
+    async fn restore_marks(
+        &self,
+        machine: &str,
+        marks: &[(&str, String)],
+        window: &(dyn Fn() -> Option<(WindowKind, u64)> + Sync),
+    ) -> Result<bool, Failure> {
+        self.act("restore_marks", self.real.restore_marks(machine, marks, window)).await
     }
 
     async fn set_failed(&self, machine: &str, words: &str) -> Result<(), Failure> {
@@ -624,6 +639,7 @@ async fn rig(settings: Settings) -> Rig {
         together: Arc::default(),
         pool: Arc::default(),
         pool_asked: Arc::default(),
+        seal: Arc::default(),
     };
     let (link, fleet) = fleet_of(&cloud, settings);
     let (releases, fault, past, mute, dies, promotes) = Default::default();
@@ -1083,11 +1099,8 @@ async fn restarted_agent_refuses_release_and_the_next_epoch_opens_the_output() {
     rig.fake.set_delays(Delays { ready: Duration::from_millis(400), ..Delays::default() });
     rig.dirty(&host, &machine, "old").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let guest = rig.client.machine(machine.as_str());
-    guest.remove_service(GUEST_SERVICE).await.expect("снять");
-    guest.add_service(UsesService::new(GUEST_SERVICE)).await.expect("поставить");
+    rig.agent_restarts(&machine).await;
     rig.fake.set_delays(Delays::default());
-    rig.status(&machine).await;
     rig.dirty(&host, &machine, "new").await;
     rig.released(&machine).await;
     // Очередь убитого агента пропала вместе с ним.
@@ -1405,10 +1418,7 @@ async fn point_that_got_ready_after_the_verdict_is_not_taken_by_the_next_control
 async fn twin_of_the_decided_point_is_not_taken_by_the_next_controller() {
     let Doomed { mut rig, unit, hosts, old, .. } = doomed(settings()).await;
     let decided = rig.unit().point;
-    let labels = rig.client.point(decided.as_str()).get().await.expect("точка").labels;
-    let twin = rig.client.machine(unit.as_str()).capture();
-    let twin = labels.into_iter().fold(twin, |twin, (key, value)| twin.label(key, value)).await.expect("двойник").id;
-    rig.client.point(&twin).ready().await.expect("готов");
+    rig.twin(&unit, &decided).await;
 
     rig.cloud.kill.arm(Some(("raise".to_owned(), 1)));
     rig.fake.kill_vmm(&unit).expect("VMM убит");
@@ -3710,10 +3720,7 @@ async fn protection_of_a_raised_machine_ends_with_nothing_left_of_the_old_one() 
 async fn new_protection_starts_from_the_term_the_agent_remembers() {
     let mut rig = rig(settings()).await;
     let machine = rig.machine().await;
-    rig.cloud.add_guest(&machine).await.expect("агент");
-    let seal = SealRequest { term: 2, epoch: 1 }.encode_to_vec();
-    rig.status(&machine).await;
-    rig.cloud.real.call(&machine, guard::SEAL, seal).await.expect("Seal прошлого поколения");
+    rig.sealed_before(&machine, 2, 1).await;
     let _host = rig.host(0).await;
     rig.protected(&machine).await;
     assert_eq!(rig.unit().term, 2);
@@ -3806,7 +3813,7 @@ async fn labels_erased_by_the_off_label_stay_erased() {
     assert_eq!(rig.record(&machine).await.labels, off);
     // `off` мог появиться и после записи, по которой решили возвращать: запись перечитывается.
     let marks = [("lazarus.standby", WORKERS[1].to_owned())];
-    assert!(!rig.cloud.restore_marks(&machine, &marks).await.expect("кластер"));
+    assert!(!rig.cloud.restore_marks(&machine, &marks, &|| None).await.expect("кластер"));
     assert_eq!(rig.record(&machine).await.labels, off);
 }
 
@@ -4981,8 +4988,8 @@ impl Restarted {
         let mut stray = Vec::new();
         let users: Vec<_> = machines.iter().filter(|machine| !machine.labels.contains_key("lazarus")).collect();
         stray.extend(users.iter().filter(|user| user.id.as_ref() != machine).map(|user| user.id.to_string()));
-        let window = users.iter().filter_map(|user| user.labels.get("lazarus.window"));
-        stray.extend(window.map(|kind| format!("метка окна {kind}")));
+        let window = users.iter().flat_map(|user| &user.labels).filter(|(key, _)| key.starts_with("lazarus.window"));
+        stray.extend(window.map(|(key, value)| format!("метка окна {key}={value}")));
         let (own, foreign): (Vec<_>, Vec<_>) = points.iter().partition(|point| point.of.as_ref() == machine);
         stray.extend(foreign.iter().map(|point| format!("{} машины {}", point.id, point.of.as_ref())));
         // Базовая точка и последняя.
@@ -5203,4 +5210,235 @@ async fn controller_killed_after_any_step_of_an_epoch_or_a_window_is_replaced_wi
             "{how:?}: {steps:?}"
         );
     }
+}
+
+/// Кто защищает машину после прежнего запуска.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Новый запуск продолжает защиту.
+    Run,
+    /// Продолжить он не смог, и `Protect` позвали заново.
+    Refused,
+    /// Метки стёрли, пока контроллера не было: защиту он не нашёл, и `Protect` позвали заново.
+    Erased,
+}
+
+/// Номера эпох и метки после рестарта контроллера (ADR-0026).
+impl Rig {
+    /// Агента перезапустили: загрузка прежняя, а запечатанных эпох он не помнит.
+    async fn agent_restarts(&self, machine: &str) {
+        let guest = self.client.machine(machine);
+        guest.remove_service(GUEST_SERVICE).await.expect("снять");
+        guest.add_service(UsesService::new(GUEST_SERVICE)).await.expect("поставить");
+        assert_eq!(self.status(machine).await.sealed, 0);
+    }
+
+    /// Агент машины, ещё не защищённой, уже запечатал эту эпоху.
+    async fn sealed_before(&self, machine: &str, term: u64, epoch: u64) {
+        self.cloud.add_guest(machine).await.expect("агент");
+        self.status(machine).await;
+        let seal = SealRequest { term, epoch }.encode_to_vec();
+        self.cloud.real.call(machine, guard::SEAL, seal).await.expect("Seal прошлой защиты");
+    }
+
+    /// Ещё одна готовая точка машины с метками этой: её снял опоздавший повтор `Capture`.
+    async fn twin(&self, machine: &str, point: &str) -> String {
+        let labels = self.client.point(point).get().await.expect("точка").labels;
+        let twin = self.client.machine(machine).capture();
+        let twin = labels.into_iter().fold(twin, |twin, (key, value)| twin.label(key, value)).await.expect("двойник");
+        self.client.point(&twin.id).ready().await.expect("готов");
+        twin.id.to_string()
+    }
+
+    /// Следующий `Seal` не исполнится, пока тест не даст второй сигнал; первый — `Seal` дошёл.
+    fn hold_seal(&self) -> Gate {
+        let gate = Gate::default();
+        *self.cloud.seal.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// `Capture` эпохи с придержанным `Seal` застревает в пути. Отдаёт его метки.
+    async fn capture_sticks(&self, machine: &str, (sealing, go): Gate) -> Mark {
+        tokio::time::timeout(WITHIN, sealing.notified()).await.expect("Seal дошёл");
+        *self.cloud.hangs.lock().unwrap() = Some(machine.to_owned());
+        let before = self.status(machine).await;
+        go.notify_one();
+        tokio::time::timeout(WITHIN, async { while self.status(machine).await.sealed == before.sealed {} })
+            .await
+            .expect("эпоха запечатана");
+        let StatusAnswer { sealed: epoch, boot_id, .. } = self.status(machine).await;
+        Mark { term: self.unit().term, epoch, boot_id }
+    }
+
+    /// Перезапускаются и агент, и контроллер, а `Capture` прежнего запуска с метками `late` кластер исполняет, когда новый
+    /// уже прочитал точки, но ещё не запечатал свою эпоху. Выпущенное новым переживает смерть машины, чужая точка удалена.
+    async fn outlives_a_late_capture(&mut self, hosts: [Option<Host>; 2], late: Mark, next: Next) {
+        let Unit { unit, machine, .. } = self.unit();
+        self.agent_restarts(&machine).await;
+        *self.cloud.hangs.lock().unwrap() = None;
+        let (sealing, go) = self.hold_seal();
+        if next == Next::Erased {
+            self.cloud.kill.dead.store(true, Ordering::SeqCst);
+            self.erase(&machine).await;
+        } else if next == Next::Refused {
+            *self.fault.lock().unwrap() = "правило не встало".into();
+        }
+        let _hosts = relieve(self, hosts).await;
+        if next == Next::Refused {
+            self.state(&unit, State::Failed).await;
+            self.fault.lock().unwrap().clear();
+        }
+        if next != Next::Run {
+            self.fleet.protect(&machine, WORKERS[1]);
+        }
+        tokio::time::timeout(WITHIN, sealing.notified()).await.expect("Seal нового запуска");
+        let point = self.cloud.capture(&machine, &late).await.expect("опоздавший Capture").id;
+        self.client.point(&point).ready().await.expect("готова");
+        self.fake.packet(&machine, "after").expect("пакет");
+        go.notify_one();
+
+        let base = self.epoch(&unit).await.epoch;
+        let sent = self.fake.sent(&machine);
+        assert!(sent.contains(&"after".to_owned()), "{sent:?}");
+        if next == Next::Run {
+            self.points_settle(&machine, 1).await;
+            assert_eq!(self.marked(&machine).await, [base]);
+        }
+        self.fake.kill_vmm(&machine).expect("VMM убит");
+        self.failed_over(&unit).await;
+        let written = self.fake.written(&self.unit().machine);
+        let lost = sent.iter().any(|packet| !written.contains(packet));
+        assert!(!lost, "{next:?}, {late:?}, {base}: {sent:?}, в памяти {written:?}");
+        assert!(base > late.epoch, "{base} после {late:?}");
+    }
+
+    /// Человек поставил свою метку через `--label` и стёр наши.
+    async fn erase(&self, machine: &str) {
+        self.client.machine(machine).update().label("owner", "me").await.expect("метка");
+    }
+
+    /// Ждёт, пока стёртые метки не вернутся, и отдаёт их.
+    async fn labels_back(&self, machine: &str) -> BTreeMap<String, String> {
+        tokio::time::timeout(WITHIN, async {
+            loop {
+                let labels = self.record(machine).await.labels;
+                if labels.contains_key("lazarus.standby") {
+                    return labels;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("метки возвращены")
+    }
+}
+
+/// Пустая эпоха занимает номер, а точки не оставляет. Девятую подряд снимают: иначе застрявшая шла бы под номером, с
+/// которого начинает новый запуск.
+#[tokio::test]
+async fn late_capture_of_the_former_run_is_not_taken_for_a_point_of_the_new_one() {
+    for (empties, next) in [(0, Next::Run), (1, Next::Run), (8, Next::Run), (9, Next::Run), (0, Next::Erased)] {
+        let mut rig = rig(settings()).await;
+        let (unit, hosts, _port) = served(&mut rig).await;
+        let host = hosts[0].as_ref().expect("хост");
+        rig.dirty(host, &unit, "before").await;
+        let known = rig.released(&unit).await.epoch;
+        let boot_id = rig.status(&unit).await.boot_id;
+        for n in 1..=empties {
+            host.says_dirty(&unit, boot_id.clone());
+            tokio::time::timeout(WITHIN, async { while rig.status(&unit).await.sealed < known + n {} })
+                .await
+                .expect("пустая эпоха");
+        }
+        let held = rig.hold_seal();
+        rig.dirty(host, &unit, "held").await;
+        let late = rig.capture_sticks(&unit, held).await;
+        assert_eq!(late.epoch, known + empties + 1);
+        rig.outlives_a_late_capture(hosts, late, next).await;
+    }
+}
+
+/// Застрял снимок самой первой базовой точки: номеров не помнит ничто, и первая защита их пропускать не должна.
+#[tokio::test]
+async fn late_capture_of_the_first_point_is_not_taken_for_a_point_of_the_new_run() {
+    for next in [Next::Run, Next::Refused] {
+        let mut rig = rig(settings()).await;
+        let (unit, hosts, _port) = placed(&mut rig).await;
+        let held = rig.hold_seal();
+        rig.fleet.protect(&unit, WORKERS[1]).recv().await.expect("ответ").expect("Protect");
+        let late = rig.capture_sticks(&unit, held).await;
+        rig.outlives_a_late_capture(hosts, late, next).await;
+    }
+}
+
+/// То же посреди failover: застрял снимок базовой точки новой машины, и у неё самой о номерах не помнит ничто.
+#[tokio::test]
+async fn late_capture_of_a_raised_machine_is_not_taken_for_a_point_of_the_new_run() {
+    let mut rig = rig(settings()).await;
+    let (unit, hosts, _port) = placed(&mut rig).await;
+    rig.sealed_before(&unit, 1, 100).await;
+    rig.protected(&unit).await;
+    rig.dirty(hosts[0].as_ref().expect("хост"), &unit, "before").await;
+    let known = rig.released(&unit).await.epoch;
+    assert!(known > 100);
+    let held = rig.hold_seal();
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.state(&unit, State::Restoring).await;
+    rig.state(&unit, State::Arming).await;
+    let machine = rig.unit().machine;
+    let late = rig.capture_sticks(&machine, held).await;
+    assert_eq!((late.term, late.epoch), (2, known + 1));
+    rig.outlives_a_late_capture(hosts, late, Next::Run).await;
+}
+
+/// Полное окно удалило все точки, агент и контроллер перезапустились: номера помнит только метка окна, и стёртой она
+/// возвращается вместе с ним.
+#[tokio::test]
+async fn new_run_after_a_full_window_numbers_epochs_above_the_released_ones() {
+    for erased in [false, true] {
+        let mut rig = rig(brisk(pairs(1))).await;
+        let machine = rig.machine().await;
+        let hosts = [rig.host(0).await, rig.host(1).await];
+        rig.sealed_before(&machine, 1, 100).await;
+        rig.protected(&machine).await;
+        assert_eq!(rig.stuck_window(&hosts[0]).await.kind(), WindowKind::Full);
+        let released = rig.releases.lock().unwrap().iter().map(|release| release.epoch).max().expect("Release");
+        assert!(released > 100);
+        if erased {
+            rig.erase(&machine).await;
+            rig.labels_back(&machine).await;
+        }
+        rig.agent_restarts(&machine).await;
+        *rig.cloud.hangs.lock().unwrap() = None;
+        let hosts = relieve(&mut rig, hosts).await;
+        rig.state(&machine, State::Compacting).await;
+        let base = rig.epoch(&machine).await.epoch;
+        assert!(base > released, "{base} после {released}");
+        rig.dirty(&hosts[0], &machine, "after").await;
+        rig.released(&machine).await;
+        // Окно кончилось: его меток нет ни на машине, ни на точках, снятых в нём.
+        let (now, points) = (rig.record(&machine).await, rig.cloud.points(&machine).await.expect("точки"));
+        let labels = points.iter().map(|point| &point.labels).chain([&now.labels]);
+        assert!(labels.flatten().all(|(key, _)| !key.starts_with("lazarus.window")));
+    }
+}
+
+/// Решение записано на точку, снятую после перезагрузки, а вторая точка той же эпохи годная (ADR-0026).
+#[tokio::test]
+async fn good_twin_of_the_decided_point_is_raised_by_the_next_controller() {
+    let Doomed { mut rig, unit, hosts, old, .. } = doomed(settings()).await;
+    let (good, boot) = (rig.unit().point, rig.status(&unit).await.boot_id);
+    rig.cloud.kill.dead.store(true, Ordering::SeqCst);
+    rig.reboot(WORKERS[0]);
+    tokio::time::timeout(WITHIN, async { while rig.status(&unit).await.boot_id == boot {} }).await.expect("загрузка");
+    let bad = rig.twin(&unit, &good).await;
+    rig.cloud.real.decide(&bad, &decision(&unit)).await.expect("решение");
+
+    let _hosts = relieve(&mut rig, hosts).await;
+    rig.state(&unit, State::Protected).await;
+    let Unit { machine, term, .. } = rig.unit();
+    // Из точки с решением подняли дважды: загрузка оба раза одна и та же, не та.
+    assert_eq!((rig.fake.written(&machine), term), (vec!["before".to_owned()], 4));
+    assert_eq!(rig.record(&machine).await.labels["lazarus.point"], good);
+    rig.gone(&old).await;
 }
