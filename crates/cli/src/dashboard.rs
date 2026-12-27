@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::json::state_name;
-use crate::table::clean;
+use crate::table::{clean, open_window};
 
 /// Меньше — вместо экрана просьба увеличить окно.
 const MIN: (u16, u16) = (100, 30);
@@ -249,7 +249,7 @@ impl Model {
             })
             .collect();
         lines.push(Line::raw(format!("chain {chain}/{LAYERS} {cells}  mark at {GENERATION}")));
-        lines.push(unit.window.as_ref().map_or_else(Line::default, |window| {
+        lines.push(open_window(unit).map_or_else(Line::default, |window| {
             let open = self.now_us.saturating_sub(window.since_us) as f64 / 1e6;
             let base = track.window.map_or(unit.epoch, |(_, base)| base);
             let then = match window.kind() {

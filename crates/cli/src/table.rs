@@ -1,12 +1,17 @@
 //! Таблица `lazarus status`: годится для видео вместо дашборда (A-28).
 
-use contracts::lazarus::{UnitsAnswer, Window, WindowKind};
+use contracts::lazarus::{State, Unit, UnitsAnswer, Window, WindowKind};
 
 use crate::json::{kind_name, reason_name, state_name};
 
 /// Строка с сервера не должна управлять терминалом.
 pub fn clean(text: &str) -> String {
     text.replace(char::is_control, " ")
+}
+
+/// Окно, которое идёт. У потерянной машины (FAILED) поле остаётся, но окна уже нет: она не защищена и не работает.
+pub fn open_window(unit: &Unit) -> Option<&Window> {
+    unit.window.as_ref().filter(|_| unit.state() != State::Failed)
 }
 
 /// Колонки по самой длинной ячейке, через два пробела.
@@ -38,7 +43,7 @@ pub fn render(answer: &UnitsAnswer, asked: &str) -> String {
     let mut notes = String::new();
     for unit in &answer.units {
         let machine = clean(&unit.machine);
-        let window = unit.window.as_ref().map(|window| {
+        let window = open_window(unit).map(|window| {
             let (kind, reason) = (kind_name(window.kind), reason_name(window.reason));
             let open = open_for(window, answer.now_us);
             let lost = match window.kind() {

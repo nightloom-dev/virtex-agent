@@ -27,7 +27,7 @@ const TOKEN: &str = "operator-secret-0123";
 
 #[derive(Default)]
 struct Script {
-    /// `Protect` и `Status`, которые остаются без ответа: по счёту с нуля.
+    /// Вызовы, которые остаются без ответа: по счёту с нуля.
     mute: std::ops::Range<usize>,
     /// Соединение рвут, пока такой вызов висит.
     cut: Option<Arc<Notify>>,
@@ -88,7 +88,7 @@ impl Operator for Fake {
     async fn events(&self, request: Request<EventsRequest>) -> Result<Response<Self::EventsStream>, Status> {
         check(&request)?;
         let EventsRequest { after, follow, run } = request.into_inner();
-        self.0.asked.lock().unwrap().push(format!("events {after} {follow} {run}"));
+        self.asked(format!("events {after} {follow} {run}")).await;
         let events: Vec<_> = self.0.events.iter().cloned().map(Ok).collect();
         Ok(Response::new(tokio_stream::iter(events)))
     }
@@ -177,11 +177,14 @@ const PROTECT: [&str; 4] = ["protect", "mch_a", "--standby", "worker-2"];
 
 #[tokio::test]
 async fn protect_waits_until_the_unit_is_protected() {
-    let stand = stand(states(&[State::Arming, State::Arming, State::Protected])).await;
+    let stand = stand(states(&[State::Arming, State::Arming, State::Arming, State::Protected])).await;
     let (ok, out, err) = stand.run(&PROTECT).await;
     assert!(ok, "{err}");
     assert_eq!(out, "mch_a: PROTECTED, standby worker worker-2\n");
-    assert_eq!(stand.asked(), ["protect mch_a worker-2", "status mch_a", "status mch_a", "status mch_a"]);
+    assert_eq!(
+        stand.asked(),
+        ["status mch_a", "protect mch_a worker-2", "status mch_a", "status mch_a", "status mch_a"]
+    );
     assert_eq!(stand.script.statuses.lock().unwrap().len(), 1, "ответили раньше PROTECTED");
 
     let (ok, out, _) = stand.run(&[&PROTECT[..], &["--json"]].concat()).await;
@@ -191,7 +194,7 @@ async fn protect_waits_until_the_unit_is_protected() {
 
 #[tokio::test]
 async fn protect_prints_why_it_was_refused_or_failed() {
-    let refused = stand(Script { refuse: Some("the machine is not oci"), ..Script::default() }).await;
+    let refused = stand(Script { refuse: Some("the machine is not oci"), ..states(&[State::Arming]) }).await;
     let (ok, out, err) = refused.run(&PROTECT).await;
     assert!(!ok && out.is_empty());
     assert_eq!(err, "lazarus: the controller refused (FailedPrecondition): the machine is not oci\n");
@@ -203,7 +206,7 @@ async fn protect_prints_why_it_was_refused_or_failed() {
         turned("mch_a", State::Fencing, "a later transition"),
         turned("mch_b", State::Failed, "another machine"),
     ];
-    let failed = stand(Script { events, ..states(&[State::Arming, State::Failed]) }).await;
+    let failed = stand(Script { events, ..states(&[State::Arming, State::Arming, State::Failed]) }).await;
     let (ok, _, err) = failed.run(&PROTECT).await;
     assert!(!ok);
     assert_eq!(err, "lazarus: protection failed: no base point\n");
@@ -215,7 +218,7 @@ async fn protect_prints_why_it_was_refused_or_failed() {
 #[tokio::test]
 async fn protect_says_that_the_protection_was_removed() {
     let events = vec![turned("mch_a", State::Unspecified, "label lazarus.protect=off")];
-    let statuses = Mutex::new(VecDeque::from([answer(vec![unit(State::Arming)]), answer(vec![])]));
+    let statuses = Mutex::new(VecDeque::from([answer(vec![]), answer(vec![unit(State::Arming)]), answer(vec![])]));
     let gone = stand(Script { events, statuses, ..Script::default() }).await;
     let (ok, _, err) = gone.run(&[&PROTECT[..], &["--timeout", "3"]].concat()).await;
     assert_eq!((ok, err.as_str()), (false, "lazarus: protection was removed: label lazarus.protect=off\n"));
@@ -225,6 +228,7 @@ async fn protect_says_that_the_protection_was_removed() {
 async fn a_restarted_controller_that_has_not_read_the_labels_yet_removed_nothing() {
     let restarted = |units| Ok(UnitsAnswer { run: "r2".into(), ..answer(units).unwrap() });
     let statuses = VecDeque::from([
+        answer(vec![]),
         answer(vec![unit(State::Arming)]),
         restarted(vec![]),
         restarted(vec![]),
@@ -236,15 +240,22 @@ async fn a_restarted_controller_that_has_not_read_the_labels_yet_removed_nothing
 
     // Пустой список запуска, в котором машины ещё не видели, тоже не снятие защиты; увидели и пропала — снятие.
     let statuses = VecDeque::from([
+        answer(vec![]),
         answer(vec![unit(State::Arming)]),
         restarted(vec![]),
         restarted(vec![unit(State::Arming)]),
         restarted(vec![]),
     ]);
     let stand = self::stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
-    let (ok, _, err) = stand.run(&PROTECT).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "5"]].concat()).await;
     assert_eq!((ok, err.as_str()), (false, "lazarus: protection was removed: no reason given, see lazarus events\n"));
-    assert_eq!(stand.asked().iter().filter(|asked| asked.starts_with("status")).count(), 4);
+    assert_eq!(stand.asked().iter().filter(|asked| asked.starts_with("status")).count(), 5);
+
+    // Пустой список в самом первом ответе после Protect — тоже.
+    let statuses = VecDeque::from([answer(vec![]), answer(vec![]), answer(vec![unit(State::Protected)])]);
+    let stand = self::stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "5"]].concat()).await;
+    assert!(ok, "{err}");
 }
 
 #[tokio::test]
@@ -258,29 +269,100 @@ async fn protect_gives_up_after_the_timeout() {
 #[tokio::test]
 async fn protect_asks_again_after_a_lost_answer_or_connection() {
     for cut in [None, Some(Arc::new(Notify::new()))] {
-        let script = states(&[State::Arming, State::Protected]);
-        let mut stand = stand(Script { mute: 2..3, cut: cut.clone(), ..script }).await;
+        let script = states(&[State::Arming, State::Arming, State::Protected]);
+        let mut stand = stand(Script { mute: 3..4, cut: cut.clone(), ..script }).await;
         if let Some(cut) = cut {
-            stand.address = severable(stand.address.clone(), cut).await;
+            stand.address = severable(stand.address.clone(), cut, 0).await;
         }
         let (ok, _, err) = stand.run(&PROTECT).await;
         assert!(ok, "{err}");
-        assert_eq!(stand.asked().len(), 4, "{:?}", stand.asked());
+        assert_eq!(stand.asked().len(), 5, "{:?}", stand.asked());
     }
 }
 
 #[tokio::test]
 async fn protect_stops_at_a_refusal_and_names_the_silence_when_the_time_is_up() {
-    let statuses = VecDeque::from([answer(vec![unit(State::Arming)]), Err(Status::unavailable("not ready"))]);
+    let arming = || answer(vec![unit(State::Arming)]);
+    let statuses = VecDeque::from([arming(), Err(Status::unavailable("not ready"))]);
     let refused = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
     let (ok, _, err) = refused.run(&PROTECT).await;
     assert_eq!((ok, err.as_str()), (false, "lazarus: the controller refused (Unavailable): not ready\n"));
 
-    let silent = stand(Script { mute: 1..usize::MAX, ..Script::default() }).await;
+    let silent = stand(Script { mute: 2..usize::MAX, ..states(&[State::Arming]) }).await;
     let (ok, _, err) = silent.run(&[&PROTECT[..], &["--timeout", "4"]].concat()).await;
     assert!(!ok);
     let why = "within 4 s (state: unknown; the controller is unreachable (DeadlineExceeded): no answer to Status)";
     assert!(err.contains(why), "{err}");
+}
+
+/// Ответ на `Protect` (вызов 1, после первого `Status`) теряется вместе с соединением; `down` — сколько потом не принимают.
+async fn cut_on_protect(script: Script, down: usize) -> Stand {
+    let cut = Arc::new(Notify::new());
+    let mut stand = stand(Script { mute: 1..2, cut: Some(cut.clone()), ..script }).await;
+    stand.address = severable(stand.address.clone(), cut, down).await;
+    stand
+}
+
+#[tokio::test]
+async fn protect_is_repeated_after_a_broken_connection_or_a_restart() {
+    let restarted = Ok(UnitsAnswer { run: "r2".into(), ..answer(vec![unit(State::Protected)]).unwrap() });
+    for (down, after) in [(0, answer(vec![unit(State::Protected)])), (3, restarted)] {
+        let statuses = Mutex::new(VecDeque::from([answer(vec![]), after]));
+        let stand = cut_on_protect(Script { statuses, ..Script::default() }, down).await;
+        let (ok, out, err) = stand.run(&PROTECT).await;
+        assert!(ok, "{err}");
+        assert_eq!(out, "mch_a: PROTECTED, standby worker worker-2\n");
+        let protect = "protect mch_a worker-2";
+        assert_eq!(stand.asked(), ["status mch_a", protect, protect, "status mch_a"]);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_protect_stops_at_a_refusal() {
+    let script = Script { refuse: Some("a failover is running"), ..states(&[State::Arming]) };
+    let stand = cut_on_protect(script, 0).await;
+    let (ok, _, err) = stand.run(&PROTECT).await;
+    let refused = "lazarus: the controller refused (FailedPrecondition): a failover is running\n";
+    assert_eq!((ok, err.as_str()), (false, refused));
+    assert_eq!(stand.asked().len(), 3, "{:?}", stand.asked());
+}
+
+#[tokio::test]
+async fn protect_names_the_lost_link_when_the_controller_does_not_come_back() {
+    let stand = cut_on_protect(states(&[State::Arming]), usize::MAX).await;
+    let (ok, _, err) = stand.run(&[&PROTECT[..], &["--timeout", "2"]].concat()).await;
+    assert!(!ok);
+    assert!(err.contains("within 2 s (state: unknown; the controller is unreachable ("), "{err}");
+}
+
+#[tokio::test]
+async fn protect_does_not_wait_for_a_controller_that_never_answered() {
+    let stand = stand(Script { mute: 0..usize::MAX, ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&PROTECT).await;
+    let silent = "lazarus: the controller is unreachable (DeadlineExceeded): no answer to Status\n";
+    assert_eq!((ok, err.as_str()), (false, silent));
+    assert_eq!(stand.asked(), ["status mch_a"]);
+}
+
+#[tokio::test]
+async fn events_without_an_answer_are_unreachable() {
+    let stand = stand(Script { mute: 0..1, ..Script::default() }).await;
+    let (ok, _, err) = stand.run(&["events"]).await;
+    let silent = "lazarus: the controller is unreachable (DeadlineExceeded): no answer to Events\n";
+    assert_eq!((ok, err.as_str()), (false, silent));
+}
+
+#[tokio::test]
+async fn a_lost_machine_has_no_open_window() {
+    let mut failed = unit(State::Failed);
+    failed.window = Some(Window { kind: 2, reason: 1, since_us: 6_800_000 });
+    failed.alarm = "the machine is lost".into();
+    let stand =
+        stand(Script { statuses: Mutex::new(VecDeque::from([answer(vec![failed])])), ..Script::default() }).await;
+    let (ok, out, err) = stand.run(&["status"]).await;
+    assert!(ok, "{err}");
+    assert!(out.lines().nth(1).unwrap().ends_with("worker-2  -"), "{out}");
+    assert!(!out.contains("!! WINDOW") && out.contains("!! ALARM mch_a: the machine is lost\n"), "{out}");
 }
 
 #[tokio::test]
@@ -415,17 +497,23 @@ async fn an_unreachable_controller_is_an_error() {
     assert!(!err.contains(TOKEN));
 }
 
-/// Пропускает байты к `to`, пока не позовут `cut`; тогда закрывает оба соединения и ждёт новое.
-async fn severable(to: String, cut: Arc<Notify>) -> String {
+/// Пропускает байты к `to`, пока не позовут `cut`; тогда закрывает оба соединения, ещё `down` новых закрывает сразу (так
+/// выглядит перезапуск) и пропускает дальше.
+async fn severable(to: String, cut: Arc<Notify>, down: usize) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
+        let mut refused = 0;
         loop {
             let (mut client, _) = listener.accept().await.unwrap();
+            if refused > 0 {
+                refused -= 1;
+                continue;
+            }
             let mut server = tokio::net::TcpStream::connect(&to).await.unwrap();
             tokio::select! {
                 _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                () = cut.notified() => {}
+                () = cut.notified() => refused = down,
             }
         }
     });
@@ -436,7 +524,7 @@ async fn severable(to: String, cut: Arc<Notify>) -> String {
 async fn a_broken_connection_is_not_called_a_refusal() {
     let cut = Arc::new(Notify::new());
     let mut stand = stand(Script { mute: 0..1, cut: Some(cut.clone()), ..Script::default() }).await;
-    stand.address = severable(stand.address.clone(), cut).await;
+    stand.address = severable(stand.address.clone(), cut, 0).await;
     let (ok, _, err) = stand.run(&PROTECT).await;
     assert!(!ok);
     assert!(err.starts_with("lazarus: the controller is unreachable ("), "{err}");
