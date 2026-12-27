@@ -3925,12 +3925,18 @@ async fn machine_that_stops_in_time_is_removed_with_its_cards() {
     assert_eq!(times("detach"), 0, "{done:?}");
 }
 
-/// Новую машину теряют так же: пропала с воркера раньше, чем ответил её агент.
-#[tokio::test]
-async fn new_machine_stranded_before_its_agent_answers_is_raised_again() {
+/// Первую машину потеряли, новая запущена, но её агент молчит.
+async fn silent_new_machine() -> (Doomed, virtax::Machine) {
     let mut case = doomed(hasty()).await;
     *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
     let lost = case.stuck().await;
+    (case, lost)
+}
+
+/// Новую машину теряют так же: пропала с воркера раньше, чем ответил её агент.
+#[tokio::test]
+async fn new_machine_stranded_before_its_agent_answers_is_raised_again() {
+    let (mut case, lost) = silent_new_machine().await;
     case.rig.strand(WORKERS[1], lost.id.as_ref());
     *case.rig.cloud.agent.refusal.lock().unwrap() = None;
     case.rig.state(&case.unit, State::Fencing).await;
@@ -4023,9 +4029,7 @@ impl Doomed {
 /// Диски застрявшей ещё держит она сама: точек первой машины, `E_last` тоже, они не задерживают.
 #[tokio::test]
 async fn new_controller_detaches_the_stranded_new_machine_and_removes_the_points_of_the_first() {
-    let mut case = doomed(hasty()).await;
-    *case.rig.cloud.agent.refusal.lock().unwrap() = Some((Code::Unavailable, u32::MAX));
-    let lost = case.stuck().await;
+    let (mut case, lost) = silent_new_machine().await;
     case.succeeded_before_fenced(&lost).await;
     case.rig.gone(&case.old).await;
     case.rig.let_go(1, &lost).await;
