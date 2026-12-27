@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fate::{ALWAYS, Fate, Lists, Look, NEVER, Register, Write};
 use crate::history::{Op, Outcome, Record};
 use crate::summary::{Client, UPTIME_BACK};
-
-const NEVER: i64 = i64::MAX;
-const ALWAYS: i64 = i64::MIN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Kind {
@@ -211,30 +209,11 @@ impl Failures<'_> {
     }
 }
 
-struct Write {
-    call: i64,
-    /// Ответ на подтверждённую запись, иначе `NEVER`.
-    ack: i64,
-    failed: bool,
-    /// С какого момента значение точно есть: подтверждение или первое чтение.
-    since: i64,
-    /// Самый поздний вызов среди записи и чтений этого значения.
-    last_call: i64,
-}
-
 struct Read<'a> {
     /// Не раньше вызова любой записи, которую чтение вернуло.
     call: i64,
     ret: i64,
     values: Vec<&'a str>,
-}
-
-/// Чтение регистра вместе с записью прочитанного значения.
-struct Seen<'a> {
-    read: &'a Read<'a>,
-    write: &'a Write,
-    /// Самый ранний вызов записи среди значений, которые вернулись позже этого чтения.
-    later: i64,
 }
 
 /// Проверяет историю. `Err` — история составлена неверно, судить по ней нельзя.
@@ -309,7 +288,7 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
             Op::Write(v) | Op::Append(v) => {
                 let ack = if r.outcome == Outcome::Ok { ret } else { NEVER };
                 let failed = r.outcome == Outcome::Fail;
-                let write = Write { call: r.call_us, ack, failed, since: ack, last_call: r.call_us };
+                let write = Write { call: r.call_us, ack, failed, since: ack, last_call: r.call_us, last_ret: ALWAYS };
                 if writes.insert(v, write).is_some() {
                     return Err(format!("ключ {key}: значение {v} записано дважды"));
                 }
@@ -341,6 +320,7 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
                     }
                     w.since = w.since.min(read.ret);
                     w.last_call = w.last_call.max(read.call);
+                    w.last_ret = w.last_ret.max(read.ret);
                     call = call.max(w.call);
                     values.push(v);
                 }
@@ -366,75 +346,27 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
     let mut facts: Vec<(&str, &Write)> =
         writes.iter().filter(|(_, w)| w.since != NEVER).map(|(v, w)| (*v, w)).collect();
     facts.sort_by_key(|(v, w)| (w.since, *v));
-    // Значение -> чтения, которые обязаны были его увидеть и не увидели.
-    let mut missing: BTreeMap<&str, Vec<&Read>> = BTreeMap::new();
-    for read in &kept {
-        let n = facts.partition_point(|(_, w)| w.since < read.call);
-        // Регистр: пропажа — значение, которое появилось не раньше прочитанного и жило после его появления. Из двух
-        // значений в цикле новее то, что увидено позже: так одна аномалия называется один раз. Список: всё, что уже есть.
-        let after = match read.values.first() {
-            Some(v) if !list => writes[v].since,
-            _ => ALWAYS,
-        };
-        // Регистру интересны только появившиеся не раньше `after`: перебирать всё прошлое ключа незачем.
-        let older = &facts[..n];
-        let start = older.partition_point(|(_, w)| w.since < after);
-        let present: HashSet<&str> = read.values.iter().copied().collect();
-        for (v, w) in &older[start..] {
-            if !present.contains(v) && (list || w.last_call > after) {
-                missing.entry(v).or_default().push(read);
-            }
-        }
-    }
-
-    let mut by_ret: Vec<&Read> = kept.iter().collect();
-    by_ret.sort_by_key(|r| r.ret);
-    let mut holders: HashMap<&str, Vec<&Read>> = HashMap::new();
-    for &read in &by_ret {
-        for &v in read.values.iter().filter(|v| missing.contains_key(*v)) {
-            holders.entry(v).or_default().push(read);
-        }
-    }
-    let mut seen: Vec<Seen> = Vec::new();
-    if !list {
-        let mut later = NEVER;
-        for &read in by_ret.iter().rev().filter(|r| !r.values.is_empty()) {
-            let write = &writes[read.values[0]];
-            seen.push(Seen { read, write, later });
-            later = later.min(write.call);
-        }
-        seen.reverse();
-    }
-    for (&v, lacking) in &missing {
+    // Значения, которых нет хотя бы в одном чтении, обязанном их увидеть.
+    let missing = if list { list_fates(&facts, &kept) } else { register_fates(&facts, &kept) };
+    for (&v, fate) in &missing {
         let w = &writes[v];
-        let own = holders.remove(v).unwrap_or_default();
-        let (alive, lacks) = if list { (own.clone(), lacking.clone()) } else { fate(v, w, &seen, lacking) };
-        let (Some(first_lack), Some(gone), Some(gone_again), Some(lacked_until)) = (
-            lacks.iter().map(|r| r.call).min(),
-            lacks.iter().map(|r| r.ret).min(),
-            lacks.iter().map(|r| r.call).max(),
-            lacks.iter().map(|r| r.ret).max(),
-        ) else {
-            continue;
-        };
-        let returned = alive.iter().any(|r| r.call > lacked_until);
-        let kind = if alive.iter().any(|r| r.call > gone && r.ret < gone_again) {
+        let kind = if fate.between {
             Kind::SplitBrain
-        } else if alive.iter().any(|r| r.call > gone) {
+        } else if fate.again {
             Kind::StaleRead
-        } else if own.is_empty() {
+        } else if w.last_ret == ALWAYS {
             Kind::LostWrite
         } else {
             Kind::Rollback
         };
         // Раз больше не возвращалось, по каждому из этих чтений запись была ещё цела.
-        let from = own.iter().chain(&alive).map(|r| r.call).fold(w.call, i64::max);
-        let from = if list { from } else { newer_before(first_lack, from, &writes, &kept, w) };
+        let from = w.last_call.max(fate.alive);
+        let from = if list { from } else { newer_before(fate.first_lack, from, &writes, &kept, w) };
         // Потерю извиняют, только если её извиняет каждый возможный виновник.
-        let (inside, doubtful) = failures.judge(from, gone, w.since);
+        let (inside, doubtful) = failures.judge(from, fate.gone, w.since);
         let in_window = matches!(kind, Kind::LostWrite | Kind::Rollback) && inside;
         let found = named(kind, v);
-        let lost = found.acked && !returned;
+        let lost = found.acked && !fate.returned;
         let unclear = lost && !in_window && doubtful;
         report.violations.push(Violation { lost, in_window, unclear, ..found });
     }
@@ -445,75 +377,25 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
     Ok(())
 }
 
-/// Что стало со значением `v` регистра после первого пропуска: чтения, по которым видно, что оно цело, по порядку ответов — и
-/// его пропуски.
-///
-/// Цело — вернулось оно само или более новое, записанное поверх него. Поверх — значит, к этой записи все пропуски `v`
-/// опровергнуты таким же чтением или их не было; более новое не поверх — тоже пропуск. Если первым после пропуска вернулось
-/// более новое значение, то пропуск — его аномалия, а не `v`: одна называется один раз.
-fn fate<'a>(v: &str, w: &Write, seen: &[Seen<'a>], lacking: &[&'a Read<'a>]) -> (Vec<&'a Read<'a>>, Vec<&'a Read<'a>>) {
-    let (mut alive, mut lacks): (Vec<&Read>, Vec<&Read>) = (Vec::new(), lacking.to_vec());
-    // До какого ответа длились пропуски, начатые не позже `t`: известные заранее и найденные здесь. И самый поздний вызов
-    // среди чтений из `alive`, закончившихся не позже `t`.
-    let (mut known, mut found, mut calls) = (Ladder::default(), Ladder::default(), Ladder::default());
-    lacking.iter().for_each(|r| known.push(r.call, r.ret));
-    // Какого рода последнее чтение и ответ первого из таких подряд, которое целиком позже всех чтений другого рода.
-    let (mut whole, mut sure) = (false, NEVER);
-    for &Seen { read, write: x, later } in &seen[seen.partition_point(|s| s.read.ret < lacking[0].call)..] {
-        let same = std::ptr::eq(x, w);
-        if !same && x.call <= w.since {
-            continue;
-        }
-        // Последний пропуск, который мог случиться раньше записи `x`, и чтение после него, но до неё.
-        let lacked = known.best(x.since).max(found.best(x.since));
-        let fine = same || lacked.is_none_or(|until| calls.best(x.call - 1).is_some_and(|call| call > until));
-        if fine != whole {
-            (whole, sure) = (fine, NEVER);
-        }
-        let other = if fine { known.best(NEVER).max(found.best(NEVER)) } else { alive.last().map(|r| r.ret) };
-        if sure == NEVER && other.is_none_or(|ret| ret < read.call) {
-            sure = read.ret;
-        }
-        if fine {
-            alive.push(read);
-            calls.push(read.ret, read.call);
-        } else {
-            lacks.push(read);
-            found.push(read.call, read.ret);
-        }
-        // Дальше читают только записанное после `sure`: всё это того же рода и ничего не изменит.
-        if later > sure {
-            break;
-        }
-    }
-    // Чтение более нового само пропажи не доказывает: могло случиться и до неё. Если после доказанных пропусков `v` уже не
-    // видели, хватает их.
-    let gone = lacking.iter().map(|r| r.ret).min();
-    if alive.iter().all(|r| Some(r.call) <= gone) {
-        return (alive, lacking.to_vec());
-    }
-    lacks.retain(|lack| {
-        let after = alive.partition_point(|r| r.ret <= lack.ret);
-        alive[after..].iter().find(|r| r.call > lack.ret).is_none_or(|r| r.values == [v])
-    });
-    (alive, lacks)
+/// Пропавшие значения регистра. От новых к старым: будущее старого значения чаще всего уже разобрано на новом.
+fn register_fates<'a>(facts: &[(&'a str, &Write)], reads: &[Read<'a>]) -> BTreeMap<&'a str, Fate> {
+    let place: HashMap<&str, usize> = facts.iter().enumerate().map(|(i, (v, _))| (*v, i)).collect();
+    let writes: Vec<&Write> = facts.iter().map(|(_, w)| *w).collect();
+    let look = |r: &Read| Look { call: r.call, ret: r.ret, value: r.values.first().map(|v| place[v]) };
+    let looks: Vec<Look> = reads.iter().map(look).collect();
+    let mut register = Register::new(&writes, &looks);
+    (0..facts.len()).rev().filter_map(|i| Some((facts[i].0, register.fate(i)?))).collect()
 }
 
-/// Наибольшее `y` среди пар с `x <= t`. Каждая новая пара — не меньше всех прежних по `x` или по `y`.
-#[derive(Default)]
-struct Ladder(Vec<(i64, i64)>);
-
-impl Ladder {
-    fn push(&mut self, x: i64, y: i64) {
-        while self.0.pop_if(|s| s.0 >= x && s.1 <= y).is_some() {}
-        if self.0.last().is_none_or(|s| s.1 < y) {
-            self.0.push((x, y));
-        }
+fn list_fates<'a>(facts: &[(&'a str, &Write)], reads: &[Read<'a>]) -> BTreeMap<&'a str, Fate> {
+    let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, read) in reads.iter().enumerate() {
+        read.values.iter().for_each(|v| holders.entry(v).or_default().push(i));
     }
-
-    fn best(&self, t: i64) -> Option<i64> {
-        self.0[..self.0.partition_point(|s| s.0 <= t)].last().map(|s| s.1)
-    }
+    let looks: Vec<(i64, i64)> = reads.iter().map(|r| (r.call, r.ret)).collect();
+    let mut lists = Lists::new(&looks);
+    let own = |v| holders.get(v).map_or(&[][..], Vec::as_slice);
+    facts.iter().enumerate().filter_map(|(i, (v, w))| Some((*v, lists.fate(i, w.since, own(*v))?))).collect()
 }
 
 /// Регистр цел и тогда, когда до первого пропуска вернул записанное заведомо позже `w`: вызов последнего такого чтения, если
@@ -533,7 +415,7 @@ fn newer_before(first_lack: i64, from: i64, writes: &HashMap<&str, Write>, reads
 fn disorder<'a>(
     writes: &HashMap<&'a str, Write>,
     reads: &[Read<'a>],
-    missing: &BTreeMap<&str, Vec<&Read>>,
+    missing: &BTreeMap<&str, Fate>,
 ) -> Option<&'a str> {
     let lists: Vec<Vec<&str>> =
         reads.iter().map(|r| r.values.iter().copied().filter(|v| !missing.contains_key(v)).collect()).collect();
@@ -566,27 +448,4 @@ fn disorder<'a>(
         here = here.max(call);
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Ladder;
-
-    #[test]
-    fn ladder_agrees_with_a_plain_search() {
-        let mut rng = fastrand::Rng::with_seed(3);
-        for _ in 0..2_000 {
-            let mut pairs: Vec<(i64, i64)> = (0..rng.usize(0..8)).map(|_| (rng.i64(0..9), rng.i64(0..9))).collect();
-            if rng.bool() {
-                pairs.sort_by_key(|p| p.0)
-            } else {
-                pairs.sort_by_key(|p| p.1)
-            }
-            let mut ladder = Ladder::default();
-            pairs.iter().for_each(|p| ladder.push(p.0, p.1));
-            for t in -1..10 {
-                assert_eq!(ladder.best(t), pairs.iter().filter(|p| p.0 <= t).map(|p| p.1).max(), "{pairs:?}, t={t}");
-            }
-        }
-    }
 }

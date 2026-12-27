@@ -2,6 +2,7 @@
 
 pub mod check;
 pub mod cost;
+mod fate;
 pub mod history;
 mod plot;
 pub mod report;
