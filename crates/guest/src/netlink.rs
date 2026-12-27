@@ -92,7 +92,7 @@ impl Queue {
         match parse_error(&queue.buf[..len]) {
             Some(0) => {}
             Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
-            None => return Err(broken("вместо подтверждения пришло другое сообщение")),
+            None => return Err(broken("got another message instead of an acknowledgement")),
         }
         // Без `NLM_F_ACK`: с этого сообщения идут пакеты. Отказ ядра вернёт `recv`.
         let mut params = [0; 5]; // copy_range = 0, copy_mode
@@ -142,7 +142,7 @@ impl Queue {
             let f: Vec<u32> = line.split_whitespace().map_while(|w| w.parse().ok()).collect();
             (f.len() >= 7 && f[0] == u32::from(self.num)).then(|| Counters { held: f[2], full: f[5], overrun: f[6] })
         });
-        row.ok_or_else(|| broken("очереди нет в /proc/net/netfilter/nfnetlink_queue"))
+        row.ok_or_else(|| broken("the queue is not in /proc/net/netfilter/nfnetlink_queue"))
     }
 
     /// `SO_RCVBUFFORCE` обходит `rmem_max`, но требует прав в начальном user namespace; без них — обычный `SO_RCVBUF`.
@@ -179,7 +179,7 @@ impl Queue {
         let got = unsafe { libc::recv(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len(), flags) };
         let len = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
         if len > self.buf.len() {
-            return Err(broken("сообщение ядра не влезло в буфер"));
+            return Err(broken("a kernel message did not fit into the buffer"));
         }
         Ok(len)
     }
@@ -215,17 +215,17 @@ fn parse_error(msg: &[u8]) -> Option<i32> {
 /// Разбирает датаграмму. `ENOENT` от ядра — не сбой: verdict не нашёл в очереди ни одного пакета.
 fn parse(mut data: &[u8], ids: &mut Vec<u32>) -> io::Result<()> {
     while !data.is_empty() {
-        let head = data.get(..NLMSG_HDR).ok_or_else(|| broken("обрезанный заголовок"))?;
+        let head = data.get(..NLMSG_HDR).ok_or_else(|| broken("truncated header"))?;
         let len = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let msg = data.get(..len).filter(|_| len >= NLMSG_HDR);
-        let msg = msg.ok_or_else(|| broken("неверная длина сообщения"))?;
+        let msg = msg.ok_or_else(|| broken("wrong message length"))?;
         match parse_error(msg) {
             Some(0 | libc::ENOENT) => {}
             Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
             None if u16::from_ne_bytes([head[4], head[5]]) == MSG_PACKET => {
-                ids.push(packet_id(msg).ok_or_else(|| broken("пакет без NFQA_PACKET_HDR"))?);
+                ids.push(packet_id(msg).ok_or_else(|| broken("a packet without NFQA_PACKET_HDR"))?);
             }
-            None => return Err(broken("незнакомое сообщение")),
+            None => return Err(broken("unknown message")),
         }
         data = &data[len.next_multiple_of(4).min(data.len())..];
     }

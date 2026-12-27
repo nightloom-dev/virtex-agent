@@ -54,7 +54,7 @@ impl Ledger {
             released: 0,
             epochs: VecDeque::new(),
             unsealed: Batch::default(),
-            fault: Some("очередь и правило ещё не подняты".into()),
+            fault: Some("the queue and the rule are not up yet".into()),
         }
     }
 

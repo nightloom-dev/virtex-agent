@@ -161,7 +161,7 @@ async fn carry(
     let CtrlSaid { call, machine, method, request, timeout_ms } = command;
     let limit = if timeout_ms == 0 { CALL } else { Duration::from_millis(timeout_ms.into()) };
     let deadline = Instant::now() + limit;
-    let late = || Status::deadline_exceeded(format!("{method}: агент не ответил за {} мс", limit.as_millis()));
+    let late = || Status::deadline_exceeded(format!("{method}: the agent did not answer in {} ms", limit.as_millis()));
     // Предыдущая, которой не дождались.
     let mut running = None;
     if let Some(mut previous) = previous
