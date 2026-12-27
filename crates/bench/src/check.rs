@@ -68,12 +68,12 @@ pub struct Report {
 }
 
 impl Report {
-    /// Нарушения вне окон (`false`) или внутри них (`true`): в общую сумму они не складываются.
+    /// Нарушения главной строки (`false`) или извинённые окнами (`true`): в общую сумму они не складываются.
     pub fn violations_in(&self, window: bool) -> impl Iterator<Item = &Violation> {
         self.violations.iter().filter(move |v| v.in_window == window)
     }
 
-    /// Потерянные подтверждённые записи вне окон или внутри.
+    /// Потерянные подтверждённые записи главной строки (`false`) или извинённые окнами (`true`).
     pub fn lost_acked(&self, window: bool) -> usize {
         self.violations_in(window).filter(|v| v.lost).count()
     }

@@ -894,3 +894,87 @@ fn a_failure_without_an_open_full_window_excuses_nothing() {
         );
     }
 }
+
+/// Отчёт по одной машине с нагрузками `(имя, история, сводка)`.
+fn with_loads(name: &str, events: &[Value], faults: &[Value], loads: &[(&str, &[Value], String)]) -> (Value, String) {
+    let dir = Dir::new(name);
+    let mut files = machine(events, faults, &[], String::new());
+    files.truncate(4);
+    let folder = dir.folder("1", &files);
+    for (load, history, summary) in loads {
+        fs::write(folder.join(format!("history-{load}.jsonl")), lines(history)).unwrap();
+        fs::write(folder.join(format!("load-{load}.json")), summary).unwrap();
+    }
+    dir.report(&[folder]).1.unwrap()
+}
+
+/// Неподключившийся клиент пишет `closed` раньше, чем начинаются `seconds`: конец жизни нагрузки от этого не уезжает.
+#[test]
+fn a_client_that_never_connected_does_not_shift_the_life_of_the_load() {
+    // Подключения кончились в 11 с, нагрузка живёт 20 с; отказ на 30-й.
+    let history = [closed(2, 1_000_000), write(1, "a", 11_000_000, 11_100_000), closed(1, 30_500_000)];
+    let summary = load_for(20.0, &[(1, "plain", Some(30_500_000)), (2, "plain", Some(1_000_000))], 0);
+    let events = [step(2, "VERDICT", 30_100_000)];
+    let (report, text) = with_loads("late", &events, &[fault("reboot", 30_000_000)], &[("redis", &history, summary)]);
+    assert_eq!(
+        report["connections"]["redis/plain"],
+        json!({"total": 1, "judged": 1, "never_connected": 1, "lost": 0, "closed": {"reboot": 1}}),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_load_that_began_during_a_failure_met_it() {
+    let long = json!({"kind": "reboot", "node": "worker1", "from_us": 10_000_000, "to_us": 20_000_000});
+    let history = [write(1, "a", 15_000_000, 15_100_000), closed(1, 16_000_000)];
+    let summary = load(&[(1, "plain", Some(16_000_000))], 0);
+    let events = [step(2, "VERDICT", 17_000_000)];
+    let (report, text) = with_loads("inside", &events, &[long], &[("redis", &history, summary)]);
+    assert_eq!(report["connections"]["redis/plain"]["closed"], json!({"reboot": 1}), "{text}");
+}
+
+/// A-25: соединение, порванное `vmm` раньше отказа критерия, до него не дожило.
+#[test]
+fn a_connection_cut_by_vmm_is_not_judged_by_a_later_failure() {
+    let history = [
+        write(1, "a", 1_000_000, 1_100_000),
+        write(2, "b", 1_000_000, 1_100_000),
+        closed(1, 10_500_000),
+        write(2, "c", 30_000_000, 30_100_000),
+    ];
+    let summary = load(&[(1, "plain", Some(10_500_000)), (2, "plain", None)], 0);
+    let events = [step(2, "VERDICT", 12_000_000)];
+    let faults = [fault("vmm", 10_000_000), fault("reboot", 20_000_000)];
+    let (report, text) = with_loads("vmm", &events, &faults, &[("redis", &history, summary)]);
+    assert_eq!(
+        report["connections"]["redis/plain"],
+        json!({"total": 2, "judged": 1, "never_connected": 0, "lost": 0, "closed": {"vmm": 1}}),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_failure_no_load_met_says_there_was_no_load() {
+    let history = [write(1, "a", 1_000_000, 1_100_000)];
+    let summary = load_for(5.0, &[(1, "plain", None)], 0);
+    // Эпоха во время нагрузки: по ней в журнале находится машина.
+    let epoch = event("r1", 2_000_000, "epoch", json!({"base": false}));
+    let events = [epoch, step(2, "VERDICT", 22_000_000), step(2, "PROMOTED", 24_000_000)];
+    let (report, text) = with_loads("idle", &events, &[fault("reboot", 20_000_000)], &[("redis", &history, summary)]);
+    assert_eq!(report["excluded"][0]["reason"], "нагрузки не было", "{text}");
+}
+
+/// Вид нагрузки — имя без номера; нечисловой хвост — часть имени.
+#[test]
+fn only_a_number_is_cut_from_the_name_of_a_load() {
+    let history = [write(1, "a", 1_000_000, 1_100_000)];
+    let summary = || load(&[(1, "plain", None)], 0);
+    let loads = [
+        ("redis-2", &history[..], summary()),
+        ("redis-big", &history[..], summary()),
+        ("redis-", &history[..], summary()),
+    ];
+    let (report, text) = with_loads("names", &[step(2, "VERDICT", 2_000_000)], &[], &loads);
+    let kinds: Vec<&String> = report["connections"].as_object().unwrap().keys().collect();
+    assert_eq!(kinds, ["redis-/plain", "redis-big/plain", "redis/plain"], "{text}");
+}

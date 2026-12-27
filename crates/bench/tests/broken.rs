@@ -492,3 +492,15 @@ fn a_window_in_a_failures_file_has_to_say_what_it_keeps() {
     assert_eq!(window(r#"{"from_us":1,"to_us":2}"#), None);
     assert_eq!(window(r#"{"from_us":1,"to_us":2,"keeps":"nothing"}"#), Some(Keeps::Nothing));
 }
+
+/// Один возможный виновник неясен, а другой окно точно не извиняет: потеря в главной строке и без этой неясности.
+#[test]
+fn a_sure_culprit_leaves_nothing_unclear() {
+    let h = [rec(w("1"), 101, 105, Outcome::Ok), rec(r(""), 201, 205, Outcome::Ok)];
+    let judge = |faults: &[Fault]| {
+        let report = run(&h, faults, &[Window { from_us: 150, to_us: Some(160), keeps: Keeps::Nothing }]);
+        (report.lost_acked(false), report.violations[0].unclear)
+    };
+    assert_eq!(judge(&[at(150)]), (1, true));
+    assert_eq!(judge(&[at(120), at(150)]), (1, false));
+}

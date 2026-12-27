@@ -389,7 +389,8 @@ pub(crate) struct Load<'a> {
     pub(crate) name: &'a str,
     pub(crate) history: Vec<Record>,
     pub(crate) summary: Summary,
-    /// От первой операции клиентов на `seconds` из сводки, часы bench.
+    /// От первой операции клиентов на `seconds` из сводки, часы bench. Строка `closed` — не операция: неподключившийся
+    /// пишет её раньше конца подключений, с которого идут `seconds`.
     pub(crate) life: Option<(i64, i64)>,
 }
 
@@ -410,7 +411,8 @@ pub(crate) fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
         let summary: Summary =
             serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
         let of_client = |r: &&Record| summary.clients.iter().any(|c| c.client == r.client);
-        let start = history.iter().filter(of_client).map(|r| r.call_us).min();
+        let operations = history.iter().filter(|r| !matches!(r.op, Op::Closed(_)));
+        let start = operations.filter(of_client).map(|r| r.call_us).min();
         let life = start.map(|from| (from, from + (summary.seconds * 1e6) as i64));
         Ok(Load { name, history, summary, life })
     };
