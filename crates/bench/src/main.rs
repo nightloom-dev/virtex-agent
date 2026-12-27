@@ -12,8 +12,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use lazarus_bench::check::{FailuresFile, check};
+use lazarus_bench::cost;
 use lazarus_bench::history::parse;
-use lazarus_bench::report::{self, Folder};
+use lazarus_bench::report::{self, Folder, Text as _};
 
 #[derive(Parser)]
 #[command(name = "lazarus-bench")]
@@ -44,6 +45,19 @@ enum Command {
         #[arg(long)]
         out: String,
     },
+    /// One long run under load: BASE.json, BASE.md, BASE.svg; exit code 1 on violations outside windows.
+    Soak {
+        folder: PathBuf,
+        #[arg(long)]
+        out: String,
+    },
+    /// Cost of protection, one run folder per point: BASE.json, BASE.md, BASE.svg.
+    Curve {
+        #[arg(required = true)]
+        folders: Vec<PathBuf>,
+        #[arg(long)]
+        out: String,
+    },
 }
 
 #[tokio::main]
@@ -54,6 +68,15 @@ async fn main() -> ExitCode {
         Command::Ssh(args) => ssh::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Check { history, failures } => verify(&history, failures.as_deref()),
         Command::Report { folders, out } => summarize(&folders, &out),
+        Command::Soak { folder: dir, out } => folder(&dir)
+            .and_then(|f| cost::soak(&f).map_err(|e| anyhow!("{e}")))
+            .and_then(|r| publish(&out, &r, r.markdown(), Some(r.svg()), r.broken())),
+        Command::Curve { folders, out } => folders
+            .iter()
+            .map(|d| folder(d))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|f| cost::curve(&f).map_err(|e| anyhow!("{e}")))
+            .and_then(|r| publish(&out, &r, r.markdown(), Some(r.svg()), r.broken())),
     };
     done.unwrap_or_else(|e| {
         eprintln!("lazarus-bench: {e:#}");
@@ -72,7 +95,7 @@ fn folder(dir: &Path) -> Result<Folder> {
     {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
-        if name.ends_with(".json") || name.ends_with(".jsonl") {
+        if name.ends_with(".json") || name.ends_with(".jsonl") || name == "gaps.txt" {
             files.insert(name, read(&path)?);
         }
     }
@@ -82,11 +105,18 @@ fn folder(dir: &Path) -> Result<Folder> {
 fn summarize(folders: &[PathBuf], out: &str) -> Result<ExitCode> {
     let folders: Vec<Folder> = folders.iter().map(|d| folder(d)).collect::<Result<_>>()?;
     let report = report::build(&folders).map_err(|e| anyhow!("{e}"))?;
-    for (ext, text) in [("json", serde_json::to_string_pretty(&report)? + "\n"), ("md", report.markdown())] {
+    publish(out, &report, report.markdown(), None, report.broken())
+}
+
+/// БАЗА.json, БАЗА.md и, если есть рисунок, БАЗА.svg.
+fn publish(out: &str, json: &impl serde::Serialize, md: String, svg: Option<String>, broken: bool) -> Result<ExitCode> {
+    let json = serde_json::to_string_pretty(json)? + "\n";
+    for (ext, text) in [("json", Some(json)), ("md", Some(md)), ("svg", svg)] {
+        let Some(text) = text else { continue };
         let path = format!("{out}.{ext}");
         std::fs::write(&path, text).with_context(|| format!("не записан {path}"))?;
     }
-    Ok(if report.broken() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    Ok(if broken { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 fn verify(history: &Path, failures: Option<&Path>) -> Result<ExitCode> {

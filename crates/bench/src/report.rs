@@ -48,11 +48,11 @@ struct Clock {
 
 /// Строка `lazarus events`: только то, что нужно отчёту.
 #[derive(Deserialize)]
-struct Event {
-    time_us: i64,
+pub(crate) struct Event {
+    pub(crate) time_us: i64,
     run: String,
     unit: String,
-    epoch: Option<Epoch>,
+    pub(crate) epoch: Option<Epoch>,
     window_opened: Option<Opened>,
     window_closed: Option<IgnoredAny>,
     state: Option<Changed>,
@@ -61,11 +61,24 @@ struct Event {
 }
 
 #[derive(Deserialize)]
-struct Epoch {
-    base: bool,
+pub(crate) struct Epoch {
+    pub(crate) base: bool,
     /// Без номера эпоха не бывает базовой ни у одного окна.
     #[serde(default)]
     epoch: u64,
+    /// Длительности этапов и цепочка — для `soak`.
+    #[serde(default)]
+    pub(crate) seal_us: u32,
+    #[serde(default)]
+    pub(crate) capture_us: u32,
+    #[serde(default)]
+    pub(crate) ready_us: u32,
+    #[serde(default)]
+    pub(crate) confirm_us: u32,
+    #[serde(default)]
+    pub(crate) release_us: u32,
+    #[serde(default)]
+    pub(crate) chain: u32,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +121,17 @@ pub struct Header {
     pub dead_after_s: BTreeSet<String>,
     pub layout: BTreeSet<String>,
     pub protected: bool,
+}
+
+impl Header {
+    /// Строки шапки в .md; названия — на языке отчёта.
+    pub(crate) fn list(&self, out: &mut String, names: [&str; 6]) -> std::fmt::Result {
+        let sets = [&self.date, &self.commit, &self.virtax, &self.hardware, &self.dead_after_s, &self.layout];
+        for (name, set) in names.into_iter().zip(sets) {
+            writeln!(out, "- {name}: {}", set.iter().cloned().collect::<Vec<_>>().join("; "))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -214,7 +238,7 @@ fn by_kind(counts: &BTreeMap<String, usize>) -> String {
 /// (вид отказа, этап, клиенты) -> замеры.
 type Samples = BTreeMap<(String, usize, Option<String>), Vec<i64>>;
 
-fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, String> {
+pub(crate) fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, String> {
     let text = folder.get(name).ok_or_else(|| format!("нет файла {name}"))?;
     jsonl(text).map_err(|e| format!("{name}, {e}"))
 }
@@ -234,7 +258,7 @@ fn meta(folder: &Folder) -> Result<Meta, String> {
 }
 
 /// Расхождение часов: от наименьшего min до наибольшего max по всем опросам.
-fn offset(folder: &Folder) -> Result<Offset, String> {
+pub(crate) fn offset(folder: &Folder) -> Result<Offset, String> {
     let polls: Vec<Clock> = lines(folder, "clock.jsonl")?;
     let each = polls.iter().map(|c| Offset::measure(c.sent_us, c.now_us, c.received_us));
     each.reduce(|a, b| Offset { min_us: a.min_us.min(b.min_us), max_us: a.max_us.max(b.max_us) })
@@ -243,7 +267,7 @@ fn offset(folder: &Folder) -> Result<Offset, String> {
 
 /// Окна по журналу. Окно, чей конец мог пропасть (новый `run`, `Missed`), кончается первой подтверждённой базовой точкой
 /// после разрыва; нет её — концом серии.
-fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Window> {
+pub(crate) fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) -> Vec<Window> {
     let (mut done, mut open): (Vec<Window>, Vec<(i64, Keeps, bool)>) = (Vec::new(), Vec::new());
     let mut run = None;
     for (at, e) in events.iter().enumerate() {
@@ -337,7 +361,7 @@ fn failovers(events: &[Event]) -> Vec<Failover> {
 
 /// Журнал помнит все машины запуска контроллера: нужна та одна, чьи события идут во время нагрузок папки. События без
 /// машины (`Missed`) остаются.
-fn one_unit(mut events: Vec<Event>, offset: Offset, lives: &[(i64, i64)]) -> Result<Vec<Event>, String> {
+pub(crate) fn one_unit(mut events: Vec<Event>, offset: Offset, lives: &[(i64, i64)]) -> Result<Vec<Event>, String> {
     let during = |e: &&Event| {
         let (earliest, latest) = (e.time_us - offset.max_us, e.time_us - offset.min_us);
         lives.iter().any(|&(from, to)| earliest <= to && latest >= from)
@@ -354,22 +378,22 @@ fn one_unit(mut events: Vec<Event>, offset: Offset, lives: &[(i64, i64)]) -> Res
 }
 
 /// Вид нагрузки: имя без номера на конце (`redis-2` -> `redis`).
-fn kind_of(name: &str) -> &str {
+pub(crate) fn kind_of(name: &str) -> &str {
     match name.rsplit_once('-') {
         Some((kind, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => kind,
         _ => name,
     }
 }
 
-struct Load<'a> {
-    name: &'a str,
-    history: Vec<Record>,
-    summary: Summary,
+pub(crate) struct Load<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) history: Vec<Record>,
+    pub(crate) summary: Summary,
     /// От первой операции клиентов на `seconds` из сводки, часы bench.
-    life: Option<(i64, i64)>,
+    pub(crate) life: Option<(i64, i64)>,
 }
 
-fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
+pub(crate) fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
     let names: BTreeSet<&str> = folder
         .keys()
         .filter_map(|n| {
@@ -393,8 +417,19 @@ fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
     names.into_iter().map(load).collect()
 }
 
+/// От первой до последней операции клиентов всех нагрузок; нет ни одной — пустой промежуток (начало позже конца).
+pub(crate) fn span(loads: &[Load]) -> (i64, i64) {
+    let (mut start, mut end) = (i64::MAX, i64::MIN);
+    for load in loads {
+        for r in load.history.iter().filter(|r| load.summary.clients.iter().any(|c| c.client == r.client)) {
+            (start, end) = (start.min(r.call_us), end.max(r.return_us.unwrap_or(r.call_us)));
+        }
+    }
+    (start, end)
+}
+
 /// Время под окнами внутри нагрузки `load` по часам bench. Окно берётся по самым широким краям ошибки часов.
-fn unprotected(windows: &[Window], offset: Offset, load: (i64, i64)) -> i64 {
+pub(crate) fn unprotected(windows: &[Window], offset: Offset, load: (i64, i64)) -> i64 {
     let mut spans: Vec<(i64, i64)> = windows
         .iter()
         .map(|w| {
@@ -506,7 +541,7 @@ fn one(
         });
     }
 
-    let (mut start, mut end) = (i64::MAX, i64::MIN);
+    let (start, end) = span(&loads);
     // По отказам: застала ли его хоть одна нагрузка и есть ли замер «всего».
     let (mut under_load, mut measured) = (vec![false; cuts.len()], vec![false; cuts.len()]);
     for Load { name, history, summary, life } in &loads {
@@ -533,9 +568,6 @@ fn one(
             };
             let key = format!("{}/{group}", kind_of(name));
             let mine = || history.iter().filter(|r| r.client == client.client);
-            for r in mine() {
-                (start, end) = (start.min(r.call_us), end.max(r.return_us.unwrap_or(r.call_us)));
-            }
             let row = report.connections.entry(key.clone()).or_default();
             // Одна строка `closed` без операций — клиент не подключился: это не обрыв живого соединения.
             if client.closed.is_some() && mine().all(|r| matches!(r.op, Op::Closed(_))) {
@@ -612,33 +644,34 @@ fn one(
     Ok(())
 }
 
-impl Report {
-    /// Есть нарушения в главной строке.
-    pub fn broken(&self) -> bool {
-        self.violations.iter().any(|f| !f.violation.in_window)
+/// Общее для отчётов: код выхода и .md.
+pub trait Text {
+    fn found(&self) -> &[Found];
+
+    fn write(&self, out: &mut String) -> std::fmt::Result;
+
+    /// Есть нарушения в главной строке — вне окон.
+    fn broken(&self) -> bool {
+        self.found().iter().any(|f| !f.violation.in_window)
     }
 
-    pub fn markdown(&self) -> String {
+    fn markdown(&self) -> String {
         let mut out = String::new();
         // Запись в String не падает.
         let _ = self.write(&mut out);
         out
     }
+}
+
+impl Text for Report {
+    fn found(&self) -> &[Found] {
+        &self.violations
+    }
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
-        let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join("; ");
         let h = &self.header;
         writeln!(out, "# Серия отказов{}\n", if h.protected { "" } else { ": контрольный прогон без защиты" })?;
-        for (name, value) in [
-            ("дата", &h.date),
-            ("коммит", &h.commit),
-            ("virtax", &h.virtax),
-            ("железо", &h.hardware),
-            ("dead_after, с", &h.dead_after_s),
-            ("расстановка", &h.layout),
-        ] {
-            writeln!(out, "- {name}: {}", join(value))?;
-        }
+        h.list(out, ["дата", "коммит", "virtax", "железо", "dead_after, с", "расстановка"])?;
         let l = &self.losses;
         writeln!(out, "\n## Подтверждённые записи\n")?;
         writeln!(out, "- **потеряно вне окон, старше базовой точки и неясные: {}**", l.outside)?;

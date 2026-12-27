@@ -246,3 +246,45 @@ fn no_server_is_an_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn a_real_run_without_controller_gives_soak_and_curve() {
+    let redis = Redis::fresh();
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-real-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() as i64;
+    let bench = load("cost-real", &redis, &["--seconds", "2", "--pause-ms", "2"]);
+    // Две выборки под нагрузкой, как их снимает e2e/cost.sh без защиты.
+    let samples: String = [100, 200]
+        .map(|records| {
+            within("нагрузка пишет", || bench.lines() > records);
+            format!("{}\n", json!({"at_us": now(), "status": null, "pool_used": records, "pool_sent": records}))
+        })
+        .concat();
+    let (summary, history) = bench.summary();
+    let meta = json!({"date": "today", "commit": "abc", "virtax": "none", "hardware": ["dev"], "dead_after_s": 5,
+        "layout": "local", "protected": false, "window_ms": null, "memory_mib": 512});
+    std::fs::write(folder.join("meta.json"), meta.to_string()).unwrap();
+    std::fs::write(folder.join("samples.jsonl"), samples).unwrap();
+    std::fs::write(folder.join("faults.jsonl"), "").unwrap();
+    std::fs::write(folder.join("load-redis-1.json"), summary.to_string()).unwrap();
+    std::fs::copy(history, folder.join("history-redis-1.jsonl")).unwrap();
+
+    for command in ["soak", "curve"] {
+        let base = folder.join(command);
+        let mut run = Command::new(env!("CARGO_BIN_EXE_lazarus-bench"));
+        assert!(run.arg(command).arg(&folder).arg("--out").arg(&base).status().unwrap().success(), "{command}");
+        let read = |kind| std::fs::read_to_string(base.with_extension(kind)).unwrap();
+        assert!(!read("md").is_empty() && read("svg").starts_with("<svg"), "{command}");
+        let report: Value = serde_json::from_str(&read("json")).unwrap();
+        let got = if command == "soak" { &report["loads"][0] } else { &report["points"][0] };
+        for key in ["rps", "p50_us", "p99_us"] {
+            assert_eq!(got[key], summary[key], "{command}: {key}");
+        }
+        let seconds = if command == "soak" { &report["seconds"] } else { &got["seconds"] };
+        let gap = seconds.as_f64().unwrap() - summary["seconds"].as_f64().unwrap();
+        assert!(gap.abs() < 0.5, "{command}: {seconds} и {}", summary["seconds"]);
+        assert_eq!(report["violations"], json!([]));
+    }
+}

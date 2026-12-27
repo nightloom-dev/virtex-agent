@@ -46,6 +46,10 @@
   идёт в `losses.in_window` (у кончившихся раньше остаётся в `unread`), отказ в `faults[]` — `lost: true`, оборванное им —
   в `connections.*.lost`, а не в `closed`.
 
+- `lazarus-bench soak ПАПКА --out БАЗА` и `lazarus-bench curve ПАПКА… --out БАЗА` — soak (AC-13) и цена защиты (AC-14):
+  БАЗА.json, .md и .svg, вывод английский (A-47). Только числа, порогов нет. Коды как у `report`. Папка `curve` — одна
+  точка; поля и расчёт — `bench-internals.md`.
+
 Группы (ADR-0018): `plain` — keepalive 1 с; `capped` — ещё `TCP_RTO_MAX_MS` и `TCP_USER_TIMEOUT`; `--clients` делится
 пополам. Ядро без `TCP_RTO_MAX_MS` — причина в `capped_refused`.
 
@@ -62,9 +66,13 @@
   контрольного прогона (`protected: false`) не читаются.
 - `faults.jsonl` — `{"kind","node","from_us","to_us"}` по часам bench.
 
+Для `soak` и `curve` (`faults.jsonl` пуст): в `meta.json` ещё `window_ms` (без защиты `null`) и `memory_mib`;
+`samples.jsonl` — `{"at_us","status": ответ lazarus status --json МАШИНА | null,"pool_used","pool_sent": байт | null}`;
+`gaps.txt` (может не быть) — остановки машины, мс, по числу в строке.
+
 ## История и верификатор
 
-Крейт `lazarus_bench`: `history::{Record, Op, parse}`, `check::check(история, Failures)`, `report::build`. Строка:
+Крейт `lazarus_bench`: `history::{Record, Op, parse}`, `check::check(история, Failures)`, `report::build`, `cost::{soak, curve}`. Строка:
 `{"client":1,"conn":1,"op":"write","value":"c1-1","key":"k","call_us":1,"return_us":2,"outcome":"ok"}`, времена — часы
 bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `fund`/`total` (начальная и увиденная сумма счетов); у
 ключа один вид. `outcome`: `ok`, `fail` (не применена), `unknown` (когда угодно или никогда). `closed` — не операция.
@@ -91,12 +99,5 @@ bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `f
 ## Зависит от
 
 `contracts`; от контроллера — только время окон и этапов failover,
-`base_epoch` окна и `epoch`, `base` из `EpochDone`.
-
-## Заметки для воркера
-
-- Обязательны тесты, где проверка **находит** потерю и нарушение порядка: всегда зелёный верификатор хуже никакого.
-- Время отказа и подтверждения берёт у себя; часы контроллера сверяет по `now_us` (ADR-0014).
-- Отказы внутри окон — отдельная строка, никогда не в общей сумме.
-- Образец банковской проверки — `worker/try/move-pg.py` в репозитории virtax.
-- Каждый файл результата: дата, коммит, версия virtax, железо, `dead_after`; без адресов серверов (ADR-0010).
+`base_epoch` окна и `epoch`, `base` из `EpochDone`. `soak` и `curve` читают ещё этапы и `chain` из `EpochDone`, `run` и
+`counters` из `UnitsAnswer`.
