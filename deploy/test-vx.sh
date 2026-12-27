@@ -42,7 +42,7 @@ worker_line() {
     echo "$1 $(sed "s/^[^ ]*/$at/; $3" "$data/$2.out")" >>"$STUB/worker-log"
 }
 # merge — в окне (воркера спросили, который час, а снимка ещё не было) удаление точки кончается слиянием: через
-# STUB_MERGE мс, none — никогда. STUB_NEIGHBOUR — на том же воркере чужая машина слила слои и сняла диск раньше нашей.
+# STUB_MERGE мс, none — никогда; STUB_MERGE_GROW — на столько мс позже за каждый уже сделанный снимок. STUB_NEIGHBOUR — на том же воркере чужая машина слила слои и сняла диск раньше нашей.
 merge() {
     local now machine
     [[ -e $STUB/window ]] || return 0
@@ -51,7 +51,7 @@ merge() {
         worker_line "$now" worker-merge 's/layers=13/layers=63/'
         worker_line "$now" worker-freeze ''
     fi
-    [[ ${STUB_MERGE:-100} == none ]] || worker_line $((now + ${STUB_MERGE:-100})) worker-merge \
+    [[ ${STUB_MERGE:-100} == none ]] || worker_line $((now + ${STUB_MERGE:-100} + $(cat "$STUB/n-capture") * ${STUB_MERGE_GROW:-0})) worker-merge \
         "s/mch_f493ae81f9409079c214/$machine/g"
 }
 # list ВИД КЛЮЧ — в ответе только живые объекты этого вида с названными метками.
