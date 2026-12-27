@@ -92,6 +92,7 @@
 | `Machine` | `lazarus.failed` | `FAILED` без `E_last`: слова тревоги; снимает новый `Protect` |
 | `Machine` | `lazarus.window` | вид открытого окна: от первого удаления точек до первого `Release` после него |
 | `Machine` | `lazarus.protect` | `off`, ставит человек: защита окончена |
+| `Machine` | `lazarus.term` | поколение; пишет новая защита: не меньше `StatusAnswer.term` агента |
 | новая `Machine` | `lazarus.unit` | id защиты |
 | `Point` | `lazarus.term`, `lazarus.epoch` | поколение контроллера и номер эпохи |
 | `Point` | `lazarus.boot_id` | `boot_id` из `SealAnswer` этой эпохи |
@@ -107,6 +108,6 @@
 | старая `Machine` без карт | `lazarus` | `detached` |
 
 Метки `Capture` заменяют унаследованные, поэтому свои добавляются к меткам машины. Поднятая из точки машина
-получает и `lazarus.epoch`, `lazarus.boot_id` этой точки. `standby`, `window`, `failed`, `unit` и `failover*` на точку и с точки на
+получает и `lazarus.epoch`, `lazarus.boot_id` этой точки. `standby`, `window`, `failed`, `unit`, `protect` и `failover*` на точку и с точки на
 машину не переходят. id в `lazarus.failover.point` выдаёт метки, скопированные virtax с другой точки.
 
