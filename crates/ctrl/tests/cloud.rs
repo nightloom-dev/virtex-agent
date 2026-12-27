@@ -14,8 +14,8 @@ use prost::Message;
 use tokio::sync::mpsc::Receiver;
 use tonic::{Code, Status};
 use virtax::{
-    Block, Bytes, Client, Disk, DiskId, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size, Target,
-    UsesService,
+    Block, Bytes, Client, Disk, DiskId, DiskState, Egress, Machine, Net, Phase, Point, PointState, PortProtocol, Size,
+    Target, UsesService,
 };
 
 const WITHIN: Duration = Duration::from_secs(20);
@@ -698,6 +698,46 @@ async fn copy_takes_name_and_labels_from_the_old_disk() {
     // Старого диска уже нет — не ошибка.
     cloud.remove_disk(old["boot"].as_ref()).await.expect("старый диск");
     cloud.copy_disks(&point, 5, &old).await.expect("копии без старого диска");
+}
+
+/// Ждёт, пока не заведут копию с этой меткой; готовой она ещё не стала.
+async fn making(client: &Client, (key, value): (&str, &str)) -> DiskId {
+    let made = async {
+        loop {
+            let listed = client.disks().list().label(key, value).await.expect("диски");
+            if let Some(disk) = listed.into_iter().find(|disk| matches!(disk.state, DiskState::Making { .. })) {
+                return disk.id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(WITHIN, made).await.expect("копия заведена")
+}
+
+// Поломки: `copy_disks` не ждёт, пока копия готова; отдаёт проваленную, пока ждал; берёт проваленную прошлым вызовом.
+// Проверено всеми тремя правками: тест красный.
+#[tokio::test]
+async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
+    let (fake, client, cloud) = start().await;
+    let point = kept(&client, &cloud).await;
+    let (none, of_point) = (BTreeMap::new(), ("lazarus.point", point.as_str()));
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+    let (refused, failed) = tokio::join!(cloud.copy_disks(&point, 4, &none), async {
+        let copy = making(&client, of_point).await;
+        fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
+        copy
+    });
+    assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
+
+    let second = tokio::select! {
+        copies = cloud.copy_disks(&point, 4, &none) => panic!("новая копия ещё не готова: {copies:?}"),
+        copy = making(&client, of_point) => copy,
+    };
+    assert_ne!(second, failed);
+    an_hour_later().await;
+    let copies = cloud.copy_disks(&point, 4, &none).await.expect("копии");
+    assert_eq!(copies["boot"], second, "та же, что завёл прошлый вызов");
+    assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
 }
 
 /// Вызов агента запасным путём: `Inside/Call`.
