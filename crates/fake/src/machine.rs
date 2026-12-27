@@ -310,6 +310,17 @@ impl State {
         Ok(machine)
     }
 
+    fn update(&mut self, request: api::UpdateRequest) -> Result<Placed, Status> {
+        let machine = self.machine(&request.machine)?;
+        let before = machine.clone();
+        describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
+        let machine = machine.clone();
+        if machine != before {
+            self.changed(&machine.id);
+        }
+        Ok(machine)
+    }
+
     fn egress(&mut self, request: api::EgressRequest) -> Result<Placed, Status> {
         let machine = self.machine(&request.machine)?;
         let devices = machine.shape.iter_mut().flat_map(|shape| &mut shape.devices);
@@ -407,18 +418,7 @@ impl Machine for Api {
     }
 
     async fn update(&self, request: Request<api::UpdateRequest>) -> Result<Response<Placed>, Status> {
-        let request = request.into_inner();
-        let machine = self.0.change(|state| {
-            let machine = state.machine(&request.machine)?;
-            let before = machine.clone();
-            describe(&mut machine.name, &mut machine.labels, &mut machine.tags, request.described);
-            let machine = machine.clone();
-            if machine != before {
-                state.changed(&machine.id);
-            }
-            Ok::<_, Status>(machine)
-        })?;
-        Ok(Response::new(machine))
+        self.0.change(|state| state.update(request.into_inner())).map(Response::new)
     }
 
     async fn stop(&self, request: Request<api::StopRequest>) -> Result<Response<Wanted>, Status> {
