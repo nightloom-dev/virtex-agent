@@ -15,6 +15,7 @@ use crate::alarms::{Alarms, Cause};
 use crate::cloud::{self, Failure, STANDBY, WORKER};
 use crate::failover::{Decision, Raise, UNIT};
 use crate::fleet::{Common, Place, lock};
+use crate::machine::UNSEEN;
 use crate::past::Midway;
 use crate::unit::{ask, taken, within};
 
@@ -54,6 +55,8 @@ pub(crate) struct Memo {
     lingers: Option<Instant>,
     /// Старая машина не удалена, а отделена (ADR-0022).
     detached: bool,
+    /// Этот failover начал прошлый запуск: он мог уже начать и эпохи новой машины.
+    inherited: bool,
 }
 
 impl Memo {
@@ -62,7 +65,8 @@ impl Memo {
     pub(crate) fn of(midway: Midway) -> Self {
         let record = Record { disks: midway.disks, ports: midway.ports };
         let told = if midway.fenced { Step::Verdict } else { Step::Unspecified };
-        Self { record: Some(record), told: told.into(), detached: midway.detached, ..Self::default() }
+        let detached = midway.detached;
+        Self { record: Some(record), told: told.into(), detached, inherited: true, ..Self::default() }
     }
 }
 
@@ -80,7 +84,7 @@ pub(crate) struct Raised {
     pub(crate) disks: Vec<DiskId>,
     /// Ответ её агента; `None` — машина остановилась или пропала, не дождавшись его.
     pub(crate) status: Option<StatusAnswer>,
-    /// Выше этого номера эпох у неё ещё не было: прошлый запуск мог уже снимать с неё точки.
+    /// Выше этого номера начинать её эпохи.
     pub(crate) epoch: u64,
 }
 
@@ -253,7 +257,8 @@ impl Recovery {
         }
         self.tell(common, Step::Promoted);
         let points = within(limit, common.cloud.points(&machine)).await?;
-        let epoch = taken(&points, &status);
+        let unseen = if lock(&self.memo).inherited { UNSEEN } else { 0 };
+        let epoch = taken(&points, &status, self.epoch) + unseen;
         Ok(raised(Some(status), epoch))
     }
 
