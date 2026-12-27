@@ -365,6 +365,8 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
         refused
             .push((with("LAZARUS_MERGE_MS", value), "LAZARUS_MERGE_MS: нужно целое число миллисекунд от 0 до 10000"));
     }
+    let relocate = "LAZARUS_RELOCATE_EPOCHS: нужно целое число эпох от 0 до 1000000";
+    refused.push((with("LAZARUS_RELOCATE_EPOCHS", "abc"), relocate));
     refused.push((with("LAZARUS_TLS_CERT", &good[1].1), "TLS"));
     for (environment, why) in refused {
         let (exit, said) = ctrl(&environment).end();
@@ -377,7 +379,7 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
 
     // Окно коалесцинга у настоящего процесса. Без переменной — прежние 20 мс: сверху граница с запасом на занятую машину.
     let (waits, said) = dirty_to_seal(&dir.0, &ca, None).await;
-    assert!(said.contains("LAZARUS_WINDOW_MS=20 LAZARUS_MERGE_MS=2000"), "{said}");
+    assert!(said.contains("LAZARUS_WINDOW_MS=20 LAZARUS_MERGE_MS=2000 LAZARUS_RELOCATE_EPOCHS=0"), "{said}");
     let shortest = waits.iter().min().expect("замеры");
     assert!((Duration::from_millis(20)..Duration::from_millis(250)).contains(shortest), "{waits:?}");
     outputs.push(said);

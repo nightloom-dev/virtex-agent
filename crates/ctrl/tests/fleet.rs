@@ -22,7 +22,7 @@ use contracts::lazarus::{
 use contracts::{GUEST_SERVICE, GuardCall, guard};
 use lazarus_ctrl::access::Token;
 use lazarus_ctrl::cloud::{Cloud, CloudEvent, Everything, Failure, Mark, Node, Pool, Share, Virtax};
-use lazarus_ctrl::failover::{Decision, End, Failover, Raise};
+use lazarus_ctrl::failover::{Clean, Decision, End, Failover, Raise};
 use lazarus_ctrl::fleet::{Fleet, Settings};
 use lazarus_ctrl::journal::Journal;
 use lazarus_ctrl::link::{Inside, Link, LinkEvent};
@@ -233,6 +233,8 @@ failover! {
     detach(machine: &str, unit: &str) -> ();
     remove_disk(disk: &str) -> ();
     copy_disks(point: &str, term: u64, old: &BTreeMap<String, DiskId>) -> BTreeMap<String, DiskId>;
+    copy_clean(point: &str, clean: &Clean) -> ();
+    drop_clean(unit: &str, but: Option<&Clean>) -> ();
     raise(point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> String;
     move_port(port: &PublicPort, machine: &str) -> ();
 }
@@ -2431,6 +2433,134 @@ fn pairs(full_every: u32) -> machine::Settings {
     machine::Settings { generation: 2, full_every, merge, idle: Duration::MAX, ..Default::default() }
 }
 
+/// [`pairs`] с чистыми копиями диска (ADR-0023).
+fn copied() -> machine::Settings {
+    machine::Settings { relocate: 80, ..pairs(1000) }
+}
+
+impl Rig {
+    /// Чистые копии диска: id и счёт записей на метке.
+    async fn clean(&self) -> Vec<(String, u64)> {
+        let disks = self.client.disks().list().label("lazarus", "clean").await.expect("диски");
+        let read = |disk: &virtax::Disk| (disk.id.to_string(), disk.labels["lazarus.writes"].parse().expect("число"));
+        disks.iter().map(read).collect()
+    }
+
+    /// Ждёт, пока чистая копия не останется одна и с этим счётом.
+    async fn clean_with(&self, writes: u64) -> String {
+        let waited = tokio::time::timeout(WITHIN, async {
+            loop {
+                if let [(disk, count)] = &self.clean().await[..]
+                    && *count == writes
+                {
+                    return disk.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        waited.await.expect("чистая копия")
+    }
+
+    fn done(&self, step: &str) -> usize {
+        self.cloud.kill.done.lock().unwrap().iter().filter(|(done, _)| done == step).count()
+    }
+
+    /// Нагрузка до конца следующего окна и чистой копии после него.
+    async fn copied_window(&mut self, host: &Host) {
+        let (Unit { machine, unit, .. }, windows, tidied) =
+            (self.unit(), closed_windows(&self.unit()), self.done("drop_clean"));
+        while closed_windows(&self.unit()) == windows {
+            self.dirty(host, &machine, "p").await;
+            self.released(&unit).await;
+        }
+        tokio::time::timeout(WITHIN, async {
+            while self.done("drop_clean") == tidied {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("копия сделана");
+    }
+}
+
+/// Диск не меняли — копия прежняя, и через failover, и через рестарт; запись её меняет, конец защиты удаляет.
+#[tokio::test]
+async fn clean_copy_is_replaced_after_a_write_and_goes_with_the_protection() {
+    let mut rig = rig(brisk(copied())).await;
+    let (unit, hosts, _port) = served(&mut rig).await;
+    let [here, there] = hosts.map(|host| host.expect("хост"));
+    rig.copied_window(&here).await;
+    let first = rig.clean_with(0).await;
+    rig.copied_window(&here).await;
+    assert_eq!(rig.clean_with(0).await, first);
+    rig.fake.write_disk(&unit).expect("запись");
+    rig.copied_window(&here).await;
+    let second = rig.clean_with(1).await;
+    assert_ne!(second, first);
+
+    rig.fake.kill_vmm(&unit).expect("VMM убит");
+    rig.failed_over(&unit).await;
+    rig.copied_window(&there).await;
+    assert_eq!(rig.clean_with(1).await, second, "память помнит счёт и на другой машине");
+
+    drop((here, there));
+    (rig.link, rig.fleet) = fleet_of(&rig.cloud, brisk(copied()));
+    rig.at = 0;
+    let _here = rig.host(0).await;
+    let there = rig.host(1).await;
+    rig.state(&unit, State::Protected).await;
+    rig.copied_window(&there).await;
+    assert_eq!(rig.clean_with(1).await, second, "новый запуск нашёл её по меткам");
+
+    let machine = rig.unit().machine;
+    rig.switch_off(&machine).await;
+    rig.stop(&machine).await;
+    rig.state(&unit, State::Unspecified).await;
+    assert_eq!(rig.clean().await, []);
+}
+
+/// Запись после ответа на `Probe`: на диске точки уже не то, что обещал счёт.
+#[tokio::test]
+async fn write_inside_the_window_leaves_the_previous_copy_until_the_next_window() {
+    let (mut rig, machine, host) = brisk_guarded(machine::Settings { merge: Duration::from_secs(1), ..copied() }).await;
+    rig.copied_window(&host).await;
+    let first = rig.clean_with(0).await;
+    window_of_two(&mut rig, &host, &machine).await;
+    rig.points_settle(&machine, 1).await;
+    rig.fake.write_disk(&machine).expect("запись");
+    assert!(rig.epoch(&machine).await.base);
+    rig.quiet().await;
+    assert_eq!((rig.clean().await, rig.done("copy_clean")), (vec![(first, 0)], 1));
+    rig.copied_window(&host).await;
+    rig.clean_with(1).await;
+}
+
+/// Копии остались от прошлого запуска, а хозяина нет: переезд выключили или защиту кончили без контроллера.
+#[tokio::test]
+async fn new_controller_removes_the_clean_copies_nobody_will_use() {
+    for relocate in [0, 80] {
+        let (mut rig, machine, host) = brisk_guarded(copied()).await;
+        rig.copied_window(&host).await;
+        rig.clean_with(0).await;
+        if relocate > 0 {
+            rig.cloud.deaf.store(true, Ordering::SeqCst);
+            rig.switch_off(&machine).await;
+        }
+        drop(host);
+        (rig.link, rig.fleet) = fleet_of(&rig.cloud, brisk(machine::Settings { relocate, ..copied() }));
+        let gone = tokio::time::timeout(WITHIN, async {
+            while !rig.clean().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        gone.await.expect("копии удалены");
+        if relocate == 0 {
+            let _host = rig.host(0).await;
+            rig.becomes(|unit| unit.state() == State::Protected).await;
+        }
+    }
+}
+
 fn closed_windows(unit: &Unit) -> u64 {
     unit.counters.as_ref().map_or(0, |counters| counters.windows - u64::from(unit.window.is_some()))
 }
@@ -2443,6 +2573,7 @@ async fn fifteen_generations_with_a_full_compaction_overrun_no_point() {
     let (mut rig, machine, host) = brisk_guarded(short).await;
     let packets = rig.load(&host, &machine, |unit| closed_windows(unit) >= 15).await;
     assert_eq!(rig.fake.sent(&machine), packets);
+    assert_eq!((rig.clean().await, rig.done("copy_clean") + rig.done("drop_clean")), (vec![], 0), "переезд выключен");
 
     // Нагрузка длиннее предела слоёв: без окон она в него упирается (соседний тест).
     assert!(packets.len() > 64, "{}", packets.len());
@@ -4130,6 +4261,8 @@ enum Killed {
     Stranded,
     /// Эпохи и окно поколения.
     Epochs,
+    /// Эпохи и два окна, между ними запись на диск: чистую копию делают и меняют.
+    Copies,
     /// Эпохи и полное окно.
     Full,
     /// Эпохи и окно поколения, а пока контроллера нет, гибнет и машина.
@@ -4167,6 +4300,9 @@ impl Restarted {
         }
         if how == Killed::GivenUp {
             settings.machine.attempts = 2;
+        }
+        if how == Killed::Copies {
+            settings.machine.relocate = 80;
         }
         if how == Killed::Stranded {
             let Settings { door, .. } = hasty();
@@ -4212,7 +4348,7 @@ impl Restarted {
     }
 
     fn epochs(&self) -> bool {
-        matches!(self.how, Killed::Epochs | Killed::Full | Killed::Machine | Killed::Rebooted)
+        matches!(self.how, Killed::Epochs | Killed::Copies | Killed::Full | Killed::Machine | Killed::Rebooted)
     }
 
     async fn prepare(&mut self) {
@@ -4236,6 +4372,10 @@ impl Restarted {
             return;
         }
         while self.sends().await && closed_windows(&self.rig.unit()) == 0 {}
+        if self.how == Killed::Copies && !self.killed() {
+            self.rig.fake.write_disk(&self.unit).expect("запись");
+            while self.sends().await && self.rig.done("drop_clean") < 2 {}
+        }
     }
 
     /// Машина отдаёт пакет; `false` — контроллера убили раньше, чем он вышел.
@@ -4295,7 +4435,8 @@ impl Restarted {
         // Базовая точка и последняя.
         stray.extend(own.iter().skip(2).map(|point| point.id.to_string()));
         let used: HashSet<_> = machines.iter().flat_map(|m| m.shape.blocks().map(|block| &block.disk)).collect();
-        let loose = disks.iter().filter(|disk| !disk.frozen && !used.contains(&disk.id));
+        let clean = |disk: &virtax::Disk| disk.labels.get("lazarus").is_some_and(|mark| mark == "clean");
+        let loose = disks.iter().filter(|disk| !disk.frozen && !used.contains(&disk.id) && !clean(disk));
         stray.extend(loose.map(|disk| disk.id.to_string()));
         stray
     }
@@ -4362,6 +4503,11 @@ impl Restarted {
         assert!(self.settles().await);
         if self.how == Killed::Stranded {
             self.rig.detached(&self.old).await;
+        }
+        if self.how == Killed::Copies {
+            // Лишнюю, оставленную убитым, убирает первое же окно нового запуска.
+            let writes = self.rig.status(&unit.machine).await.disk_writes.expect("счёт");
+            self.rig.clean_with(writes).await;
         }
         self.rig.past.extend(self.rig.fleet.journal().read(self.rig.at));
         // Проверяет сам: пары окон одного вида, в окне ничего не выпущено, `WindowOpened` второй раз нет.
@@ -4471,8 +4617,10 @@ async fn controller_killed_after_any_step_towards_failed_is_replaced_and_the_pro
 
 #[tokio::test(flavor = "multi_thread")]
 async fn controller_killed_after_any_step_of_an_epoch_or_a_window_is_replaced_without_loss() {
-    for how in [Killed::Epochs, Killed::Full, Killed::Machine, Killed::Rebooted] {
+    for how in [Killed::Epochs, Killed::Copies, Killed::Full, Killed::Machine, Killed::Rebooted] {
         let steps = every(how).await;
+        let copies = ["copy_clean", "drop_clean"].iter().all(|step| steps.contains(*step));
+        assert_eq!(copies, how == Killed::Copies, "{how:?}: {steps:?}");
         assert!(
             [&EPOCH[..], &["Release", "set_window"]].concat().iter().all(|step| steps.contains(*step)),
             "{how:?}: {steps:?}"

@@ -5,6 +5,8 @@ use std::time::Duration;
 use lazarus_ctrl::machine::{Action, Compaction, Event, Kind, Left, Machine, PointId, Reason, Settings, State};
 
 const TERM: u64 = 7;
+/// Записей на диск, со слов агента. Счёт один и тот же, а чистых копий без `relocate` нет (ADR-0023).
+const WRITES: u64 = 5;
 
 /// Окна по простою в этих тестах не открываются: про них свои тесты.
 fn settings() -> Settings {
@@ -39,7 +41,7 @@ fn ready(epoch: u64, name: &str) -> Event {
     Event::PointReady { epoch, point: point(name) }
 }
 fn status(epoch: u64) -> Event {
-    Event::Status { epoch, boot_id: boot() }
+    Event::Status { epoch, boot_id: boot(), writes: Some(WRITES) }
 }
 fn dirty() -> Event {
     Event::Dirty { boot_id: boot() }
@@ -263,7 +265,10 @@ fn dead_node_and_reboot_lead_to_fencing() {
     // Новый boot_id в Status после Capture: точка не становится E_last.
     let mut m = waiting_capture();
     m.handle(ms(0), ready(2, "p2"));
-    assert_eq!(m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into() }), [fence(TERM + 1, 1, "base")]);
+    assert_eq!(
+        m.handle(ms(0), Event::Status { epoch: 2, boot_id: "boot-2".into(), writes: None }),
+        [fence(TERM + 1, 1, "base")]
+    );
     assert_eq!((m.state(), m.e_last(), m.deadline()), (State::Fencing, Some((1, &point("base"))), None));
 }
 
@@ -484,7 +489,7 @@ fn probe(upto: u64) -> Action {
     Action::Probe { upto }
 }
 fn probed(upto: u64) -> Event {
-    Event::Probed { upto, boot_id: boot() }
+    Event::Probed { upto, boot_id: boot(), writes: Some(WRITES) }
 }
 fn explain(name: &str) -> Action {
     Action::Explain { point: point(name) }
@@ -740,9 +745,98 @@ fn window_removes_nothing_until_the_same_machine_answers() {
         assert_eq!(m.handle(ms(200), Event::HeartbeatBack), [probe(3)]);
         assert_eq!(m.handle(ms(200), Event::NodeDead), [fence(TERM + 1, 3, "p3")]);
 
-        let another = Event::Probed { upto: 3, boot_id: "boot-2".into() };
+        let another = Event::Probed { upto: 3, boot_id: "boot-2".into(), writes: None };
         assert_eq!(opened().handle(ms(0), another), [fence(TERM + 1, 3, "p3")]);
     }
+}
+
+/// Окно поколения с чистыми копиями до ответа на `Status` его базовой точки `new`; `writes` — счёт из ответа на `Probe`.
+fn window_counting(writes: Option<u64>) -> Machine {
+    let mut m = last_epoch_of_generation(Settings { relocate: 80, ..settings() });
+    m.handle(ms(0), Event::Released { epoch: 3 });
+    m.handle(ms(0), Event::Probed { upto: 3, boot_id: boot(), writes });
+    m.handle(ms(0), Event::Compacted { epoch: 3 });
+    m.handle(ms(2000), Event::Tick);
+    m.handle(ms(2000), sealed(4, 0));
+    assert_eq!(m.handle(ms(2000), ready(4, "new")), [Action::Status { epoch: 4 }]);
+    m
+}
+fn recount() -> Action {
+    Action::Recount { point: point("new"), writes: WRITES }
+}
+fn recounted(writes: Option<u64>) -> Event {
+    Event::Recounted { point: point("new"), boot_id: boot(), writes }
+}
+fn copy() -> Action {
+    Action::Copy { point: point("new"), writes: WRITES }
+}
+
+/// Чистая копия — только когда содержимое диска точки известно: счёт до снимка и два ответа после него одинаковы.
+#[test]
+fn base_point_of_a_window_is_copied_only_if_three_counts_of_disk_writes_agree() {
+    let same = Some(WRITES);
+    let closed = [Action::RemovePoint(point("base")), release(4)];
+    for (before, after) in [(same, Some(6)), (same, Some(4)), (same, None), (None, same), (None, None)] {
+        let mut m = window_counting(before);
+        let status = Event::Status { epoch: 4, boot_id: boot(), writes: after };
+        assert_eq!(m.handle(ms(2000), status), closed, "{before:?}, {after:?}");
+    }
+    for (again, then) in [(same, vec![copy()]), (Some(6), vec![]), (None, vec![])] {
+        let mut m = window_counting(same);
+        // Выпуска копия не ждёт.
+        assert_eq!(m.handle(ms(2000), status(4)), [&closed[..], &[recount()]].concat());
+        assert_eq!(m.handle(ms(2000), recounted(again)), then, "{again:?}");
+        assert_eq!(m.handle(ms(2000), recounted(same)), [], "повтор того же ответа");
+    }
+    // Базовая точка не из окна: до её снимка счёта не спрашивали.
+    let mut m = arming_with(Settings { relocate: 80, ..settings() });
+    confirm(&mut m, 1, "base");
+}
+
+/// Эпохи идут, пока базовую точку копируют, а следующее окно до конца копии ничего не удаляет.
+#[test]
+fn window_removes_nothing_while_its_base_point_is_being_copied() {
+    let ends = [Event::Copied { point: point("new") }, Event::Failed(copy())];
+    for end in ends.map(Some).into_iter().chain([None]) {
+        let mut m = window_counting(Some(WRITES));
+        m.handle(ms(2000), status(4));
+        m.handle(ms(2000), Event::Released { epoch: 4 });
+        let (last, ends) = match end {
+            Some(end) => (m.handle(ms(2000), recounted(Some(WRITES))), end),
+            None => (vec![copy()], Event::Failed(recount())),
+        };
+        assert_eq!(last, [copy()]);
+        epoch_at(&mut m, 3000, 5);
+        open_epoch(&mut m, 4000, 6);
+        confirm(&mut m, 6, "p6");
+        assert_eq!(m.handle(ms(4100), Event::Released { epoch: 6 }), [probe(6)]);
+        assert_eq!(m.handle(ms(4100), probed(6)), []);
+        assert_eq!((m.e_last(), m.deadline()), (Some((6, &point("p6"))), Some(ms(4200))));
+        assert_eq!(m.handle(ms(4200), Event::Tick), [probe(6)], "спрашивает снова");
+        assert_eq!(m.handle(ms(4200), Event::Copied { point: point("base") }), [], "ответ о прежней точке");
+        assert_eq!(m.handle(ms(4200), probed(6)), []);
+        assert_eq!(m.handle(ms(4250), ends), [], "второй попытки нет: её сделает это окно");
+        assert_eq!(m.handle(ms(4300), Event::Tick), [probe(6)]);
+        assert_eq!(m.handle(ms(4300), probed(6)), [compact(Some("new"), 6)]);
+    }
+}
+
+/// Копию прежней машины следующая не ждёт, а счёт, названный в окне, где её потеряли, к новой базовой не относится.
+#[test]
+fn loss_of_the_machine_forgets_the_copy_and_the_count() {
+    let mut m = window_counting(Some(WRITES));
+    assert_eq!(m.handle(ms(2000), Event::NodeDead), [fence(TERM + 1, 1, "base")]);
+    m.handle(ms(2000), Event::Fenced);
+    assert_eq!(m.handle(ms(2000), restored()), [Action::Seal { term: TERM + 1, epoch: 2 }]);
+    m.handle(ms(2000), sealed(2, 0));
+    m.handle(ms(2000), ready(2, "raised"));
+    let release = Action::Release { term: TERM + 1, epoch: 2, run: run() };
+    assert_eq!(m.handle(ms(2000), status(2)), [release], "у этой базовой точки окна не было");
+
+    let mut m = window_counting(Some(WRITES));
+    m.handle(ms(2000), status(4));
+    let rebooted = Event::Recounted { point: point("new"), boot_id: "boot-2".into(), writes: Some(WRITES) };
+    assert_eq!(m.handle(ms(2000), rebooted), [fence(TERM + 1, 4, "new")]);
 }
 
 /// Эпоха с выпуском в момент `at`.

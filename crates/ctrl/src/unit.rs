@@ -18,7 +18,7 @@ use virtax::{Phase, Point, PointState};
 
 use crate::alarms::{self, Absence, Alarms, Cause};
 use crate::cloud::{self, Failure, Mark};
-use crate::failover::{self, End, FROM};
+use crate::failover::{self, Clean, End, FROM};
 use crate::fleet::{Common, Place, lock};
 use crate::machine::{Action, Compaction, Event, Kind, Machine, PointId, Reason, State};
 use crate::past::{self, Gone, Past};
@@ -286,6 +286,12 @@ pub(crate) async fn discard(common: &Common, machines: &[Gone]) {
         })
         .await;
     }
+}
+
+/// Удаляет чистые копии защиты, повторяя, пока не выйдет.
+pub(crate) async fn drop_clean(common: &Common, unit: &str) {
+    let limit = common.settings.cloud_timeout;
+    insist(common, unit, || within(limit, common.cloud.failover().drop_clean(unit, None))).await;
 }
 
 /// Повторяет удаление, пока не выйдет.
@@ -661,6 +667,9 @@ impl Runner {
         let mut gone = std::mem::take(&mut self.old);
         gone.push((self.id.clone(), Vec::new()));
         discard(&self.common, &gone).await;
+        if self.common.settings.machine.relocate > 0 {
+            drop_clean(&self.common, &self.unit).await;
+        }
         // Приём закрыт до записи в журнал, чтобы новый `Protect` начал заново.
         self.inbox.close();
         if let Some(kind) = self.common.journal.opened(&self.unit) {
@@ -809,6 +818,7 @@ impl Runner {
             | Event::Sealed { boot_id, .. }
             | Event::Status { boot_id, .. }
             | Event::Probed { boot_id, .. }
+            | Event::Recounted { boot_id, .. }
             | Event::Prepared { boot_id }
             | Event::Restored { boot_id } => self.boot_id.as_ref() != Some(boot_id),
             _ => false,
@@ -1163,11 +1173,14 @@ impl Runner {
             | Action::RemovePoint(_)
             | Action::Explain { .. }
             | Action::Compact { .. }
+            | Action::Recount { .. }
+            | Action::Copy { .. }
             | Action::Fence { .. }
             | Action::Restore { .. }
             | Action::GiveUp => {}
         }
         let (common, id, worker) = (self.common.clone(), self.id.clone(), self.worker.clone());
+        let unit = self.unit.clone();
         let boot_id = self.boot_id.clone().unwrap_or_default();
         let standby = self.standby.clone();
         let failover = self.failover.clone();
@@ -1195,6 +1208,7 @@ impl Runner {
             }
             match (action, failover) {
                 (Action::Prepare, _) => prepare(&common, &id, &standby, resumed).await,
+                (Action::Copy { point, writes }, _) => copy(&common, point, Clean { unit, boot_id, writes }).await,
                 (Action::GiveUp, _) => give_up(&common, &alarms, &id, decided, words).await,
                 (action @ (Action::Fence { .. } | Action::Restore { .. }), Some(failover)) => {
                     recover(&common, &failover, action).await
@@ -1218,6 +1232,22 @@ async fn recover(common: &Common, failover: &Recovery, action: Action) -> Done {
         tracing::warn!(unit = failover.unit, ?action, ?why, "шаг failover не вышел");
         Done::Event(Event::Failed(action))
     })
+}
+
+/// Чистая копия дисков точки вместо прежних (ADR-0023). Срок — на всё: следующее окно ждёт конца.
+async fn copy(common: &Common, point: PointId, clean: Clean) -> Done {
+    let cloud = common.cloud.failover();
+    let copying = async {
+        cloud.copy_clean(&point.0, &clean).await?;
+        cloud.drop_clean(&clean.unit, Some(&clean)).await
+    };
+    match within(common.settings.cloud_timeout, copying).await {
+        Ok(()) => Done::Event(Event::Copied { point }),
+        Err(why) => {
+            tracing::warn!(unit = clean.unit, point = point.0, ?why, "чистая копия диска не сделана");
+            Done::Event(Event::Failed(Action::Copy { point, writes: clean.writes }))
+        }
+    }
 }
 
 /// Пишет, что защита брошена, — на точку с решением `decided` или на саму машину. Показывают это после: пока не записано,
@@ -1259,6 +1289,10 @@ async fn perform(
     let cloud = &common.cloud;
     let limit = common.settings.cloud_timeout;
     let status = || ask(common, alarms, worker, id, &StatusRequest {});
+    let counted = async |event: &(dyn Fn(String, Option<u64>) -> Event + Sync)| {
+        let now = status().await.map_err(said)?;
+        Ok(Done::Checked(event(now.boot_id, now.disk_writes), now.dropped))
+    };
     let done = match &action {
         Action::Seal { term, epoch } => {
             let asked = SealRequest { term: *term, epoch: *epoch };
@@ -1272,12 +1306,11 @@ async fn perform(
             let taken = within(limit, cloud.capture(id, &mark)).await;
             taken.map(|point| Done::Captured(*epoch, Box::new(point)))
         }
-        Action::Status { epoch } => status().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
-            Done::Checked(Event::Status { epoch: *epoch, boot_id }, dropped)
-        }),
-        Action::Probe { upto } => status().await.map_err(said).map(|StatusAnswer { boot_id, dropped, .. }| {
-            Done::Checked(Event::Probed { upto: *upto, boot_id }, dropped)
-        }),
+        Action::Status { epoch } => counted(&|boot_id, writes| Event::Status { epoch: *epoch, boot_id, writes }).await,
+        Action::Probe { upto } => counted(&|boot_id, writes| Event::Probed { upto: *upto, boot_id, writes }).await,
+        Action::Recount { point, .. } => {
+            counted(&|boot_id, writes| Event::Recounted { point: point.clone(), boot_id, writes }).await
+        }
         Action::Explain { point } => {
             let (read, agent) = tokio::join!(within(limit, cloud.machine(id)), status());
             Ok(Done::Late(point.clone(), read.map(|now| now.map(Box::new)), agent.ok()))
@@ -1301,7 +1334,7 @@ async fn perform(
             let removed = remove_all(common, id, keep.as_ref(), *upto).await;
             removed.map(|()| Done::Event(Event::Compacted { epoch: *upto }))
         }
-        Action::Prepare | Action::Fence { .. } | Action::Restore { .. } | Action::GiveUp => {
+        Action::Prepare | Action::Copy { .. } | Action::Fence { .. } | Action::Restore { .. } | Action::GiveUp => {
             unreachable!("не отдельный вызов")
         }
     };

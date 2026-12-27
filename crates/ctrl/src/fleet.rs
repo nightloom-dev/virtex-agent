@@ -241,6 +241,8 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
         tokio::time::sleep(common.settings.machine.retry).await;
     };
     let (pasts, ended) = past::read(&all);
+    let copied = if common.settings.machine.relocate > 0 { &pasts[..] } else { &[] };
+    let stray = past::stray_copies(&all, copied);
     for past in pasts {
         common.journal.expect(&past);
         // Из FAILED выводит только новый Protect (SPEC §3.5).
@@ -253,8 +255,13 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
     for (machine, standby, reply) in lock(&early).take().into_iter().flatten() {
         protect(&common, &units, &machine, standby, reply);
     }
+    let copies = async {
+        for unit in &stray {
+            unit::drop_clean(&common, unit).await;
+        }
+    };
     // Не раньше: диски отделённой машины нужны failover, который прошлый запуск не довёл.
-    tokio::join!(unit::discard(&common, &ended), bury(&common, &units));
+    tokio::join!(unit::discard(&common, &ended), copies, bury(&common, &units));
 }
 
 /// Удаляет отделённые машины вместе с дисками, как только virtax даст, и говорит защитам, какие ещё остались (ADR-0022).
