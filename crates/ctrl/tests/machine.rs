@@ -56,7 +56,7 @@ fn arming_with(settings: Settings) -> Machine {
     let mut m = Machine::new(settings, TERM);
     assert_eq!(m.deadline(), Some(ms(0)));
     assert_eq!(m.handle(ms(0), Event::Tick), [Action::Prepare]);
-    assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(1)]);
+    assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot(), e_last: None, writes: None }), [seal(1)]);
     m
 }
 
@@ -279,7 +279,7 @@ fn restore(term: u64, epoch: u64, name: &str) -> Action {
     Action::Restore { term, epoch, point: point(name) }
 }
 fn restored() -> Event {
-    Event::Restored { boot_id: boot() }
+    Event::Restored { boot_id: boot(), writes: None }
 }
 
 /// PROTECTED с `E_last` эпохи 2 и базовой `base`.
@@ -352,7 +352,7 @@ fn until_the_new_base_point_a_loss_raises_from_the_same_e_last() {
 
 #[test]
 fn raised_machine_that_rebooted_or_stopped_is_failed_over_from_the_same_e_last() {
-    for lost in [Event::Restored { boot_id: "boot-2".into() }, Event::RestoredLost] {
+    for lost in [Event::Restored { boot_id: "boot-2".into(), writes: None }, Event::RestoredLost] {
         let mut m = with_last();
         m.handle(ms(0), Event::NodeDead);
         // Пока новой машины нет, терять нечего.
@@ -796,7 +796,7 @@ fn base_point_of_a_window_is_copied_only_if_three_counts_of_disk_writes_agree() 
 /// Эпохи идут, пока базовую точку копируют, а следующее окно до конца копии ничего не удаляет.
 #[test]
 fn window_removes_nothing_while_its_base_point_is_being_copied() {
-    let ends = [Event::Copied { point: point("new") }, Event::Failed(copy())];
+    let ends = [Event::Copied { point: point("new"), term: TERM, epoch: 4 }, Event::Failed(copy())];
     for end in ends.map(Some).into_iter().chain([None]) {
         let mut m = window_counting(Some(WRITES));
         m.handle(ms(2000), status(4));
@@ -813,7 +813,8 @@ fn window_removes_nothing_while_its_base_point_is_being_copied() {
         assert_eq!(m.handle(ms(4100), probed(6)), []);
         assert_eq!((m.e_last(), m.deadline()), (Some((6, &point("p6"))), Some(ms(4200))));
         assert_eq!(m.handle(ms(4200), Event::Tick), [probe(6)], "спрашивает снова");
-        assert_eq!(m.handle(ms(4200), Event::Copied { point: point("base") }), [], "ответ о прежней точке");
+        let former = Event::Copied { point: point("base"), term: TERM, epoch: 1 };
+        assert_eq!(m.handle(ms(4200), former), [], "ответ о прежней точке");
         assert_eq!(m.handle(ms(4200), probed(6)), []);
         assert_eq!(m.handle(ms(4250), ends), [], "второй попытки нет: её сделает это окно");
         assert_eq!(m.handle(ms(4300), Event::Tick), [probe(6)]);
@@ -831,7 +832,7 @@ fn loss_of_the_machine_forgets_the_copy_and_the_count() {
     m.handle(ms(2000), sealed(2, 0));
     m.handle(ms(2000), ready(2, "raised"));
     let release = Action::Release { term: TERM + 1, epoch: 2, run: run() };
-    assert_eq!(m.handle(ms(2000), status(2)), [release], "у этой базовой точки окна не было");
+    assert_eq!(m.handle(ms(2000), status(2)), [release], "поднятая своего счёта не назвала");
 
     let mut m = window_counting(Some(WRITES));
     m.handle(ms(2000), status(4));
@@ -941,7 +942,7 @@ fn inherited(window: Option<Kind>) -> Machine {
 #[test]
 fn inherited_machine_takes_its_own_base_point_above_everything_sealed_before() {
     let mut m = inherited(None);
-    assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(10)]);
+    assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot(), e_last: None, writes: None }), [seal(10)]);
     assert_eq!(m.state(), State::Arming, "точку прошлого запуска этот не подтверждал");
     assert_eq!(m.handle(ms(0), sealed(10, 0)), [capture(10)], "и при пустой очереди");
     assert_eq!(m.handle(ms(0), ready(10, "p10")), [Action::Status { epoch: 10 }]);
@@ -955,7 +956,7 @@ fn window_of_the_former_run_ends_with_the_new_base_point() {
     for kind in [Kind::Generation, Kind::Full] {
         let mut m = inherited(Some(kind));
         assert_eq!((m.state(), m.compaction().map(|window| window.kind)), (State::Compacting, Some(kind)));
-        assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(10)]);
+        assert_eq!(m.handle(ms(0), Event::Prepared { boot_id: boot(), e_last: None, writes: None }), [seal(10)]);
         m.handle(ms(0), sealed(10, 0));
         m.handle(ms(0), ready(10, "p10"));
         assert!(m.handle(ms(0), status(10)).contains(&release(10)));
@@ -969,21 +970,21 @@ fn inherited_machine_without_points_is_lost_if_it_rebooted() {
     let shown = [(None, State::Arming), (Some(Kind::Full), State::Compacting)];
     for (window, shown) in shown {
         let inherit = || Machine::inherit(settings(), TERM, vec![], Some(boot()), window);
-        assert_eq!(inherit().handle(ms(0), Event::Prepared { boot_id: boot() }), [seal(1)]);
-        gives_up(&mut inherit(), Event::Prepared { boot_id: "boot-2".into() }, shown);
+        assert_eq!(inherit().handle(ms(0), Event::Prepared { boot_id: boot(), e_last: None, writes: None }), [seal(1)]);
+        gives_up(&mut inherit(), Event::Prepared { boot_id: "boot-2".into(), e_last: None, writes: None }, shown);
     }
 }
 
 /// Поднятая машина назвала загрузку `boot_id`, а не ту, что в метке точки.
 fn restored_as(m: &mut Machine, boot_id: &str) -> Vec<Action> {
     m.handle(ms(0), Event::Fenced);
-    m.handle(ms(0), Event::Restored { boot_id: boot_id.into() })
+    m.handle(ms(0), Event::Restored { boot_id: boot_id.into(), writes: None })
 }
 
 #[test]
 fn point_with_the_memory_of_another_boot_gives_way_to_the_previous_one() {
     let mut m = inherited(None);
-    let rebooted = Event::Prepared { boot_id: "boot-2".into() };
+    let rebooted = Event::Prepared { boot_id: "boot-2".into(), e_last: None, writes: None };
     assert_eq!(m.handle(ms(0), rebooted), [fence(TERM + 1, 4, "p4")]);
     // Один раз машина могла перезагрузиться и сама: такую поднимают из той же точки.
     assert_eq!(restored_as(&mut m, "boot-2"), [fence(TERM + 2, 4, "p4")]);

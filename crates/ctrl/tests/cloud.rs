@@ -388,8 +388,8 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
         cloud.remove(&old).await.expect("удаление");
         cloud.stop(&old).await.expect("останавливать нечего");
     }
-    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии");
-    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("повтор"), copies);
+    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new(), None).await.expect("копии");
+    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new(), None).await.expect("повтор"), copies);
     assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
     let new = cloud.raise(&point, &copies, &onto(7)).await.expect("машина");
     assert_eq!(cloud.raise(&point, &copies, &onto(7)).await.expect("повтор"), new);
@@ -397,7 +397,7 @@ async fn a_dead_workers_machine_is_moved_and_every_step_can_be_repeated() {
         cloud.move_port(&ports[0], &new).await.expect("на новую машину");
         cloud.running(&new, WITHIN).await.expect("работает");
     }
-    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии заняты машиной"), copies);
+    assert_eq!(cloud.copy_disks(&point, 4, &BTreeMap::new(), None).await.expect("копии заняты машиной"), copies);
     for disk in disks_of(&before) {
         cloud.remove_disk(disk.as_ref()).await.expect("старый диск");
         cloud.remove_disk(disk.as_ref()).await.expect("повтор");
@@ -457,8 +457,9 @@ async fn clean_copy_holds_every_disk_of_the_point_and_is_made_once() {
     let copies = clean_of(&client, "u").await;
     assert_eq!(copies.keys().collect::<Vec<_>>(), ["boot", "data"]);
     let labels = client.disk(&copies["data"]).get().await.expect("копия").labels;
-    let expected = [("", "clean"), (".unit", "u"), (".boot_id", "boot-1"), (".writes", "5"), (".block", "data")];
-    assert_eq!(labels, expected.map(|(key, value)| (format!("lazarus{key}"), value.to_owned())).into());
+    let who = [("", "clean"), (".unit", "u"), (".boot_id", "boot-1"), (".writes", "5"), (".block", "data")];
+    let expected = who.into_iter().chain([(".term", "3"), (".epoch", "7")]);
+    assert_eq!(labels, expected.map(|(key, value)| (format!("lazarus{key}"), value.to_owned())).collect());
 
     // Одну из двух унесло: недостающая делается, готовая остаётся.
     cloud.remove_disk(copies["data"].as_ref()).await.expect("удаление");
@@ -492,6 +493,52 @@ async fn clean_copy_of_another_count_or_boot_is_not_taken_and_only_the_named_one
     cloud.drop_clean("u", None).await.expect("удалены все");
     assert!(clean_of(&client, "u").await.is_empty());
     assert_eq!(clean_of(&client, "other").await, other, "чужую не трогаем");
+}
+
+/// Откуда диски переезда, видно по содержимому: чистая копия здесь нарочно не с этой точки, и машина на ней — на чужом.
+/// Блока в копии нет или счёт на ней другой — берут диск самой точки. Возраст прежней копии остаётся при ней.
+#[tokio::test]
+async fn disks_of_a_planned_move_come_from_the_clean_copy() {
+    let both = ["boot", "data"];
+    for (lost, writes, short) in [(&both[..0], 5, true), (&both[..1], 5, true), (&both, 5, false), (&[], 6, false)] {
+        let (fake, client, cloud) = start().await;
+        let (old, mut points) = (with_data(&client).await, Vec::new());
+        for epoch in [7, 8] {
+            points.push(cloud.capture(&old, &mark(epoch)).await.expect("снимок").id.to_string());
+            ready(&client, points.last().expect("точка")).await;
+            fake.write_disk(&old).expect("запись");
+            assert_eq!(cloud.copy_clean(&points[points.len() - 1], &clean("u", "boot-1", 5)).await, Ok((3, 7)));
+        }
+        for block in lost {
+            cloud.remove_disk(clean_of(&client, "u").await[*block].as_ref()).await.expect("удаление");
+        }
+        cloud.stop(&old).await.expect("остановка");
+        until(&client, &old, Phase::Stopped).await;
+        cloud.remove(&old).await.expect("удаление");
+        let now = clean("u", "boot-1", writes);
+        let copies = cloud.copy_disks(&points[1], 4, &BTreeMap::new(), Some(&now)).await.expect("копии");
+        cloud.drop_clean("u", None).await.expect("рабочих дисков уборка не тронет");
+        let new = cloud.raise(&points[1], &copies, &onto(8)).await.expect("машина");
+        assert_eq!(fake.wrong_disk(&new), short, "{lost:?}, {writes}");
+    }
+}
+
+/// Одну из двух копий унесло, и её сняли заново с более поздней точки: возраст всего набора — по ней, какой бы ни был блок.
+#[tokio::test]
+async fn clean_copy_is_as_old_as_its_latest_disk() {
+    for block in ["boot", "data"] {
+        let (_fake, client, cloud) = start().await;
+        let old = with_data(&client).await;
+        let same = clean("u", "boot-1", 5);
+        for (epoch, taken) in [(7, 7), (8, 7), (9, 9), (10, 9)] {
+            let point = cloud.capture(&old, &mark(epoch)).await.expect("снимок").id.to_string();
+            ready(&client, &point).await;
+            if epoch == 9 {
+                cloud.remove_disk(clean_of(&client, "u").await[block].as_ref()).await.expect("удаление");
+            }
+            assert_eq!(cloud.copy_clean(&point, &same).await, Ok((3, taken)), "{block}, {epoch}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -589,7 +636,7 @@ async fn machines_with_the_same_term_are_not_mixed_up() {
         assert_eq!(ports.len(), 1);
         cloud.stop(id).await.expect("остановка");
         cloud.remove(id).await.expect("удаление");
-        let copies = cloud.copy_disks(point, 4, &BTreeMap::new()).await.expect("копии");
+        let copies = cloud.copy_disks(point, 4, &BTreeMap::new(), None).await.expect("копии");
         let made = cloud.raise(point, &copies, &onto(1)).await.expect("машина");
         cloud.move_port(&ports[0], &made).await.expect("на новую машину");
         let machine = read(&client, &made).await;
@@ -624,7 +671,7 @@ async fn machine_that_does_not_start_is_reported_with_its_worker() {
     cloud.stop(&old).await.expect("остановка");
     until(&client, &old, Phase::Stopped).await;
     cloud.remove(&old).await.expect("удаление");
-    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new()).await.expect("копии");
+    let copies = cloud.copy_disks(&point, 4, &BTreeMap::new(), None).await.expect("копии");
     fake.set_delays(Delays { start: HOUR * 2, ..Delays::default() });
     let new = cloud.raise(&point, &copies, &onto(1)).await.expect("машина");
     tokio::time::pause();
@@ -687,8 +734,8 @@ async fn copy_takes_name_and_labels_from_the_old_disk() {
     let old = create.label("lazarus.term", "2").label("lazarus.gone", "x").wait().await.expect("старый диск");
     let old = BTreeMap::from([("boot".to_owned(), old.id)]);
 
-    let copies = cloud.copy_disks(&point, 4, &old).await.expect("копии");
-    assert_eq!(cloud.copy_disks(&point, 4, &old).await.expect("повтор"), copies);
+    let copies = cloud.copy_disks(&point, 4, &old, None).await.expect("копии");
+    assert_eq!(cloud.copy_disks(&point, 4, &old, None).await.expect("повтор"), copies);
     let copy = client.disk(&copies["boot"]).get().await.expect("копия");
     assert_eq!(copy.name, "pgdata");
     let ours = [("lazarus.block", "0"), ("lazarus.point", &point), ("lazarus.term", "4"), ("owner", "me")];
@@ -697,7 +744,7 @@ async fn copy_takes_name_and_labels_from_the_old_disk() {
 
     // Старого диска уже нет — не ошибка.
     cloud.remove_disk(old["boot"].as_ref()).await.expect("старый диск");
-    cloud.copy_disks(&point, 5, &old).await.expect("копии без старого диска");
+    cloud.copy_disks(&point, 5, &old, None).await.expect("копии без старого диска");
 }
 
 /// Ждёт, пока не заведут копию с этой меткой; готовой она ещё не стала.
@@ -722,7 +769,7 @@ async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
     let point = kept(&client, &cloud).await;
     let (none, of_point) = (BTreeMap::new(), ("lazarus.point", point.as_str()));
     fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
-    let (refused, failed) = tokio::join!(cloud.copy_disks(&point, 4, &none), async {
+    let (refused, failed) = tokio::join!(cloud.copy_disks(&point, 4, &none, None), async {
         let copy = making(&client, of_point).await;
         fake.fail_disk(copy.as_ref(), "пул не записал").expect("отказ");
         copy
@@ -730,12 +777,12 @@ async fn copy_is_waited_for_and_a_failed_one_is_replaced() {
     assert!(matches!(&refused, Err(Failure::Refused(why)) if why.contains("пул не записал")), "{refused:?}");
 
     let second = tokio::select! {
-        copies = cloud.copy_disks(&point, 4, &none) => panic!("новая копия ещё не готова: {copies:?}"),
+        copies = cloud.copy_disks(&point, 4, &none, None) => panic!("новая копия ещё не готова: {copies:?}"),
         copy = making(&client, of_point) => copy,
     };
     assert_ne!(second, failed);
     an_hour_later().await;
-    let copies = cloud.copy_disks(&point, 4, &none).await.expect("копии");
+    let copies = cloud.copy_disks(&point, 4, &none, None).await.expect("копии");
     assert_eq!(copies["boot"], second, "та же, что завёл прошлый вызов");
     assert_eq!(client.disk(&second).get().await.expect("копия").state, DiskState::Ready);
 }

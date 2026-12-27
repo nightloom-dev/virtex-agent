@@ -5,6 +5,7 @@
 //! Поколения короткие, чтобы окна компактификации случались часто. В окне нет `Release`, а гарантии нет только с удаления
 //! точек: оно начинается, когда машина ответила уже в этом окне. Чистая копия диска (ADR-0023) — того содержимого, что
 //! обещает её счёт записей, даже если агент изредка называет на одну меньше.
+//! Плановый переезд ставит машину только на копию с содержимым точки.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -85,6 +86,9 @@ struct Seen {
     copies: u32,
     fits: u32,
     short: u32,
+    /// Сколько раз переезд поднял машину на чистой копии и сколько раз пришлось остаться.
+    moved: u32,
+    stays: u32,
 }
 
 struct World {
@@ -115,12 +119,16 @@ struct World {
     points: Vec<Point>,
     /// Содержимое диска: номера не повторяются.
     contents: u64,
-    /// Чистая копия: загрузка, счёт записей и содержимое.
-    clean: Option<(u32, u64, u64)>,
+    /// Чистая копия: загрузка, счёт записей и содержимое. Потом поколение и эпоха точки.
+    clean: Option<(u32, u64, u64, u64, u64)>,
+    /// Из точек каких эпох переезжали.
+    moves: Vec<u64>,
+    /// Метка `lazarus.e_last` машины.
+    e_last: Option<u64>,
 }
 
 impl World {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, relocate: u64) -> Self {
         Self {
             rng: fastrand::Rng::with_seed(seed),
             machine: Machine::new(
@@ -133,7 +141,7 @@ impl World {
                     idle_from: 2,
                     merge: Duration::from_millis(10),
                     ready: Duration::from_millis(200),
-                    relocate: 1,
+                    relocate,
                     ..Settings::default()
                 },
                 7,
@@ -155,6 +163,8 @@ impl World {
             points: Vec::new(),
             contents: 0,
             clean: None,
+            moves: Vec::new(),
+            e_last: None,
         }
     }
 
@@ -206,6 +216,7 @@ impl World {
         let window = |machine: &Machine| machine.compaction().map(|window| window.kind);
         let (before, state) = (window(&self.machine), self.machine.state());
         let boot = self.last().map(|point| point.memory.boot);
+        let was = self.machine.moving();
         let closes = matches!(event, Event::Status { .. } | Event::Restored { .. });
         let actions = self.machine.handle(Duration::from_millis(self.now), event);
         let after = window(&self.machine);
@@ -237,14 +248,22 @@ impl World {
             self.emptied = true;
         }
         self.check();
-        if let Some((boot, writes, content)) = self.clean
+        if let Some((boot, writes, content, ..)) = self.clean
             && (self.memory.boot, self.memory.writes) == (boot, writes)
         {
             seen.fits += 1;
             assert_eq!(self.memory.content, content, "на чистой копии не то, что на диске при том же счёте");
         }
+        if was.is_none() && self.machine.moving().is_some() {
+            assert!(!self.silent && self.machine.compaction().is_none(), "переезд без heartbeat или посреди окна");
+            self.moves.extend(self.machine.e_last().map(|(epoch, _)| epoch));
+        }
         let term = self.machine.term();
         for action in actions {
+            if matches!(action, Action::Stay(_)) {
+                seen.stays += 1;
+                continue;
+            }
             if let Action::RemovePoint(point) = &action {
                 assert_ne!(self.machine.e_last().map(|(_, p)| p), Some(point), "удаляют E_last");
             }
@@ -337,8 +356,10 @@ impl World {
             let event = kept.map_or(Event::Failed(action.clone()), |kept| {
                 assert_eq!(kept.memory.writes, *writes, "счёт не тот, при котором снята точка");
                 seen.copies += 1;
-                self.clean = Some((kept.memory.boot, *writes, kept.memory.content));
-                Event::Copied { point: point.clone() }
+                let new = (kept.memory.boot, *writes, kept.memory.content, kept.term, kept.epoch);
+                let known = self.clean.filter(|clean| (clean.0, clean.1) == (new.0, new.1));
+                let (.., term, epoch) = *self.clean.insert(known.unwrap_or(new));
+                Event::Copied { point: point.clone(), term, epoch }
             });
             return (!past).then_some(event);
         }
@@ -347,7 +368,7 @@ impl World {
         }
         Some(match action {
             Action::GiveUp => Event::GivenUp,
-            Action::Prepare => Event::Prepared { boot_id },
+            Action::Prepare => Event::Prepared { boot_id, e_last: self.e_last, writes: self.counted(true, seen) },
             Action::Seal { term, epoch } => {
                 self.memory.term = term;
                 if self.points.iter().any(|p| (p.term, p.epoch) == (term, epoch)) {
@@ -440,6 +461,14 @@ impl World {
                     assert_eq!(kept.state, Kept::Ready, "поднимают не из готовой точки");
                     seen.restored += 1;
                     seen.again += u32::from(self.raised.as_ref().is_some_and(|(_, from)| *from == point));
+                    // Копию могло уже сменить или не стать: тогда диски самой точки.
+                    if self.machine.moving().is_some()
+                        && let Some((boot, writes, content, ..)) = self.clean
+                        && (kept.memory.boot, kept.memory.writes) == (boot, writes)
+                    {
+                        seen.moved += 1;
+                        assert_eq!(content, kept.memory.content, "машину поднимают на чужом содержимом");
+                    }
                     (self.memory, self.packets) = (kept.memory, kept.packets);
                     (self.dead, self.removed, self.silent) = (false, false, false);
                     self.raised = Some((term, point));
@@ -457,7 +486,7 @@ impl World {
                     return Some(Event::RestoredLost);
                 }
                 if self.memory.boot != remembered {
-                    return Some(Event::Restored { boot_id: self.boot_id() });
+                    return Some(Event::Restored { boot_id: self.boot_id(), writes: Some(self.memory.writes) });
                 }
                 // Promote: выпускает только названную эпоху, если она запечатана последней.
                 self.memory.term = self.memory.term.max(term);
@@ -468,9 +497,9 @@ impl World {
                     (self.memory.gone, self.out) = (upto, Some((self.memory.boot, upto)));
                     self.check();
                 }
-                Event::Restored { boot_id: self.boot_id() }
+                Event::Restored { boot_id: self.boot_id(), writes: self.counted(true, seen) }
             }
-            Action::RemovePoint(_) | Action::Compact { .. } | Action::Copy { .. } => unreachable!("разобраны выше"),
+            _ => unreachable!("разобраны выше"),
         })
     }
 
@@ -504,6 +533,7 @@ impl World {
                 self.send(Event::NodeDead);
             }
             1720..1760 if !self.dead && !self.removed => self.write(),
+            1760..1765 => self.clean = None,
             1701..1704 => {
                 // Второй воркер во время failover мир не роняет: автомату это ничего не говорит.
                 self.dead |= !self.failing();
@@ -576,7 +606,7 @@ impl World {
 fn released_output_is_always_in_the_last_point() {
     let mut seen = Seen::default();
     for seed in 0..10_000 {
-        let mut world = World::new(seed);
+        let mut world = World::new(seed, 4);
         world.live(&mut seen);
     }
     let Seen { releases, refused, late_seals, restored, again, promoted, rebooted_raised, lost_raised, .. } = seen;
@@ -590,4 +620,157 @@ fn released_output_is_always_in_the_last_point() {
     assert!(seen.given_up > 0, "предел попыток не испытан: {seen:?}");
     assert!(rebooted_raised > 100 && lost_raised > 50, "потеря новой машины не испытана: {seen:?}");
     assert!(seen.copies > 1000 && seen.fits > 1000 && seen.short > 1000, "чистые копии не испытаны: {seen:?}");
+    assert!(seen.moved > 1000 && seen.stays > 1000, "переезды не испытаны: {seen:?}");
+}
+
+/// Без сбоев и простоя: базовые точки — у первой эпохи и дальше через четыре, а в пути всё идёт в случайном порядке.
+impl World {
+    /// Первые `taken` эпох были до этой защиты.
+    fn calm(seed: u64, relocate: u64, taken: u64) -> (Self, Seen) {
+        let mut world = Self::new(seed, relocate);
+        world.machine.resume(7, taken);
+        world.faults = false;
+        (world, Seen::default())
+    }
+
+    fn step(&mut self, seen: &mut Seen) {
+        if let Some(at) = self.rng.choice(0..self.way.len()) {
+            let item = self.way.swap_remove(at);
+            self.deliver(item, seen);
+        } else if !self.unsealed() || !self.tick(seen) {
+            self.packets += 1;
+            self.send(Event::Dirty { boot_id: self.boot_id() });
+        }
+    }
+
+    fn run(&mut self, epoch: u64, seen: &mut Seen) {
+        for _ in 0..10_000 {
+            if self.machine.e_last().is_some_and(|(last, _)| last >= epoch) && self.way.is_empty() {
+                return;
+            }
+            self.step(seen);
+        }
+        panic!("эпохи {epoch} нет: {:?}", self.machine);
+    }
+
+    /// Идёт до этого вызова; он остаётся в пути.
+    fn until(&mut self, moment: impl Fn(&Action) -> bool, seen: &mut Seen) -> Action {
+        for _ in 0..10_000 {
+            let call = self.way.iter().find_map(|item| match item {
+                Item::Call { action, .. } => Some(action).filter(|action| moment(action)),
+                _ => None,
+            });
+            if let Some(call) = call {
+                return call.clone();
+            }
+            self.step(seen);
+        }
+        panic!("вызова нет: {:?}", self.machine);
+    }
+}
+
+/// Копия первой точки служит всем переездам. Срок кончается только у базовой точки окна, а при сроке в одну эпоху и копия
+/// первой точки поздняя: половина его — ноль.
+#[test]
+fn machine_that_writes_nothing_moves_after_every_so_many_epochs() {
+    let cases = [(4, &[5, 10, 15, 20][..], 0), (5, &[5, 10, 15, 20], 0), (6, &[9, 18], 0), (1, &[], 5), (0, &[], 0)];
+    for (relocate, moves, stays) in cases {
+        let (mut world, mut seen) = World::calm(1, relocate, 0);
+        world.run(21, &mut seen);
+        assert_eq!((&world.moves[..], seen.stays, seen.moved as usize), (moves, stays, moves.len()), "{relocate}");
+        assert_eq!((world.machine.lost(), seen.copies > 0), (0, relocate > 0), "переезд — не потеря");
+        assert!(world.clean.is_none_or(|(.., epoch)| epoch == 1));
+    }
+}
+
+/// Запись в любой миг от открытия окна до последней сверки: причина названа раз на окно, а эпохи идут. Копию сделали новую,
+/// но поздно; после отказа годится снятая с первой точки новой машины.
+#[test]
+fn write_at_any_moment_keeps_the_machine_where_it_is() {
+    let moments: [fn(&Action) -> bool; 5] = [
+        |action| *action == Action::Probe { upto: 8 },
+        |action| matches!(action, Action::Seal { epoch: 9, .. }),
+        |action| matches!(action, Action::Capture { epoch: 9, .. }),
+        |action| *action == Action::Status { epoch: 9 },
+        |action| matches!(action, Action::Recount { point, .. } if point.0.starts_with("e9-")),
+    ];
+    for (n, moment) in moments.into_iter().enumerate() {
+        let (mut world, mut seen) = World::calm(n as u64, 6, 0);
+        world.until(moment, &mut seen);
+        world.write();
+        world.run(14, &mut seen);
+        assert_eq!((&world.moves[..], seen.stays), (&[][..], 2), "{n}");
+        world.write();
+        world.run(15, &mut seen);
+        world.feed(Event::NodeDead, &mut seen);
+        world.run(30, &mut seen);
+        assert_eq!((world.moves.len(), seen.stays), (1, 2), "{n}: {:?}", world.moves);
+    }
+}
+
+/// Срок идёт от метки на машине, а без неё или с меткой больше последней занятой эпохи — от первой эпохи этого запуска.
+/// Копия с диска этой машины не старше его половины, с диска прежней — не позже точки, из которой подняли эту.
+#[test]
+fn term_and_age_are_counted_from_the_point_the_machine_was_raised_from() {
+    let own = [(Some(100), 7, 103, Some(109)), (Some(100), 7, 104, None)];
+    let former = [(Some(100), 6, 100, Some(109)), (Some(100), 6, 101, None), (Some(98), 6, 98, Some(105))];
+    let unknown = [(None, 6, 50, Some(109)), (Some(120), 6, 50, Some(109))];
+    for (e_last, term, epoch, moved) in own.into_iter().chain(former).chain(unknown) {
+        let (mut world, mut seen) = World::calm(3, 6, 100);
+        world.e_last = e_last;
+        world.run(102, &mut seen);
+        world.clean = world.clean.map(|(boot, writes, content, ..)| (boot, writes, content, term, epoch));
+        world.run(110, &mut seen);
+        let stays = u32::from(moved.is_none());
+        assert_eq!((world.moves.first().copied(), seen.stays), (moved, stays), "{e_last:?}, {epoch}");
+    }
+}
+
+/// Копию не проверить — остаёмся, переезд будет в следующем окне. Новую машину потеряли — дальше обычный failover.
+#[test]
+fn failed_check_puts_the_move_off_and_a_lost_machine_ends_it() {
+    let (mut world, mut seen) = World::calm(1, 6, 0);
+    let check = world.until(|a| matches!(a, Action::Copy { point, .. } if point.0.starts_with("e9-")), &mut seen);
+    world.feed(Event::Failed(check), &mut seen);
+    world.until(|action| matches!(action, Action::Restore { .. }), &mut seen);
+    assert_eq!((&world.moves[..], seen.stays, world.machine.moving().is_some()), (&[13][..], 1, true));
+    world.feed(Event::RestoredLost, &mut seen);
+    assert_eq!((world.machine.moving(), world.machine.lost()), (None, 1));
+}
+
+/// Машину потеряли между решением о переезде и самим переездом: её поднимает failover, и переезд отменён вместе с ней.
+#[test]
+fn machine_lost_after_the_decision_does_not_move_right_after_the_failover() {
+    let (mut world, mut seen) = World::calm(1, 6, 0);
+    world.until(|action| matches!(action, Action::Release { epoch: 9, .. }), &mut seen);
+    world.feed(Event::NodeDead, &mut seen);
+    world.run(14, &mut seen);
+    assert_eq!((&world.moves[..], world.machine.term()), (&[][..], 8));
+}
+
+/// Копия пропала, и перед самым переездом её сняли заново, уже с этой точки: такая цепочку не укоротит.
+#[test]
+fn copy_made_anew_right_before_the_move_is_not_worth_it() {
+    let (mut world, mut seen) = World::calm(1, 6, 0);
+    world.until(|action| *action == Action::Status { epoch: 9 }, &mut seen);
+    world.clean = None;
+    world.run(14, &mut seen);
+    assert_eq!((&world.moves[..], seen.stays), (&[][..], 2));
+}
+
+/// Базовые точки окон здесь — у эпох 5, 9, 13. Записанное после первой точки попадёт в копию не раньше пятой: при N / 2
+/// меньше пяти машина не переедет, пока её не поднимет failover.
+#[test]
+fn write_in_the_first_generation_is_forgiven_only_by_a_long_enough_term() {
+    for (relocate, moves) in [(8, false), (10, true)] {
+        let (mut world, mut seen) = World::calm(1, relocate, 0);
+        world.run(2, &mut seen);
+        world.write();
+        world.run(60, &mut seen);
+        assert_eq!(!world.moves.is_empty(), moves, "{relocate}: {:?}", world.moves);
+        world.feed(Event::NodeDead, &mut seen);
+        let known = world.moves.len();
+        world.run(80, &mut seen);
+        assert!(world.moves.len() > known, "{relocate}: {:?}", world.moves);
+    }
 }
