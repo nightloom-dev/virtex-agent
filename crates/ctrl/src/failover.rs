@@ -217,7 +217,7 @@ impl Failover for Virtax {
         let _turn = self.turn(point).await;
         let now = self.client.point(point).get().await?;
         if let Some(written) = decided(&now.labels).filter(|written| *written > decision.term) {
-            return Err(Failure::Refused(format!("на точке {point} уже решение поколения {written}")));
+            return Err(Failure::Refused(format!("point {point} already holds the decision of term {written}")));
         }
         if Decision::read(&now).is_some_and(|written| written.term == decision.term && written.end.is_some()) {
             return Ok(());
@@ -331,7 +331,7 @@ impl Failover for Virtax {
     async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(u64, u64), Failure> {
         let kept = self.client.point(point).get().await?;
         let (term, epoch) =
-            taken_at(&kept.labels).ok_or_else(|| Failure::Refused(format!("на точке {point} нет меток эпохи")))?;
+            taken_at(&kept.labels).ok_or_else(|| Failure::Refused(format!("point {point} has no epoch labels")))?;
         let made = self.clean(&clean.unit).await?;
         let mut latest = (0, 0);
         for held in kept.disks {
@@ -372,7 +372,7 @@ impl Failover for Virtax {
         }
         let kept: Point = self.client.point(point).get().await?;
         let copy = |name: &str| {
-            let missing = || Failure::Refused(format!("нет копии диска {name} точки {point}"));
+            let missing = || Failure::Refused(format!("no copy of disk {name} of point {point}"));
             disks.get(name).cloned().ok_or_else(missing)
         };
         let mut create = self.client.machines().create_from_point(point, copy("boot")?).on(on);
@@ -412,18 +412,21 @@ impl Failover for Virtax {
                     return Ok(());
                 }
                 if let Some(off) = now.called_off.filter(|off| off.doing == Doing::Start) {
-                    return Err(Failure::Refused(format!("кластер отменил старт новой машины: {}", off.why)));
+                    return Err(Failure::Refused(format!(
+                        "the cluster called off the start of the new machine: {}",
+                        off.why
+                    )));
                 }
             }
-            Err(Failure::Refused(format!("машины {machine} нет")))
+            Err(Failure::Refused(format!("no such machine: {machine}")))
         };
         if let Ok(answer) = tokio::time::timeout(within, watched).await {
             return answer;
         }
         let now: Machine = handle.get().await?;
-        let on = now.on.map_or_else(String::new, |on| format!(" на {on}"));
+        let on = now.on.map_or_else(String::new, |on| format!(" on {on}"));
         let waiting = now.waiting.map_or_else(String::new, |why| format!(": {why}"));
-        Err(Failure::Retry(format!("новая машина не стартует{on}{waiting}")))
+        Err(Failure::Retry(format!("the new machine does not start{on}{waiting}")))
     }
 
     async fn ports(&self, machine: &str) -> Result<Vec<PublicPort>, Failure> {
@@ -432,7 +435,7 @@ impl Failover for Virtax {
 
     async fn move_port(&self, port: &PublicPort, machine: &str) -> Result<(), Failure> {
         let Some(to) = &port.to else {
-            return Err(Failure::Refused(format!("у порта {} не было цели", port.id)));
+            return Err(Failure::Refused(format!("port {} had no target", port.id)));
         };
         let target = Target::new(machine, &to.net, to.port);
         let handle = self.client.port(&port.id);
@@ -505,7 +508,7 @@ impl Virtax {
     /// Ждёт, пока диск станет готов.
     async fn usable(&self, disk: &DiskId) -> Result<(), Failure> {
         match self.client.disk(disk).ready().await?.state {
-            DiskState::Failed { why } => Err(Failure::Refused(format!("диск {disk} не готовится: {why}"))),
+            DiskState::Failed { why } => Err(Failure::Refused(format!("disk {disk} cannot be made ready: {why}"))),
             _ => Ok(()),
         }
     }

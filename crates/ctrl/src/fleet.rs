@@ -235,7 +235,7 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
         }
         if began.elapsed() >= common.settings.arm_within {
             for (_, _, reply) in lock(&early).iter_mut().flat_map(|early| early.drain(..)) {
-                let _ = reply.try_send(Err(Status::unavailable("кластер не отвечает")));
+                let _ = reply.try_send(Err(Status::unavailable("the cluster does not answer")));
             }
         }
         tokio::time::sleep(common.settings.machine.retry).await;

@@ -49,9 +49,9 @@ pub(crate) fn term(labels: &BTreeMap<String, String>) -> u64 {
 
 /// Почему защита машины окончена, судя по её записи; `None` — не окончена. Решения о failover сильнее (ADR-0021).
 pub(crate) fn unprotected(record: Option<&Machine>) -> Option<&'static str> {
-    let Some(machine) = record else { return Some("записи о машине нет: удалил человек") };
+    let Some(machine) = record else { return Some("the machine is not in the cluster: it was removed by hand") };
     let (label, off) = PROTECT;
-    machine.labels.get(label).is_some_and(|value| value == off).then_some("метка lazarus.protect=off")
+    machine.labels.get(label).is_some_and(|value| value == off).then_some("label lazarus.protect=off")
 }
 
 /// Метка о самой машине: на точку, а с точки на другую машину она не переходит. Иначе машина, поднятая из точки человеком,
@@ -232,7 +232,7 @@ impl Virtax {
     }
 
     async fn existing(&self, id: &str) -> Result<Machine, Failure> {
-        self.machine(id).await?.ok_or_else(|| Failure::Refused(format!("машины {id} нет")))
+        self.machine(id).await?.ok_or_else(|| Failure::Refused(format!("no such machine: {id}")))
     }
 
     /// Очередь править метки этой машины или точки.
@@ -342,7 +342,7 @@ impl Cloud for Virtax {
                 labels.remove(FAILED);
             }
         });
-        if marked.await? { Ok(()) } else { Err(Failure::Refused(format!("машины {machine} нет"))) }
+        if marked.await? { Ok(()) } else { Err(Failure::Refused(format!("no such machine: {machine}"))) }
     }
 
     async fn restore_marks(&self, machine: &str, marks: &[(&str, String)], open: Opened<'_>) -> Result<bool, Failure> {
@@ -441,7 +441,7 @@ fn relayed(status: Status) -> Status {
         return status;
     }
     match Error::from(status) {
-        Error::Missing(Missing::NoSuchMachine { .. }) => Status::not_found("такой машины нет"),
+        Error::Missing(Missing::NoSuchMachine { .. }) => Status::not_found("no such machine"),
         // Свой `FAILED_PRECONDITION` virtax нельзя отдать как отказ агента выпускать эпоху.
         other => Status::unavailable(other.to_string()),
     }

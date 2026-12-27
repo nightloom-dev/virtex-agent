@@ -19,7 +19,7 @@ const KEPT: usize = 65_536;
 /// Столько событий отдаётся за одно чтение.
 const BATCH: usize = 256;
 /// Почему защита прошлого запуска сразу в `FAILED`.
-const GIVEN_UP: &str = "защиту бросил прошлый запуск контроллера";
+const GIVEN_UP: &str = "the previous controller run gave up on this protection";
 
 #[derive(Default)]
 struct Inner {

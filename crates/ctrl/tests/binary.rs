@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use common::{WITHIN, machine, signed};
+use common::{WITHIN, english, machine, signed};
 use contracts::lazarus::host_said::Said;
 use contracts::lazarus::link_client::LinkClient;
 use contracts::lazarus::operator_client::OperatorClient;
@@ -447,6 +447,7 @@ async fn process_starts_from_the_environment_and_protects_again_after_a_kill() {
     for token in [HOST, "stranger"] {
         let refused = units(&channel, token).await.expect_err("чужой токен");
         assert_eq!(refused.code(), Code::Unauthenticated);
+        english(refused.message());
     }
     assert!(status(&channel).await.is_empty());
     frozen_host_loses_its_stream(&channel, &first, &ca).await;
