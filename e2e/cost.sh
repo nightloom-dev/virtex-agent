@@ -27,12 +27,14 @@ cost_start() {
     : >"$RUN/faults.jsonl"
 }
 
-# cost_load СЕКУНД ФЛАГИ… — держать столько нагрузку redis. Кончает раньше, если она умерла или в пуле мало места:
+# cost_load СЕКУНД ФЛАГИ… — держать столько нагрузку redis, считая от первой записи: под защитой клиенты подключаются по
+# эпохам, и это не нагрузка. Кончает раньше, если она умерла или в пуле мало места:
 # причина остаётся в файле результата, а отчёт — по тому, что успели.
 cost_load() {
     local left=$((($1 + COST_SAMPLE_S - 1) / COST_SAMPLE_S))
     [[ $GUARDED == false ]] || clock_follow "$RUN/clock.jsonl"
     load_start redis --to "$TARGET" "${@:2}"
+    loads_written
     sample || true
     while ((left > 0)); do
         sleep "$COST_SAMPLE_S"

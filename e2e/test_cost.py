@@ -6,6 +6,7 @@
 
 import json
 import pathlib
+import time
 import unittest
 
 import series as s
@@ -170,6 +171,7 @@ class Stand(stands.Stand):
         "unseen": False,  # соединений воркера с пулом не видно
         "jumps": False,  # посреди нагрузки был failover
         "vague": False,  # lazarus-bench не разобрал папку
+        "slow": 0,  # столько секунд клиенты только подключаются
     }
 
     def __init__(self, **odd):
@@ -178,11 +180,24 @@ class Stand(stands.Stand):
         self.asked = 0  # сколько раз контроллер уже спросили под этой нагрузкой
         self.since = self.took = 0  # начало нагрузки, мкс; сколько она шла, с
         self.windows_set, self.gaps, self.order = [], None, []
+        self.unsaid = None  # с чем зовут нагрузку, у которой ещё нет ни одной записи
 
     def sleep(self, us):
+        # Опросы раз в секунду часов стенда не двигают: сколько их, зависит от того, как скоро поднялась заглушка нагрузки.
+        if us == SECOND and not (self.slow and self.loaded):
+            return time.sleep(0.02)
         if self.run.log:  # без защиты эпох нет
-            return super().sleep(us)
-        self.run.now += us
+            super().sleep(us)
+        else:
+            self.run.now += us
+        if self.unsaid and self.run.now >= self.since + self.slow * SECOND:
+            args, self.unsaid = self.unsaid, None
+            super().record(args)
+
+    def record(self, args):
+        if not self.slow:
+            return super().record(args)
+        self.unsaid = args
 
     def load(self, on):
         super().load(on)
@@ -371,6 +386,12 @@ class Scripts(stands.Play):
         self.assertIn("## AC-13", out)
         self.assertEqual(stand.gaps, ("mch_1", "1"))
         self.assertAlmostEqual(stand.took, 120, delta=1)
+
+    def test_ac13_slow_clients(self):
+        """Срок идёт с первой записи: пока клиенты подключаются, нагрузки ещё нет."""
+        code, out, _ = self.play("ac-13.sh", stand := Stand(slow=90), E2E_WAIT_S="120")
+        self.assertEqual(code, 0, out)
+        self.assertAlmostEqual(stand.took, 90 + 120, delta=2)
 
     def test_ac13_red(self):
         for why, odd in {
