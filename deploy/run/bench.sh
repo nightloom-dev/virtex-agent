@@ -131,9 +131,9 @@ control_round() {
             vmm) fault_vmm "$MACHINE" >>"$RUN/faults.jsonl" ;;
             cut) fault_cut "$node" "$CUT_S" >>"$RUN/faults.jsonl" ;;
         esac
-        [[ $kind == vmm ]] || node_back "$node" $((CUT_S + E2E_WAIT_S))
-        within "$E2E_WAIT_S" "машина после отказа $kind" revived "$kind"
-        within "$E2E_WAIT_S" "sshd в машине" listens 22
+        [[ $kind == vmm ]] || node_back "$node" $((CUT_S + E2E_WAIT_S)) loads_reap
+        within "$E2E_WAIT_S" "машина после отказа $kind" reaping revived "$kind"
+        within "$E2E_WAIT_S" "sshd в машине" reaping listens 22
         load_stop
     done
 }

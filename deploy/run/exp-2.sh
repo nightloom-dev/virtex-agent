@@ -66,14 +66,6 @@ loads_ready() {
             "$RUN/history-${LOAD[$pid]}.jsonl" >/dev/null 2>&1 || return
     done
 }
-# loads_reap — разобрать те, что уже кончили. Звать, пока ждём чего-то долго: pid кончившей достанется другой команде, и
-# bash забудет её код.
-loads_reap() {
-    local pid
-    for pid in "${!LOAD[@]}"; do
-        kill -0 "$pid" 2>/dev/null || load_end "$pid"
-    done
-}
 loads_done() {
     loads_reap
     ((${#LOAD[@]} == 0))

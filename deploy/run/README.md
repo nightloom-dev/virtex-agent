@@ -54,7 +54,7 @@ just bench --failures 6 --per-machine 3     # коротко
 
 Общее для `bench.sh`, `demo.sh`, `chaos.sh`, `exp-2.sh` и `e2e/`: `fill_redis`, `answers`, `demo_up`, `machine_up`,
 `public` (пишет порты в `$RUN/ports`), `protect`, `unit`, ожидания эпох, `load_start redis|pg|ssh`, `load_stop` и
-`load_kill`, `failover ОТКАЗ…`, `standby_ready`, `identity [МАШИНА]`, `journal`, `health_follow`. Файлы прогона — в папке
+`load_kill`, `loads_reap` и `reaping КОМАНДА…` (забрать кончившие нагрузки посреди долгого ожидания), `failover ОТКАЗ…`, `standby_ready`, `identity [МАШИНА]`, `journal`, `health_follow`. Файлы прогона — в папке
 `$RUN`. `failover`, `standby_ready` и ожидания эпох на `FAILED` не ждут: прогон кончается кодом 1 с текстом тревоги.
 
 ## `machine.sh`
@@ -113,7 +113,7 @@ Guard идут через `vx machine call`, а контроллер этих м
 | `fault_host УЗЕЛ` | SIGKILL процессу `lazarus-host`; поднимает его сам virtax, функция этого не ждёт |
 | `fault_pool СЕКУНД` | `nft drop` к `LAZARUS_NVME_PATH` на обоих воркерах сразу; открывают их таймеры |
 | `vmm_at УЗЕЛ МАШИНА` | не отказ: pid процесса `virtax-vmm` машины на узле из того же списка или `-` |
-| `node_back УЗЕЛ СРОК_С` | ждать, пока упавший узел снова в строю; печатает, сколько ждали |
+| `node_back УЗЕЛ СРОК_С [КОМАНДА]` | ждать, пока упавший узел снова в строю; печатает, сколько ждали. `КОМАНДА` зовётся, пока его нет |
 
 Отказ печатает строку `faults.jsonl` для `lazarus-bench report`: `kind`, `node`, `from_us`, `to_us`. Уборка прерванного
 прогона сперва ждёт узлы и открытый пул, до `FAULT_BACK_S` (600 с).

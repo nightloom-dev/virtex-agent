@@ -286,6 +286,42 @@ class Faults(unittest.TestCase):
         done = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
         self.assertEqual(done.stdout.split("\n")[:2], ["cut 255 cut", "cut 0 cut-keep-ssh"])
 
+    def test_control_round_reaps_ended_loads_while_it_waits(self):
+        """Нагрузка кончает во время долгого ожидания: к следующей пробе она уже разобрана. Всё вокруг — подделки."""
+        script = """. deploy/run/unit.sh; . deploy/run/faults.sh
+            eval "$(sed -n '/^revived() {/,/^}/p; /^control_round() {/,/^}/p' deploy/run/bench.sh)"
+            OWNED=$(mktemp -d) RUN=$OWNED BENCH_SPARE=1 CUT_S=1 BENCH_WARM_S=0 PLACE=worker-1
+            sleep() { :; }; pool_has() { :; }; run_meta() { :; }; machine_start() { TARGET=a PG_AT=b SHELL_AT=c MACHINE=mch_1; }; worker_node() { echo worker1; }
+            answers() { :; }; loads_written() { :; }; fault_vmm() { :; }; vx() { :; }
+            fault_reboot() { echo down >"$OWNED/fault-$1"; }
+            loads_up() {
+                rm -f "$RUN/end"
+                echo '{"refused":{}}' >"$RUN/load-redis-1.json"
+                while [[ ! -e $RUN/end ]]; do command sleep 0.02; done &
+                LOAD[$!]=redis-1
+            }
+            # probe ИМЯ — в ожидании $WAIT первая проба кончает нагрузку, вторая говорит, сколько ещё не разобрано.
+            probe() {
+                [[ $1 == "$WAIT" ]] || return 0
+                if [[ ! -e $RUN/end ]]; then
+                    touch "$RUN/end"
+                    while kill -0 "${!LOAD[@]}" 2>/dev/null; do command sleep 0.02; done
+                    return 1
+                fi
+                echo "left ${#LOAD[@]}"
+            }
+            node_returned() { probe node; }; redis_answers() { probe machine; }; listens() { probe sshd; }
+            control_round
+            rm -rf "$OWNED" """
+        env = {"PATH": os.environ["PATH"], "LAZARUS_LAYOUT": "cluster", "LAZARUS_FAULT_NODES": "worker1"}
+        env |= {"E2E_WAIT_S": "10"}
+        for wait, kind in [("node", "reboot"), ("machine", "vmm"), ("sshd", "vmm")]:
+            with self.subTest(wait):
+                run = script.replace("    control_round\n", f"    KINDS=({kind}) WAIT={wait}; control_round\n")
+                done = subprocess.run(["bash", "-c", run], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("left 0", done.stdout)
+
     def test_fill_puts_the_named_volume(self):
         with tempfile.TemporaryDirectory() as home:
             sock = f"{home}/redis.sock"

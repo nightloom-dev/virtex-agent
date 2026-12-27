@@ -25,6 +25,15 @@ git -C "$copy" init -q
 git -C "$copy" add .gitignore deploy
 git -C "$copy" -c user.name=t -c user.email=t@example.com commit -q -m t
 
+# events_alive PID — под этим номером всё ещё vx cluster events этого стенда, а не чужой процесс: pid_max мал. Заглушки
+# держат подписку тремя командами (test-vx.sh, test-exp-2.sh, test-exp-4.sh), а такие же есть у соседних случаев.
+events_alive() {
+    local cmd
+    cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline") || return
+    [[ $cmd == "/bin/sleep 600 " || $cmd == *"/stub/vx cluster events "* || $cmd == "tail "*"/cluster-events " ]] &&
+        grep -qzxF "STUB=$copy/state" "/proc/$1/environ" 2>/dev/null
+}
+
 # run СКРИПТ [ПЕРЕМЕННЫЕ…] — чистое окружение и пустой стенд; отчёт в $report, код в $code. Следить за событиями после
 # прогона некому. run_in — чем запускать, если не просто так.
 run_in=()
@@ -44,7 +53,7 @@ run() {
         LAZARUS_LAYOUT=cluster LAZARUS_CONTROL_SSH=u@c LAZARUS_WORKER1_SSH=u@w1 \
         LAZARUS_WORKER2_SSH=u@w2 STUB_WHY="$why" "$@" bash "$copy/$script" >"$copy/state/out" 2>&1 || code=$?
     report=$(cat "$copy"/results/*.md 2>/dev/null || true)
-    if [[ -e $copy/state/events-pid ]] && kill -0 "$(<"$copy/state/events-pid")" 2>/dev/null; then
+    if [[ -e $copy/state/events-pid ]] && events_alive "$(<"$copy/state/events-pid")"; then
         die "vx cluster events пережил прогон"
     fi
 }
