@@ -166,7 +166,7 @@ mod tests {
             if code[..at].ends_with(part_of_name) || after.starts_with(part_of_name) || after.starts_with('.') {
                 continue;
             }
-            let statement = code[..at].rsplit([';', '}']).next().unwrap_or_default();
+            let statement = code[..at].rsplit(';').next().unwrap_or_default();
             let import = statement.split_whitespace().any(|w| w == "use" || w == "extern");
             match after.strip_prefix("::") {
                 None if import => taken.push(word),
@@ -209,6 +209,7 @@ mod tests {
             ("use virtax as v;", "virtax"),
             ("use std::fmt;\nextern crate virtax;", "virtax"),
             ("fn f() {}\nuse {\n    virtax as v,\n};", "virtax"),
+            ("use {std::{fmt, io}, virtax as v};", "virtax"),
         ] {
             assert_eq!(foreign(text), [name], "{text}");
         }
