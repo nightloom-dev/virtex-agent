@@ -6,7 +6,7 @@ use std::time::Instant;
 use lazarus_model::{FAILED_OVER, FELL_BACK, Limits, MONOTONE, ONE_WRITER, Protocol, Rules, SYNCHRONY, WINDOW_LOSS};
 use stateright::{Checker, HasDiscoveries, Model};
 
-const MAIN: Limits = Limits { epochs: 3, requests: 2, faults: 2, calls: 1 };
+const MAIN: Limits = Limits { epochs: 4, requests: 2, faults: 2, calls: 2, captures: 1 };
 const INVARIANTS: [&str; 3] = [SYNCHRONY, ONE_WRITER, MONOTONE];
 
 /// Перебирает всё в этих пределах и возвращает нарушенные инварианты; прогон, не дошедший до failover, — провал.
@@ -51,34 +51,53 @@ fn protocol_keeps_all_three_invariants() {
     assert_eq!(explore(MAIN), [""; 0], "упали инварианты, пути выше");
 }
 
-/// Большой прогон: три отказа. Команда и числа — docs/modules/model.md.
+/// Большой прогон: три отказа, остальное меньше. Команда, числа и что он нашёл — docs/modules/model.md.
 #[test]
 #[ignore = "минуты и гигабайты: отдельной командой из docs/modules/model.md"]
 fn protocol_keeps_all_three_invariants_with_three_faults() {
-    assert_eq!(explore(Limits { faults: 3, ..MAIN }), [""; 0], "упали инварианты, пути выше");
+    let small = Limits { faults: 3, calls: 1, ..MAIN };
+    let broken = [Limits { epochs: 2, ..small }, Limits { epochs: 3, requests: 1, ..small }].map(explore);
+    assert_eq!(broken, [[""; 0]; 2], "упали инварианты, пути выше");
 }
 
+/// Повтор `Capture` приносит хук ещё раз, и агент закрывает эпоху, которой в готовой точке нет.
 #[test]
 fn epoch_boundary_at_the_hook_loses_seen_output() {
     let rules = Rules { sealed_by_call: false, ..Rules::LAZARUS };
-    breaks("граница эпохи — хук", Limits { epochs: 2, requests: 1, ..MAIN }, rules, SYNCHRONY);
+    breaks("граница эпохи — хук", Limits { epochs: 2, requests: 1, calls: 0, ..MAIN }, rules, SYNCHRONY);
 }
 
 #[test]
 fn release_without_boot_check_loses_seen_output() {
     let rules = Rules { boot_after_ready: false, ..Rules::LAZARUS };
-    breaks("Release без сверки boot", Limits { calls: 0, ..MAIN }, rules, SYNCHRONY);
+    breaks("Release без сверки boot", Limits { epochs: 3, calls: 0, captures: 0, ..MAIN }, rules, SYNCHRONY);
 }
 
 #[test]
 fn release_without_run_check_loses_seen_output() {
     let rules = Rules { run_in_release: false, ..Rules::LAZARUS };
-    breaks("Release без сверки run", Limits { epochs: 2, requests: 1, ..MAIN }, rules, SYNCHRONY);
+    breaks("Release без сверки run", Limits { epochs: 2, requests: 1, captures: 0, ..MAIN }, rules, SYNCHRONY);
 }
 
-/// Принятая дыра ADR-0013: контроллер перезапустился, в той же эпохе машина перезагрузилась до снимка, и воркер умер.
+/// Дыра ADR-0013: контроллер перезапустился, в той же эпохе машина перезагрузилась до снимка, и воркер умер.
 #[test]
 fn unlabelled_point_after_controller_restart_loses_seen_output() {
     let rules = Rules { boot_on_point: false, ..Rules::LAZARUS };
-    breaks("точка без метки boot", Limits { epochs: 2, faults: 3, calls: 0, ..MAIN }, rules, SYNCHRONY);
+    let limits = Limits { epochs: 2, faults: 3, calls: 0, captures: 0, ..MAIN };
+    breaks("точка без метки boot", limits, rules, SYNCHRONY);
+}
+
+/// Полное окно удалило точки, перезапустились агент и контроллер: номера начались заново (ADR-0026).
+#[test]
+fn window_without_epoch_repeats_released_numbers() {
+    let rules = Rules { window_keeps_epoch: false, ..Rules::LAZARUS };
+    breaks("окно не помнит эпоху", Limits { requests: 1, calls: 0, captures: 0, ..MAIN }, rules, MONOTONE);
+}
+
+/// `Capture` прежнего запуска исполнен до `Seal` нового с тем же номером, и чужую точку приняли за свою (ADR-0026).
+#[test]
+fn reused_epoch_number_loses_seen_output() {
+    let rules = Rules { skips_epoch: false, ..Rules::LAZARUS };
+    let limits = Limits { epochs: 2, requests: 1, faults: 3, calls: 0, ..MAIN };
+    breaks("новый запуск не пропускает номер", limits, rules, SYNCHRONY);
 }

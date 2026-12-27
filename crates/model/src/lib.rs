@@ -31,14 +31,16 @@ const TERMS: usize = 10;
 /// Пределы прогона.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Наибольший номер эпохи.
+    /// Наибольший номер эпохи; пропущенные новым запуском контроллера не в счёт.
     pub epochs: u8,
     /// Запросов клиента, не больше [`REQUESTS`].
     pub requests: u8,
     /// Отказов всех видов вместе.
     pub faults: u8,
-    /// Опоздавших вызовов в пути, кроме вызова текущего шага.
+    /// Опоздавших вызовов агенту в пути, кроме вызова текущего шага.
     pub calls: usize,
+    /// То же для `Capture`: его исполняет кластер.
+    pub captures: usize,
 }
 
 /// Правила протокола; порча — одно из них выключено.
@@ -54,11 +56,21 @@ pub struct Rules {
     /// точку (ctrl-restart.md). Это условие и исключает принятую дыру ADR-0013: контроллер перезапустился, а в той же эпохе
     /// машина перезагрузилась до снимка, и воркер умер. Нет — новый запуск верит тому `boot`, что в памяти точки.
     pub boot_on_point: bool,
+    /// Окно помнит последнюю запечатанную эпоху: точек, по которым её узнал бы новый запуск, уже нет (ADR-0026).
+    pub window_keeps_epoch: bool,
+    /// Новый запуск контроллера пропускает один номер: его мог занять вызов прежнего, который ещё в пути (ADR-0026).
+    pub skips_epoch: bool,
 }
 
 impl Rules {
-    pub const LAZARUS: Self =
-        Self { sealed_by_call: true, boot_after_ready: true, run_in_release: true, boot_on_point: true };
+    pub const LAZARUS: Self = Self {
+        sealed_by_call: true,
+        boot_after_ready: true,
+        run_in_release: true,
+        boot_on_point: true,
+        window_keeps_epoch: true,
+        skips_epoch: true,
+    };
 
     /// Правила самого агента целы: по ним и видно, какие вызовы он уже не исполнит.
     fn strict(&self) -> bool {
@@ -96,29 +108,42 @@ pub struct Machine {
     pub guest: Guest,
 }
 
-/// Машина и номер эпохи; `(0, 0)` — точки нет.
-pub type Key = (u8, u8);
-pub const NONE: Key = (0, 0);
+/// Машина, номер эпохи и которая это точка эпохи; [`NONE`] — точки нет.
+pub type Key = (u8, u8, u8);
+pub const NONE: Key = (0, 0, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
-    /// `Capture` принят, машина работает дальше.
-    Asked,
-    /// Снимок сделан.
+    /// Снимок сделан, машина работает дальше.
     Taken,
     Ready,
+}
+
+/// Метки, по которым контроллер узнаёт свою точку: их несёт сам `Capture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Mark {
+    pub term: u8,
+    pub epoch: u8,
+    /// `boot` из ответа `Seal`.
+    pub boot: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Point {
     pub key: Key,
     pub stage: Stage,
-    /// Метка: `boot` из ответа `Seal`.
+    /// Из [`Mark`].
     pub boot: u8,
     /// Метка решения о failover: его поколение; 0 — решения нет.
     pub decided: u8,
     /// Снимок машины целиком.
     pub guest: Guest,
+}
+
+impl Point {
+    fn is_of(&self, term: u8, epoch: u8) -> bool {
+        (self.key.0, self.key.1) == (term, epoch)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +155,7 @@ pub enum Call {
 }
 
 /// Ответ на вызов текущего шага: на вызовы прошлых шагов контроллер не смотрит.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Sealed {
         held: bool,
@@ -155,11 +180,15 @@ pub struct World {
     pub machines: Vec<Machine>,
     pub points: Vec<Point>,
     pub ctrl: Ctrl,
-    /// Вызовы прошлых шагов. Из сети они не пропадают: потерянный — тот, что не дойдёт никогда, дубль — дошедший ещё раз.
+    /// Вызовы прошлых шагов. Потерянный — тот, что не дойдёт никогда, дубль — дошедший ещё раз.
     pub late: Vec<(u8, Call)>,
+    /// `Capture` прошлых шагов. Дошедший снимает точку, и его больше нет: повтор контроллера — уже другой вызов.
+    pub captures: Vec<Mark>,
     pub faults: u8,
     /// Сколько выдано новых `boot` и `run`.
     pub fresh: u8,
+    /// Сколько номеров эпох пропустили новые запуски контроллера.
+    pub skipped: u8,
     /// Наибольшая выпущенная эпоха и машина, выпускавшая пакеты каждого `term`.
     pub released: u8,
     pub writers: [u8; TERMS],
@@ -187,9 +216,10 @@ pub enum Action {
     OpenWindow(Kind),
     /// Узел признан мёртвым.
     Bury,
-    /// `hook` — перед снимком сработал хук; граница от него — только в прогоне с порчей.
-    Snapshot {
-        point: usize,
+    /// Кластер исполнил `Capture`: текущего шага или опоздавший. `hook` — перед снимком сработал хук; граница от него —
+    /// только в прогоне с порчей.
+    Capture {
+        late: Option<usize>,
         hook: bool,
     },
     PointReady(usize),
@@ -198,7 +228,10 @@ pub enum Action {
     Reboots(usize),
     WorkerDies(usize),
     WorkerCutOff(usize),
-    CtrlRestarts,
+    /// Две готовые точки последней эпохи кластер может назвать в любом порядке.
+    CtrlRestarts {
+        swap: Option<(usize, usize)>,
+    },
 }
 
 impl World {
@@ -217,7 +250,7 @@ impl World {
         *writer = id;
     }
 
-    /// Агент исполнил вызов. `None` — отказ: контроллер повторит.
+    /// Вызов исполнен. `None` — отказ: контроллер повторит.
     fn execute(&mut self, rules: &Rules, at: usize, call: Call) -> Option<Answer> {
         let guest = &mut self.machines[at].guest;
         match call {
@@ -253,14 +286,50 @@ impl World {
         }
     }
 
-    /// Убирает опоздавшие вызовы, которые уже ничего не изменят, когда бы и сколько раз ни дошли: состояний меньше, исходы
-    /// те же.
+    /// Кластер снимает машину. Точек одной эпохи бывает две: по вызову и по его повтору.
+    fn snapshot(&mut self, rules: &Rules, mark: Mark, hook: bool) -> Option<()> {
+        let machine = self.machines.iter_mut().find(|machine| machine.id == mark.term && machine.alive)?;
+        if hook {
+            machine.guest.close(machine.guest.sealed + 1);
+        }
+        let guest = machine.guest;
+        let boot = if rules.boot_on_point { mark.boot } else { guest.boot };
+        let twins = self.points.iter().filter(|point| point.is_of(mark.term, mark.epoch)).map(|point| point.key.2);
+        let key = (mark.term, mark.epoch, twins.max().map_or(0, |twin| twin + 1));
+        self.points.push(Point { key, stage: Stage::Taken, boot, decided: 0, guest });
+        self.points.sort_by_key(|point| point.key);
+        Some(())
+    }
+
+    /// Убирает то, что уже ничего не изменит, когда бы ни дошло: состояний меньше, исходы те же. Сверх пределов теряются
+    /// самые старые вызовы.
     fn forget(&mut self, model: &Protocol) {
-        let (machines, faults) = (&self.machines, self.faults < model.limits.faults);
+        let (faults, term) = (model.limits.faults - self.faults, self.ctrl.term);
         self.late.retain(|(to, call)| {
-            let to = machines.iter().find(|machine| machine.id == *to && machine.alive);
-            to.is_some_and(|to| !model.rules.strict() || !to.guest.ignores(*call, faults))
+            let to = self.machines.iter().find(|machine| machine.id == *to && machine.alive);
+            to.is_some_and(|to| !model.rules.strict() || !to.guest.ignores(*call, faults > 0))
         });
+        self.late.drain(..self.late.len().saturating_sub(model.limits.calls));
+        // Машина, которую уже решено менять, без вызова в пути ничего не выпустит.
+        self.machines.retain(|machine| machine.id == term || self.late.iter().any(|(to, _)| *to == machine.id));
+
+        let Ctrl { step, epoch: now, base, last, .. } = self.ctrl;
+        let current = self.current().map(|at| &self.machines[at]).filter(|machine| machine.alive);
+        // Нынешний запуск этой эпохи ещё ждёт.
+        let awaited = |epoch: u8| epoch > now || epoch == now && matches!(step, Step::Seal | Step::Capture);
+        // Остальное прочтёт только новый запуск, и важно оно, только если машину потеряют: на это нужны отказы.
+        let safe = current.is_some_and(|machine| machine.promoted && machine.guest.boot == self.ctrl.boot);
+        let reread = faults > u8::from(safe);
+        let needed = |epoch: u8| step != Step::Failed && (awaited(epoch) || reread && epoch >= last.1);
+        // Точка снята после перезагрузки: понадобятся те, что старше.
+        let unsound = self.points.iter().any(|point| point.key == last && point.boot != point.guest.boot);
+        self.points.retain(|point| {
+            let used = point.key == last || point.key == base || step == Step::Confirm(point.key);
+            let older = unsound && point.key < last;
+            used || older || needed(point.key.1)
+        });
+        self.captures.retain(|mark| current.is_some_and(|machine| machine.id == mark.term) && needed(mark.epoch));
+        self.captures.drain(..self.captures.len().saturating_sub(model.limits.captures));
     }
 
     /// Состояние, в котором машину потеряли в окне, а новой ещё нет.
@@ -286,8 +355,10 @@ impl Model for Protocol {
             points: Vec::new(),
             ctrl: Ctrl::arming(),
             late: Vec::new(),
+            captures: Vec::new(),
             faults: 0,
             fresh: 0,
+            skipped: 0,
             released: 0,
             writers: [0; TERMS],
             two_writers: false,
@@ -300,6 +371,11 @@ impl Model for Protocol {
         if let Some(call) = world.ctrl.call() {
             actions.push(Action::Execute { call, heard: true });
             actions.extend((call != Call::Status).then_some(Action::Execute { call, heard: false }));
+        }
+        let now = (world.ctrl.step == Step::Capture).then_some(None);
+        for late in now.into_iter().chain((0..world.captures.len()).map(Some)) {
+            actions.push(Action::Capture { late, hook: false });
+            actions.extend((!self.rules.sealed_by_call).then_some(Action::Capture { late, hook: true }));
         }
         actions.extend((0..world.late.len()).map(Action::ExecuteLate));
         if world.ctrl.step == Step::Idle {
@@ -315,19 +391,15 @@ impl Model for Protocol {
             }
         }
         for (at, point) in world.points.iter().enumerate() {
-            match point.stage {
-                Stage::Asked => {
-                    actions.push(Action::Snapshot { point: at, hook: false });
-                    actions.extend((!self.rules.sealed_by_call).then_some(Action::Snapshot { point: at, hook: true }));
-                }
-                Stage::Taken => actions.push(Action::PointReady(at)),
-                Stage::Ready => {}
-            }
-            if faults && point.stage != Stage::Ready {
-                actions.push(Action::PointFails(at));
+            if point.stage == Stage::Taken {
+                actions.push(Action::PointReady(at));
+                actions.extend(faults.then_some(Action::PointFails(at)));
             }
         }
-        actions.extend(faults.then_some(Action::CtrlRestarts));
+        if faults {
+            actions.push(Action::CtrlRestarts { swap: None });
+            actions.extend(world.twins().map(|twins| Action::CtrlRestarts { swap: Some(twins) }));
+        }
     }
 
     fn next_state(&self, last: &World, action: Action) -> Option<World> {
@@ -359,34 +431,37 @@ impl Model for Protocol {
                 world.execute(&self.rules, at, call);
             }
             Action::Dirty => world.dirty(self)?,
-            Action::Raise => world.raise(self)?,
+            Action::Raise => world.raise()?,
             Action::OpenWindow(kind) => world.open_window(self, kind)?,
             Action::Bury => {
                 let lost = current.is_some_and(|at| !world.machines[at].alive);
                 if !lost || matches!(world.ctrl.step, Step::Raise | Step::Failed) {
                     return None;
                 }
-                world.lose(self);
+                world.lose();
             }
-            Action::Snapshot { point, hook } => {
-                let of = world.points[point].key.0;
-                let machine = world.machines.iter_mut().find(|machine| machine.id == of && machine.alive)?;
-                if hook {
-                    machine.guest.close(machine.guest.sealed + 1);
+            Action::Capture { late: None, hook } => {
+                // Повтор: точка с такими метками уже есть, и вторую не снимают.
+                let mark = world.ctrl.mark();
+                let own = world.points.iter().filter(|point| point.is_of(mark.term, mark.epoch));
+                match own.max_by_key(|point| point.stage == Stage::Ready) {
+                    Some(point) if point.stage == Stage::Ready => world.point_ready(self, point.key),
+                    Some(_) => return None,
+                    None => world.snapshot(&self.rules, mark, hook)?,
                 }
-                let point = &mut world.points[point];
-                (point.guest, point.stage) = (machine.guest, Stage::Taken);
-                if !self.rules.boot_on_point {
-                    point.boot = point.guest.boot;
-                }
+            }
+            Action::Capture { late: Some(which), hook } => {
+                let mark = world.captures.remove(which);
+                world.snapshot(&self.rules, mark, hook)?;
             }
             Action::PointReady(at) => {
                 world.points[at].stage = Stage::Ready;
-                world.point_ready(self, at);
+                world.point_ready(self, world.points[at].key);
             }
             Action::PointFails(at) => {
+                // Проваленную точку удаляют; ту, которую ждали, снимают ещё раз, и эпоху заново не запечатывают.
                 world.faults += 1;
-                world.point_failed(at);
+                world.points.remove(at);
             }
             Action::AgentRestarts(at) => {
                 (world.faults, world.fresh) = (world.faults + 1, world.fresh + 1);
@@ -407,12 +482,12 @@ impl Model for Protocol {
                 world.faults += 1;
                 world.machines[at].linked = false;
                 if current == Some(at) && !matches!(world.ctrl.step, Step::Raise | Step::Failed) {
-                    world.lose(self);
+                    world.lose();
                 }
             }
-            Action::CtrlRestarts => {
+            Action::CtrlRestarts { swap } => {
                 world.faults += 1;
-                world.restart(self)?;
+                world.restart(self, swap)?;
             }
         }
         world.forget(self);
