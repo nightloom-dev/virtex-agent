@@ -12,6 +12,10 @@ mod tests {
     /// Подделка virtax: только в [dev-dependencies] этих модулей (ADR-0015).
     const FAKE: &str = "lazarus-fake-virtax";
     const FAKE_USERS: [&str; 2] = ["lazarus-ctrl", "lazarus-host"];
+    /// Кто говорит с virtax и кто — с его Control API (ADR-0025).
+    const VIRTAX_USERS: [&str; 3] = ["lazarus-ctrl", "lazarus-host", FAKE];
+    const CONTROL_API: &str = "virtax-control-api";
+    const CONTROL_API_USERS: [&str; 2] = ["lazarus-ctrl", FAKE];
 
     const BUILT: &str = "normal,build";
     const DEV: &str = "dev";
@@ -26,6 +30,8 @@ mod tests {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)
             .args(["tree", "--workspace", "--manifest-path", &manifest, "--depth", "1", "--prefix", "depth"])
+            // Без него крейт, уже показанный как чья-то зависимость, идёт корнем без своих зависимостей.
+            .arg("--no-dedupe")
             .args(["--edges", edges, "--target", "all", "--format", "{p}"])
             .output()
             .expect("cargo tree");
@@ -95,6 +101,67 @@ mod tests {
         for (m, d) in [("lazarus-cli", FAKE), ("lazarus-ctrl", "lazarus-host"), (FAKE, "lazarus-ctrl")] {
             assert_eq!(module_edges(&edge(m, d), fake_in_tests), [format!("{m} -> {d}")]);
         }
+    }
+
+    /// Рёбра к крейтам virtax от тех, кому они не положены.
+    fn virtax_edges(g: &Graph) -> Vec<String> {
+        let allowed = |m: &str, d: &str| match d == CONTROL_API {
+            true => CONTROL_API_USERS.contains(&m),
+            false => VIRTAX_USERS.contains(&m),
+        };
+        g.iter()
+            .flat_map(|(m, deps)| deps.iter().map(move |d| (m, d)))
+            .filter(|(m, d)| d.starts_with("virtax") && !allowed(m, d))
+            .map(|(m, d)| format!("{m} -> {d}"))
+            .collect()
+    }
+
+    #[test]
+    fn only_ctrl_speaks_to_the_control_api() {
+        for edges in [BUILT, DEV] {
+            let bad = virtax_edges(&graph(edges));
+            assert!(bad.is_empty(), "крейт virtax там, где с virtax не говорят: {bad:?}");
+        }
+        // Само правило, и то, что граф видит крейты virtax вообще.
+        assert!(graph(BUILT)["lazarus-ctrl"].contains(CONTROL_API));
+        let edge = |m: &str, d: &str| Graph::from([(m.to_string(), BTreeSet::from([d.to_string()]))]);
+        assert!(virtax_edges(&edge("lazarus-host", "virtax")).is_empty());
+        for (m, d) in [("lazarus-host", CONTROL_API), ("lazarus-cli", "virtax"), (CONTRACTS, "virtax-cluster-proto")] {
+            assert_eq!(virtax_edges(&edge(m, d)), [format!("{m} -> {d}")]);
+        }
+    }
+
+    /// Строки не из комментариев, где вывод пускают мимо очереди или открывают после смерти агента.
+    fn open_output(text: &str) -> Vec<&str> {
+        let comment = |l: &str| l.starts_with("//") || l.starts_with('#');
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !comment(l))
+            .filter(|l| ["bypass", "fail_open"].iter().any(|word| l.to_lowercase().contains(word)))
+            .collect()
+    }
+
+    #[test]
+    fn output_never_bypasses_the_queue() {
+        let here = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR: запускать через cargo test");
+        let mut dirs = ["crates/guest", "deploy"].map(|dir| format!("{here}/../../{dir}").into()).to_vec();
+        let (mut read, mut bad) = (0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            let dir: std::path::PathBuf = dir;
+            for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                let path = entry.expect("запись каталога").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    read += 1;
+                    bad.extend(open_output(&text).iter().map(|line| format!("{}: {line}", path.display())));
+                }
+            }
+        }
+        assert!(read > 20, "прочитано файлов: {read} — ищем не там");
+        assert!(bad.is_empty(), "вывод идёт мимо очереди (ADR-0004): {bad:#?}");
+        let rule = "iptables -A POSTROUTING -j NFQUEUE --queue-num 7 --queue-bypass";
+        assert_eq!(open_output(&format!("// {rule}\n  # {rule}\n  {rule}\nflags = NFQA_CFG_F_FAIL_OPEN;")).len(), 2);
     }
 
     #[test]

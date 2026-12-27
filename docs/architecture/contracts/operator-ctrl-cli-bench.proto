@@ -12,6 +12,7 @@ service Operator {
   // состояние PROTECTED. Повтор для той же машины — успех, другой standby — меняет резервный воркер.
   // Отказы: нет машины — NOT_FOUND; не oci, не работает, агент молчит, standby негоден — FAILED_PRECONDITION с причиной.
   // Идёт failover — успех только для standby, который сейчас показывает Status, любой другой — FAILED_PRECONDITION.
+  // Кластер не отвечает — UNAVAILABLE, вызов можно повторить.
   rpc Protect(ProtectRequest) returns (ProtectAnswer);
   rpc Status(UnitsRequest) returns (UnitsAnswer);
   // Журнал: сначала то, что помнит контроллер после места after, потом, если follow, новое по мере появления.

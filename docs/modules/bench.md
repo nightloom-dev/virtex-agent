@@ -2,7 +2,7 @@
 
 - Пути: `crates/bench/` (результаты — в общую `results/`)
 - Контракты: `operator-ctrl-cli-bench.proto`
-- Связанные ADR: ADR-0005, ADR-0006, ADR-0009, ADR-0012, ADR-0014, ADR-0018
+- Связанные ADR: ADR-0005, ADR-0006, ADR-0009, ADR-0012, ADR-0014, ADR-0018, ADR-0023
 
 ## Назначение
 
@@ -98,6 +98,6 @@ bench. `op`: `write`/`read` (регистр), `append`/`list` (список), `f
 
 ## Зависит от
 
-`contracts`; от контроллера — только время окон и этапов failover,
+От крейтов воркспейса — ни от кого; от контроллера, через JSON команды `lazarus`, — только время окон и этапов failover,
 `base_epoch` окна и `epoch`, `base` из `EpochDone`. `soak` и `curve` читают ещё этапы и `chain` из `EpochDone`, `run` и
 `counters` из `UnitsAnswer`.
