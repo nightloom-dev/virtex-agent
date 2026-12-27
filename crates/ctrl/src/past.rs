@@ -213,11 +213,12 @@ impl Seen<'_> {
     }
 
     /// Удалённые и отделённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий.
-    /// Диски поколения `term` — нынешней машины, а отделённая уйдёт вместе со своими.
+    /// Диски поколения `term` — нынешней машины. Диск машины, которая ещё есть, не удалить, и точки ждали бы её: отделённая
+    /// уйдёт вместе со своими, а диски той, что меняют сейчас, помнит [`Midway`].
     fn old(&self, unit: &str, term: u64) -> Vec<Gone> {
         let mut old = Vec::new();
-        let apart = self.all.machines.iter().filter(|machine| detached(&machine.labels));
-        let held: HashSet<_> = apart.flat_map(|machine| machine.shape.blocks().map(|block| &block.disk)).collect();
+        let blocks = self.all.machines.iter().flat_map(|machine| machine.shape.blocks());
+        let held: HashSet<_> = blocks.map(|block| &block.disk).collect();
         for (point, _) in self.decisions.iter().filter(|(_, decision)| decision.unit == unit) {
             let past = |disk: &&Disk| raised_from(&disk.labels, point) && cloud::term(&disk.labels) != term;
             let copies = self.all.disks.iter().filter(past).map(|disk| disk.id.clone());
