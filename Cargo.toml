@@ -59,5 +59,9 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 [profile.dev.package."*"]
 opt-level = 1
 
+# Модель перебирает миллионы состояний прямо в тестах (ADR-0011).
+[profile.dev.package.lazarus-model]
+opt-level = 3
+
 [profile.release]
 strip = true
