@@ -570,7 +570,7 @@ async fn abandoned_parking_is_finished_with_the_same_disk_and_network() {
     let network = networks().await.expect("сети")[0].id.clone();
 
     an_hour_later().await;
-    let parking = cloud.parking(&card).await.expect("стоянка");
+    let parking = tokio::time::timeout(WITHIN, cloud.parking(&card)).await.expect("вовремя").expect("стоянка");
     let made = read(&client, &parking).await;
     assert_eq!(disks_of(&made), [disk]);
     assert_eq!(made.shape.nets().next().expect("карта").network, network);
