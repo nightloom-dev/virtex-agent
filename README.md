@@ -22,6 +22,7 @@ Lazarus adds Remus-style fault tolerance from the outside, through the public AP
 | Smaller failures: the host service crashes, both workers lose the pool, the controller is killed in the middle of a failover, the standby worker is cut off. In each run the acknowledged writes and the connections survived, and the dead standby raised an alarm | the same emulated cluster | any timing |
 | Failures that virtax does not call a dead worker: `kill -9` of the VMM, a reboot faster than `dead_after`, a power loss in the middle of a capture. Each time the machine came back from its last ready point and the acknowledged writes were there; after the fast reboot two of four client connections were reset ([limits](#limits)) | the same emulated cluster, a run or two of each | how often connections are reset |
 | The controller's state machine and its link to the workers | unit tests and an in-memory fake of the Control API | that virtax behaves the way the fake does |
+| The protocol itself: a [Stateright](https://github.com/stateright/stateright) model walks through every order of messages, losses, repeats and restarts within small limits: 4 epochs, 2 requests and 2 failures (10.8 million states), or 3 failures with fewer of the rest (41.9 million). The model and a test on the fake found four ways to break the promise, each needing the agent, the machine and the controller to fail almost at once. All four are closed in the model and in the controller | `crates/model` | that the code follows the model, or that virtax behaves as the model assumes |
 | The history verifier catches broken histories | brute force on small histories, deliberately broken ones | real load |
 
 ## How it works
@@ -196,20 +197,23 @@ Results will go to `results/`, one file per run, with the hardware and the exact
 - **Every epoch makes the disk's chain one layer longer**, and virtax 0.1.18 has no way to shorten it. virtax counts at
   least 64 MiB of the pool per layer, about 15 GiB a minute at four epochs a second. The real disk takes far less: about
   1 MiB an epoch plus, at most, the memory changed in it, so declare the pool larger than the disk. A longer chain also
-  makes each epoch slower: in an emulated cluster a point took twice as long to become ready at 1,200 layers. A planned
-  move to a short disk is designed (ADR-0023) and not written yet.
+  makes each epoch slower: in an emulated cluster a point took twice as long to become ready at 1,200 layers.
+  With `LAZARUS_RELOCATE_EPOCHS=N` the controller moves the machine to a clean copy of its disk after about N epochs and
+  the layers go back to the pool. Clients see a pause like the one of a failover, without the wait for `dead_after`. It
+  works only while the machine does not write to its disk; our demo image does not. It is off by default, and with it off
+  the pool sets the limit: a declared 2 TiB last a little over two hours at four epochs a second.
 - **Root inside the machine is trusted.** It can remove the rule that holds the packets.
 
 ## In this repository
 
 | Path | What is there |
 | --- | --- |
-| `crates/` | the five programs, the shared contracts and the fake Control API |
+| `crates/` | the five programs, the model of the protocol, the shared contracts and the fake Control API |
 | `deploy/`, `justfile` | cluster templates, installation, experiments |
 | `e2e/` | acceptance scenarios and a virtual test cluster |
 | `docs/architecture/` | architecture, decisions (`adr/`), what we learned about virtax 0.1.18 |
 
-Working documents are in Russian. `scripts/verify` builds and tests everything that does not need a cluster.
+Working documents are in Russian; `docs/state/SERVER.md` is the order of runs for the first day on real servers. `scripts/verify` builds and tests everything that does not need a cluster.
 
 The code, the deployment and the documents were made during the virtax Holiday Hackathon (21 December 2026 – 2 January
 2027). The task and review scripts in `scripts/`, `.longhaul/` and `.claude/` come from a template, Longhaul Solo.
