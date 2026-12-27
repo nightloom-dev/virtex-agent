@@ -18,7 +18,7 @@ APART = ("reboot-fast", "vmm")  # после них соединения рву�
 DEATH = ("reboot", "cut")  # воркер умер или пропал и раньше dead_after не вернулся
 KINDS = {"перезагрузка воркера": ("reboot", "reboot-fast"), "kill -9 virtax-vmm": ("vmm",), "разрыв сети": ("cut",)}
 LOADS = ("redis", "pg", "ssh")
-STAGES = ("обнаружение", "fencing", "диски", "старт", "выпуск", "первый ответ после PROMOTED", "всего")
+STAGES = ("detection", "fencing", "disks", "start", "release", "first answer after PROMOTED", "total")
 SLACK = {"none": 3, "google": 5}  # с сверх dead_after: железо и GCP, как их называет systemd-detect-virt
 SHARE = 0.9  # времени под гарантией
 LAYER = 64 << 20  # байт: столько virtax числит в пуле за слоем диска, то есть за эпохой (A-37)
@@ -137,7 +137,7 @@ def recovery(series):
         rows = [row for row in series["rto"] if row["fault"] == kind]
         for stage in STAGES:  # сами числа по этапам — в таблице отчёта, под которой встанет вердикт
             r.need(any(row["stage"] == stage for row in rows), f"{kind}: нет этапа «{stage}»")
-        whole = [row for row in rows if row["stage"] == "всего"]
+        whole = [row for row in rows if row["stage"] == "total"]
         for row in whole:
             numbers = " / ".join(f"{row[p] / 1e6:.2f}" for p in ("p50_us", "p95_us", "p99_us"))
             r.say(f"{kind}, {row['clients']}", f"p50 / p95 / p99 = {numbers} с, замеров {row['n']}")

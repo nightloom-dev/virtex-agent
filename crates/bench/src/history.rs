@@ -52,7 +52,7 @@ pub struct Record {
 pub fn parse(text: &str) -> Result<Vec<Record>, String> {
     let history: Vec<Record> = jsonl(text)?;
     match history.iter().position(|r| r.return_us.is_some_and(|at| at < r.call_us)) {
-        Some(n) => Err(format!("строка {}: ответ раньше вызова", n + 1)),
+        Some(n) => Err(format!("line {}: response before the call", n + 1)),
         None => Ok(history),
     }
 }
@@ -61,6 +61,6 @@ pub fn parse(text: &str) -> Result<Vec<Record>, String> {
 pub fn jsonl<T: DeserializeOwned>(text: &str) -> Result<Vec<T>, String> {
     text.lines()
         .enumerate()
-        .map(|(n, line)| serde_json::from_str(line).map_err(|e| format!("строка {}: {e}", n + 1)))
+        .map(|(n, line)| serde_json::from_str(line).map_err(|e| format!("line {}: {e}", n + 1)))
         .collect()
 }

@@ -36,8 +36,8 @@ pub struct Client {
     pub latencies: Vec<i64>,
 }
 
-/// Причина `changed`, которую откат к базовой точке объясняет; остальные — «другой PID» и «другой boot_id».
-pub const UPTIME_BACK: &str = "uptime назад";
+/// Причина `changed`, которую откат к базовой точке объясняет; остальные — «another PID» и «another boot_id».
+pub const UPTIME_BACK: &str = "uptime went back";
 
 /// Команды, на которые сервер ответил ошибкой.
 #[derive(Default, Serialize, Deserialize)]

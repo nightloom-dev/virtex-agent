@@ -6,6 +6,8 @@
 
 ## Назначение
 
+Весь вывод и `--help` — английские (A-47).
+
 `lazarus-bench` — нагрузка и верификатор в стиле Jepsen: пишет через публичный порт, помнит, что подтверждено, после
 отказа сверяет. Главный довод проекта: судьи смотрят в код и цифры. Серию целиком запускает `just bench` (модуль
 `deploy`); нагрузки: Redis без записи на диск, Postgres на `tmpfs` (сумма счетов), живые SSH-сессии.
@@ -21,14 +23,14 @@
   `unread`. Код 0, в том числе с обрывами; 2 — не подключились вовсе или не пишется история.
 - `lazarus-bench postgres --to ХОСТ:ПОРТ --user ИМЯ --database БАЗА --history ФАЙЛ [--clients N] [--no-keepalive K]
   [--accounts A] [--pause-ms M] [--seconds S] [--verify-s V]` — переводы между A (100) счетами; конец, коды, сводка и
-  группы как у `redis`. Пароль — только из окружения `LAZARUS_PG_PASSWORD`. Таблицы `bench_accounts`, `bench_counter`,
+  группы — как у `redis`. Пароль — только из окружения `LAZARUS_PG_PASSWORD`. Таблицы `bench_accounts`, `bench_counter`,
   `bench_journal` заводятся заново при каждом запуске. `unread` — 0 или 2 (журнал и сумма). Код 2 — ещё и когда нет
   пароля или таблицы не заведены за 10 с.
 - `lazarus-bench ssh --to ХОСТ:ПОРТ --user ИМЯ --key ФАЙЛ --history ФАЙЛ [--no-keepalive N] [--pause-ms M]
   [--seconds S] [--verify-s V] [--nudge-s T]` — конец и коды как у `redis`. Ещё `same`: PID и boot_id оболочек прежние, uptime не шёл
   назад; `unread` — необорванные сессии с keepalive, чью память проверить не вышло. `clients[]`: 1 — оболочка,
-  2 — `vim`, с 3 — без keepalive. `changed` — первый ответ оболочки с переменой: «другой PID», «другой boot_id», «uptime
-  назад». Открытие сессии — до 60 с; столько же по умолчанию `--verify-s`. По концу прогона сессию с keepalive
+  2 — `vim`, с 3 — без keepalive. `changed` — первый ответ оболочки с переменой: `another PID`, `another boot_id`, `uptime
+  went back`. Открытие сессии — до 60 с; столько же по умолчанию `--verify-s`. По концу прогона сессию с keepalive
   ждут до `--verify-s` с последнего ответа или с конца прогона, что позже (начатый обмен и последний: прежнее значение,
   `:wq`), без keepalive — как у `redis`; ещё до `--verify-s` файл `vim` читает новая сессия. Не дождались — `unread`, не
   обрыв. Но сам `ssh` сдаётся после 120 с тишины (ADR-0018): при `--verify-s` больше этого, как на стенде (300), это
@@ -50,7 +52,7 @@
   в `connections.*.lost`, а не в `closed`.
 
 - `lazarus-bench soak ПАПКА --out БАЗА` и `lazarus-bench curve ПАПКА… --out БАЗА` — soak (AC-13) и цена защиты (AC-14):
-  БАЗА.json, .md и .svg, вывод английский (A-47). Только числа, порогов нет. Коды как у `report`. Папка `curve` — одна
+  БАЗА.json, .md, .svg; чисел не судят. Коды как у `report`. Папка `curve` — одна
   точка; поля и расчёт — `bench-internals.md`.
 
 Группы (ADR-0018): `plain` — keepalive 1 с; `capped` — ещё `TCP_RTO_MAX_MS` и `TCP_USER_TIMEOUT`; `--clients` делится

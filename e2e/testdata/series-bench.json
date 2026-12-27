@@ -130,7 +130,7 @@
   "rto": [
     {
       "fault": "cut",
-      "stage": "обнаружение",
+      "stage": "detection",
       "clients": null,
       "n": 2,
       "p50_us": 6201000,
@@ -148,7 +148,7 @@
     },
     {
       "fault": "cut",
-      "stage": "диски",
+      "stage": "disks",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -157,7 +157,7 @@
     },
     {
       "fault": "cut",
-      "stage": "старт",
+      "stage": "start",
       "clients": null,
       "n": 2,
       "p50_us": 450000,
@@ -166,7 +166,7 @@
     },
     {
       "fault": "cut",
-      "stage": "выпуск",
+      "stage": "release",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -175,7 +175,7 @@
     },
     {
       "fault": "cut",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 911000,
@@ -184,7 +184,7 @@
     },
     {
       "fault": "cut",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 211000,
@@ -193,7 +193,7 @@
     },
     {
       "fault": "cut",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 1511000,
@@ -202,7 +202,7 @@
     },
     {
       "fault": "cut",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/plain",
       "n": 1,
       "p50_us": 911000,
@@ -211,7 +211,7 @@
     },
     {
       "fault": "cut",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 911000,
@@ -220,7 +220,7 @@
     },
     {
       "fault": "cut",
-      "stage": "всего",
+      "stage": "total",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 8010000,
@@ -229,7 +229,7 @@
     },
     {
       "fault": "cut",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 7310000,
@@ -238,7 +238,7 @@
     },
     {
       "fault": "cut",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 8610000,
@@ -247,7 +247,7 @@
     },
     {
       "fault": "cut",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/plain",
       "n": 1,
       "p50_us": 8010000,
@@ -256,7 +256,7 @@
     },
     {
       "fault": "cut",
-      "stage": "всего",
+      "stage": "total",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 8010000,
@@ -265,7 +265,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "обнаружение",
+      "stage": "detection",
       "clients": null,
       "n": 2,
       "p50_us": 6001000,
@@ -283,7 +283,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "диски",
+      "stage": "disks",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -292,7 +292,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "старт",
+      "stage": "start",
       "clients": null,
       "n": 2,
       "p50_us": 450000,
@@ -301,7 +301,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "выпуск",
+      "stage": "release",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -310,7 +310,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 911000,
@@ -319,7 +319,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 211000,
@@ -328,7 +328,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 1511000,
@@ -337,7 +337,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/plain",
       "n": 2,
       "p50_us": 911000,
@@ -346,7 +346,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 911000,
@@ -355,7 +355,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "всего",
+      "stage": "total",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 7810000,
@@ -364,7 +364,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 7110000,
@@ -373,7 +373,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 8410000,
@@ -382,7 +382,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/plain",
       "n": 2,
       "p50_us": 7810000,
@@ -391,7 +391,7 @@
     },
     {
       "fault": "reboot",
-      "stage": "всего",
+      "stage": "total",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 7810000,
@@ -400,7 +400,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "обнаружение",
+      "stage": "detection",
       "clients": null,
       "n": 2,
       "p50_us": 301000,
@@ -418,7 +418,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "диски",
+      "stage": "disks",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -427,7 +427,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "старт",
+      "stage": "start",
       "clients": null,
       "n": 2,
       "p50_us": 450000,
@@ -436,7 +436,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "выпуск",
+      "stage": "release",
       "clients": null,
       "n": 2,
       "p50_us": 150000,
@@ -445,7 +445,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 921000,
@@ -454,7 +454,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 221000,
@@ -463,7 +463,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 1521000,
@@ -472,7 +472,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "первый ответ после PROMOTED",
+      "stage": "first answer after PROMOTED",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 921000,
@@ -481,7 +481,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "всего",
+      "stage": "total",
       "clients": "pg/plain",
       "n": 2,
       "p50_us": 2120000,
@@ -490,7 +490,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/capped",
       "n": 2,
       "p50_us": 1420000,
@@ -499,7 +499,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "всего",
+      "stage": "total",
       "clients": "redis/no-keepalive",
       "n": 2,
       "p50_us": 2720000,
@@ -508,7 +508,7 @@
     },
     {
       "fault": "vmm",
-      "stage": "всего",
+      "stage": "total",
       "clients": "ssh/plain",
       "n": 2,
       "p50_us": 2120000,

@@ -61,7 +61,7 @@ fn refused(e: &Error) -> bool {
 fn death(link: Result<Result<(), Error>, JoinError>) -> String {
     match link {
         Ok(Err(e)) => why(e),
-        _ => "сервер закрыл соединение".into(),
+        _ => "the server closed the connection".into(),
     }
 }
 
@@ -78,7 +78,7 @@ async fn column(pg: &tokio_postgres::Client, sql: &str) -> Result<Vec<String>, E
 
 async fn total(pg: &tokio_postgres::Client) -> Result<i64> {
     let sum = column(pg, TOTAL_SQL).await?;
-    sum.first().and_then(|s| s.parse().ok()).context("сумма счетов не прочитана")
+    sum.first().and_then(|s| s.parse().ok()).context("cannot read the sum of the accounts")
 }
 
 /// Перевод одной транзакцией и одним обменом с сервером: блокировка счётчика не ждёт ответа клиента, и пропавший клиент
@@ -180,7 +180,7 @@ impl Load {
         match reply {
             Some(Ok(())) => (Outcome::Ok, None),
             Some(Err(e)) if e.downcast_ref().is_some_and(refused) => {
-                self.refused.lock().expect("отказы сервера").add(format!("{e:#}"));
+                self.refused.lock().expect("server refusals").add(format!("{e:#}"));
                 (Outcome::Fail, None)
             }
             Some(Err(e)) => (Outcome::Unknown, Some(e)),
@@ -220,7 +220,8 @@ impl Load {
 
 pub async fn run(args: Args) -> Result<()> {
     // Байтами: ошибка о пароле не в UTF-8 напечатала бы его.
-    let password = std::env::var_os(PASSWORD).with_context(|| format!("пароль берётся из окружения {PASSWORD}"))?;
+    let password = std::env::var_os(PASSWORD)
+        .with_context(|| format!("the password is taken from the environment variable {PASSWORD}"))?;
     let mut config = Config::new();
     config.user(&args.user).dbname(&args.database).password(password.into_vec());
     let mut signals = Signals::new()?;
@@ -229,7 +230,7 @@ pub async fn run(args: Args) -> Result<()> {
     let Some(funded) = signals.unless(timeout(CONNECT, load.fund())).await else {
         return run::print(run::summary(vec![], 0.0), 2, &load.refused);
     };
-    funded.context("таблицы не заведены в срок")?.context("таблицы не заведены")?;
+    funded.context("the tables were not created in time")?.context("cannot create the tables")?;
 
     let (summary, ran) = run::launch(
         &load.history,
@@ -243,6 +244,6 @@ pub async fn run(args: Args) -> Result<()> {
     )
     .await?;
     // Прерванному до первого клиента сверять нечего, а молчащий сервер держал бы нас весь `--verify-s`.
-    let unread = if ran { load.read_back().await.context("итоговая сверка")? } else { 2 };
+    let unread = if ran { load.read_back().await.context("final check")? } else { 2 };
     run::print(summary, unread, &load.refused)
 }

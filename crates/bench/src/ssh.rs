@@ -28,32 +28,32 @@ const FOCUS: &[u8] = b"\x1b[I";
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Адрес sshd, ХОСТ:ПОРТ.
+    /// Address of sshd, HOST:PORT.
     #[arg(long)]
     to: String,
     #[arg(long)]
     user: String,
-    /// Закрытый ключ.
+    /// Private key.
     #[arg(long)]
     key: PathBuf,
-    /// Файл истории, перезаписывается.
+    /// History file, overwritten.
     #[arg(long)]
     history: PathBuf,
-    /// Сессии оболочки без keepalive, сверх одной оболочки и одного vim с ним.
+    /// Shell sessions without keepalive, besides the one shell and the one vim that have it.
     #[arg(long, default_value_t = 1)]
     no_keepalive: u32,
-    /// Пауза сессии между операциями.
+    /// Pause of a session between operations.
     #[arg(long, default_value_t = 1000)]
     pause_ms: u64,
-    /// Без него — до SIGTERM или SIGINT.
+    /// Without it the run lasts until SIGTERM or SIGINT.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Сколько по концу прогона ждём молчащую сессию с keepalive с последнего её ответа и сколько потом пробуем
-    /// прочитать файл vim новой сессией.
+    /// How long after the run a silent keepalive session is awaited since its last answer, and then how long a new
+    /// session tries to read the vim file.
     #[arg(long, default_value_t = CONNECT.as_secs())]
     verify_s: u64,
-    /// Сколько секунд тишины vim на открытии и на шаге, после которых ему посылается событие фокуса, и так снова, пока
-    /// нет ответа.
+    /// Seconds of vim silence, on opening and on a step, after which it is sent a focus event, and again until it
+    /// answers.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     nudge_s: u64,
 }
@@ -73,7 +73,7 @@ struct Link {
 
 impl Link {
     fn open(args: &Args, keepalive: bool, tty: bool, remote: &str) -> io::Result<Self> {
-        let (host, port) = args.to.rsplit_once(':').ok_or_else(|| io::Error::other("--to: нужно ХОСТ:ПОРТ"))?;
+        let (host, port) = args.to.rsplit_once(':').ok_or_else(|| io::Error::other("--to: expected HOST:PORT"))?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let mut command = Command::new("ssh");
         // Чужой конфиг мог бы свести сессии в одно соединение (ControlMaster).
@@ -96,7 +96,7 @@ impl Link {
         command.args(["--", host, remote]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Своя группа: Ctrl-C в терминале останавливает нагрузку, а не рвёт сессии.
         let spawned = command.process_group(0).kill_on_drop(true).spawn();
-        let mut child = spawned.map_err(|e| io::Error::new(e.kind(), format!("программа ssh не запущена: {e}")))?;
+        let mut child = spawned.map_err(|e| io::Error::new(e.kind(), format!("cannot start the ssh program: {e}")))?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         Ok(Self {
             child,
@@ -130,7 +130,7 @@ impl Link {
                     Err(_) => {
                         nudged = Instant::now();
                         let silent = (nudged - heard).as_secs();
-                        eprintln!("клиент {client}: vim молчит {silent} с, послано событие фокуса");
+                        eprintln!("client {client}: vim silent for {silent} s, focus event sent");
                         if self.stdin.write_all(FOCUS).await.is_err() {
                             return Err(self.broken().await);
                         }
@@ -156,7 +156,7 @@ impl Link {
         let mut said = Vec::new();
         let _ = timeout(Duration::from_secs(1), self.stderr.read_to_end(&mut said)).await;
         let said = String::from_utf8_lossy(&said);
-        format!("ssh кончил ({status}): {}", nameless(last_said(&said), &self.host))
+        format!("ssh exited ({status}): {}", nameless(last_said(&said), &self.host))
     }
 }
 
@@ -173,7 +173,7 @@ fn nameless(line: &str, host: &str) -> String {
         piece.eq_ignore_ascii_case(host) || piece.parse::<IpAddr>().is_ok() || piece.parse::<SocketAddr>().is_ok()
     };
     let hidden = |word: &str| word.contains('@') || word.split(['[', ']', '(', ')', ',', '\'', '"']).any(names);
-    line.split_whitespace().map(|w| if hidden(w) { "ХОСТ" } else { w }).collect::<Vec<_>>().join(" ")
+    line.split_whitespace().map(|w| if hidden(w) { "HOST" } else { w }).collect::<Vec<_>>().join(" ")
 }
 
 /// Что оболочка говорит о себе на каждом шаге.
@@ -207,7 +207,7 @@ fn answer(seen: &[u8], seq: u64) -> Option<Result<Tick, String>> {
             .map(|(pid, uptime)| Tick { old: (old != "-").then(|| old.into()), pid, boot: boot.into(), uptime }),
         _ => None,
     };
-    Some(tick.ok_or_else(|| format!("неожиданный ответ {line:?}")))
+    Some(tick.ok_or_else(|| format!("unexpected answer {line:?}")))
 }
 
 /// Первый и последний ответ одной оболочки и не менялось ли между ними то, что меняться не должно.
@@ -225,9 +225,9 @@ fn follow(life: &mut Option<Life>, tick: Tick) -> Option<&'static str> {
     };
     // Откат uptime — последним: его одного объясняет откат к базовой точке.
     let changed = if tick.pid != l.last.pid {
-        Some("другой PID")
+        Some("another PID")
     } else if tick.boot != l.boot {
-        Some("другой boot_id")
+        Some("another boot_id")
     } else {
         (tick.uptime < l.last.uptime).then_some(UPTIME_BACK)
     };
@@ -284,7 +284,7 @@ struct Session {
 
 /// Открытие сессии не дольше `CONNECT`.
 async fn in_time<T>(open: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    let late = |_| Err(format!("сессия не открылась за {} с", CONNECT.as_secs()));
+    let late = |_| Err(format!("the session did not open in {} s", CONNECT.as_secs()));
     timeout(CONNECT, open).await.unwrap_or_else(late)
 }
 
@@ -324,7 +324,7 @@ impl Load {
             // С терминалом ошибка той стороны приходит не в stderr, а на экран; до терминала могло и не дойти.
             if let Err(why) = entered {
                 let screen = nameless(last_said(&visible(&link.seen)), &link.host);
-                return Err(if screen.is_empty() { why } else { format!("{why}; на экране: {screen}") });
+                return Err(if screen.is_empty() { why } else { format!("{why}; on screen: {screen}") });
             }
         } else {
             // Первому ответу меняться ещё не от чего.
@@ -497,7 +497,7 @@ pub async fn run(args: Args) -> Result<()> {
     let (mut clients, mut lives, mut unread) = (failed, Vec::new(), 0);
     for session in done {
         let read = if session.vim {
-            session.checked && load.read_back(count + 1, &session.key).await.context("итоговая сверка")?
+            session.checked && load.read_back(count + 1, &session.key).await.context("final check")?
         } else {
             session.checked
         };
@@ -549,10 +549,10 @@ mod tests {
         let mut said = |next| follow(&mut life, next);
         assert_eq!(said(tick(7, "a", 10.0)), None);
         assert_eq!(said(tick(7, "a", 11.0)), None);
-        assert_eq!(said(tick(7, "a", 9.0)), Some("uptime назад"));
-        assert_eq!(said(tick(7, "b", 12.0)), Some("другой boot_id"));
+        assert_eq!(said(tick(7, "a", 9.0)), Some("uptime went back"));
+        assert_eq!(said(tick(7, "b", 12.0)), Some("another boot_id"));
         // Откат к базовой точке не объясняет другую оболочку, даже если и uptime пошёл назад.
-        assert_eq!(said(tick(8, "a", 1.0)), Some("другой PID"));
+        assert_eq!(said(tick(8, "a", 1.0)), Some("another PID"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -562,7 +562,7 @@ mod tests {
             Ok(())
         };
         assert_eq!(in_time(after(59)).await, Ok(()));
-        assert_eq!(in_time(after(61)).await, Err("сессия не открылась за 60 с".into()));
+        assert_eq!(in_time(after(61)).await, Err("the session did not open in 60 s".into()));
     }
 
     #[test]
@@ -589,13 +589,13 @@ mod tests {
         let hidden = |line| nameless(line, "stand-name");
         assert_eq!(
             hidden("Connection to 10.1.2.3 closed by remote host."),
-            "Connection to ХОСТ closed by remote host."
+            "Connection to HOST closed by remote host."
         );
-        assert_eq!(hidden("connect to host stand-name port 22: refused"), "connect to host ХОСТ port 22: refused");
-        assert_eq!(hidden("root@stand: Permission denied (publickey)."), "ХОСТ Permission denied (publickey).");
-        assert_eq!(hidden("closed by [fe80::1]:22"), "closed by ХОСТ");
+        assert_eq!(hidden("connect to host stand-name port 22: refused"), "connect to host HOST port 22: refused");
+        assert_eq!(hidden("root@stand: Permission denied (publickey)."), "HOST Permission denied (publickey).");
+        assert_eq!(hidden("closed by [fe80::1]:22"), "closed by HOST");
         // ssh печатает имя строчными, а в --to оно бывает любым.
-        assert_eq!(nameless("host stand.invalid: refused", "Stand.Invalid"), "host ХОСТ refused");
+        assert_eq!(nameless("host stand.invalid: refused", "Stand.Invalid"), "host HOST refused");
     }
 
     #[test]

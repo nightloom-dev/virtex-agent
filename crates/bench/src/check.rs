@@ -204,7 +204,7 @@ impl Failures<'_> {
         let alive = before.filter_map(|r| r.return_us).max().or(client.opened_us).unwrap_or(asked);
         let since = if changed.why == UPTIME_BACK { alive } else { ALWAYS };
         let (in_window, unclear) = self.judge(alive, changed.at_us, since);
-        let found = violation(Kind::Changed, &format!("клиент {}", client.client), &changed.why);
+        let found = violation(Kind::Changed, &format!("client {}", client.client), &changed.why);
         Some(Violation { in_window, unclear: unclear && !in_window, ..found })
     }
 }
@@ -221,7 +221,7 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
     let mut keys: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
     for r in history.iter().filter(|r| !matches!(r.op, Op::Closed(_))) {
         if r.outcome == Outcome::Ok && r.return_us.is_none() {
-            return Err(format!("ключ {}: операция ok без времени ответа", r.key));
+            return Err(format!("key {}: an ok operation without a response time", r.key));
         }
         keys.entry(&r.key).or_default().push(r);
     }
@@ -232,11 +232,11 @@ pub fn check(history: &[Record], failures: Failures) -> Result<Report, String> {
             Op::Write(_) | Op::Read(_) => 0,
             Op::Append(_) | Op::List(_) => 1,
             Op::Fund(_) | Op::Total(_) => 2,
-            Op::Closed(_) => unreachable!("отброшено выше"),
+            Op::Closed(_) => unreachable!("filtered out above"),
         };
         let first = family(&ops[0].op);
         if ops.iter().any(|r| family(&r.op) != first) {
-            return Err(format!("ключ {key}: смешаны разные виды операций"));
+            return Err(format!("key {key}: different kinds of operations are mixed"));
         }
         match first {
             2 => check_sum(key, &ops, failures, &mut report)?,
@@ -264,7 +264,7 @@ fn check_sum(key: &str, ops: &[&Record], failures: Failures, report: &mut Report
         _ => None,
     });
     let (Some((funded, Outcome::Ok, Some(ack))), None) = (funds.next(), funds.next()) else {
-        return Err(format!("ключ {key}: нужно ровно одно подтверждённое начальное значение суммы"));
+        return Err(format!("key {key}: exactly one acknowledged initial value of the sum is required"));
     };
     let mut last_read = ALWAYS;
     for r in ops.iter().filter(|r| r.outcome == Outcome::Ok) {
@@ -290,7 +290,7 @@ fn check_values(key: &str, ops: &[&Record], list: bool, failures: Failures, repo
                 let failed = r.outcome == Outcome::Fail;
                 let write = Write { call: r.call_us, ack, failed, since: ack, last_call: r.call_us, last_ret: ALWAYS };
                 if writes.insert(v, write).is_some() {
-                    return Err(format!("ключ {key}: значение {v} записано дважды"));
+                    return Err(format!("key {key}: value {v} is written twice"));
                 }
             }
             Op::Read(v) if r.outcome == Outcome::Ok => {

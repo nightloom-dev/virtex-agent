@@ -13,13 +13,13 @@ use crate::summary::{Group, Summary, percentile};
 /// Файлы одной папки: имя -> содержимое.
 pub type Folder = BTreeMap<String, String>;
 
-const NO_FAULT: &str = "без отказа";
+const NO_FAULT: &str = "no fault";
 /// A-25: эти отказы рвут соединения по замыслу, критерий 0 оборванных их не считает.
 const APART: [&str; 2] = ["reboot-fast", "vmm"];
-const STAGES: [&str; 5] = ["обнаружение", "fencing", "диски", "старт", "выпуск"];
+const STAGES: [&str; 5] = ["detection", "fencing", "disks", "start", "release"];
 const STEPS: [&str; 5] = ["VERDICT", "FENCED", "DISKS", "RUNNING", "PROMOTED"];
-const FIRST_ANSWER: &str = "первый ответ после PROMOTED";
-const TOTAL: &str = "всего";
+const FIRST_ANSWER: &str = "first answer after PROMOTED";
+const TOTAL: &str = "total";
 
 #[derive(Deserialize)]
 struct Meta {
@@ -124,8 +124,9 @@ pub struct Header {
 }
 
 impl Header {
-    /// Строки шапки в .md; названия — на языке отчёта.
-    pub(crate) fn list(&self, out: &mut String, names: [&str; 6]) -> std::fmt::Result {
+    /// Строки шапки в .md.
+    pub(crate) fn list(&self, out: &mut String) -> std::fmt::Result {
+        let names = ["date", "commit", "virtax", "hardware", "dead_after, s", "layout"];
         let sets = [&self.date, &self.commit, &self.virtax, &self.hardware, &self.dead_after_s, &self.layout];
         for (name, set) in names.into_iter().zip(sets) {
             writeln!(out, "- {name}: {}", set.iter().cloned().collect::<Vec<_>>().join("; "))?;
@@ -239,12 +240,12 @@ fn by_kind(counts: &BTreeMap<String, usize>) -> String {
 type Samples = BTreeMap<(String, usize, Option<String>), Vec<i64>>;
 
 pub(crate) fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, String> {
-    let text = folder.get(name).ok_or_else(|| format!("нет файла {name}"))?;
+    let text = folder.get(name).ok_or_else(|| format!("no file {name}"))?;
     jsonl(text).map_err(|e| format!("{name}, {e}"))
 }
 
 fn meta(folder: &Folder) -> Result<Meta, String> {
-    let text = folder.get("meta.json").ok_or("нет файла meta.json")?;
+    let text = folder.get("meta.json").ok_or("no file meta.json")?;
     let meta: Meta = serde_json::from_str(text).map_err(|e| format!("meta.json: {e}"))?;
     let texts = [("date", &meta.date), ("commit", &meta.commit), ("virtax", &meta.virtax), ("layout", &meta.layout)];
     let mut empty = texts.iter().find(|(_, v)| v.trim().is_empty()).map(|(name, _)| *name);
@@ -254,7 +255,7 @@ fn meta(folder: &Folder) -> Result<Meta, String> {
     if meta.dead_after_s <= 0.0 {
         empty = Some("dead_after_s");
     }
-    empty.map_or(Ok(meta), |name| Err(format!("meta.json: пустое поле {name}")))
+    empty.map_or(Ok(meta), |name| Err(format!("meta.json: empty field {name}")))
 }
 
 /// Расхождение часов: от наименьшего min до наибольшего max по всем опросам.
@@ -262,7 +263,7 @@ pub(crate) fn offset(folder: &Folder) -> Result<Offset, String> {
     let polls: Vec<Clock> = lines(folder, "clock.jsonl")?;
     let each = polls.iter().map(|c| Offset::measure(c.sent_us, c.now_us, c.received_us));
     each.reduce(|a, b| Offset { min_us: a.min_us.min(b.min_us), max_us: a.max_us.max(b.max_us) })
-        .ok_or_else(|| "clock.jsonl пуст".into())
+        .ok_or_else(|| "clock.jsonl is empty".into())
 }
 
 /// Окна по журналу. Окно, чей конец мог пропасть (новый `run`, `Missed`), кончается первой подтверждённой базовой точкой
@@ -273,7 +274,9 @@ pub(crate) fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) 
     for (at, e) in events.iter().enumerate() {
         if run.is_some_and(|r| r != &e.run) || e.missed.is_some() {
             if e.missed.is_some() {
-                notes.push(format!("папка {number}: в журнале пропуск (Missed), окна и шаги в нём не видны"));
+                notes.push(format!(
+                    "folder {number}: the journal has a gap (Missed), windows and steps in it are not visible"
+                ));
             }
             open.iter_mut().for_each(|w| w.2 = true);
         }
@@ -289,8 +292,8 @@ pub(crate) fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) 
                 done.push(Window { from_us, to_us: Some(e.time_us), keeps });
                 if cut {
                     notes.push(format!(
-                        "папка {number}: окно с {from_us} пересекло разрыв журнала и закрыто первой базовой точкой после \
-                         него ({})",
+                        "folder {number}: the window from {from_us} crossed a journal break and was closed by the first \
+                         base point after it ({})",
                         e.time_us
                     ));
                 }
@@ -299,7 +302,9 @@ pub(crate) fn windows(events: &[Event], number: usize, notes: &mut Vec<String>) 
         });
     }
     for (from_us, keeps, _) in open {
-        notes.push(format!("папка {number}: окно с {from_us} без WindowClosed тянется до конца серии"));
+        notes.push(format!(
+            "folder {number}: the window from {from_us} has no WindowClosed and lasts to the end of the series"
+        ));
         done.push(Window { from_us, to_us: None, keeps });
     }
     done
@@ -370,8 +375,8 @@ pub(crate) fn one_unit(mut events: Vec<Event>, offset: Offset, lives: &[(i64, i6
     units.remove("");
     let unit = match (units.pop_first(), units.is_empty()) {
         (Some(unit), true) => unit.to_owned(),
-        (None, _) => return Err("events.jsonl: нет событий защищённой машины во время нагрузок".into()),
-        _ => return Err("events.jsonl: во время нагрузок несколько защищённых машин".into()),
+        (None, _) => return Err("events.jsonl: no events of a protected machine during the loads".into()),
+        _ => return Err("events.jsonl: several protected machines during the loads".into()),
     };
     events.retain(|e| e.unit.is_empty() || e.unit == unit);
     Ok(events)
@@ -403,11 +408,11 @@ pub(crate) fn loads(folder: &Folder) -> Result<Vec<Load<'_>>, String> {
         })
         .collect();
     if names.is_empty() {
-        return Err("нет ни одной нагрузки: history-<имя>.jsonl и load-<имя>.json".into());
+        return Err("no load at all: history-<name>.jsonl and load-<name>.json".into());
     }
     let load = |name| {
-        let file = |f: String| folder.get(&f).ok_or_else(|| format!("нет файла {f}"));
-        let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("история {name}: {e}"))?;
+        let file = |f: String| folder.get(&f).ok_or_else(|| format!("no file {f}"));
+        let history = parse(file(format!("history-{name}.jsonl"))?).map_err(|e| format!("history {name}: {e}"))?;
         let summary: Summary =
             serde_json::from_str(file(format!("load-{name}.json"))?).map_err(|e| format!("load-{name}.json: {e}"))?;
         let start = operations(&history, &summary).map(|r| r.call_us).min();
@@ -459,7 +464,7 @@ pub fn build(folders: &[Folder]) -> Result<Report, String> {
     for (i, folder) in folders.iter().enumerate() {
         let number = i + 1;
         one(folder, number, &mut report, &mut samples, (&mut loaded, &mut open))
-            .map_err(|e| format!("папка {number}: {e}"))?;
+            .map_err(|e| format!("folder {number}: {e}"))?;
     }
     for ((fault, stage, clients), mut values) in samples {
         values.sort_unstable();
@@ -484,7 +489,7 @@ fn one(
     let meta = meta(folder)?;
     let header = &mut report.header;
     if number > 1 && header.protected != meta.protected {
-        return Err("контрольный прогон и защищённый в одной серии".into());
+        return Err("a control run and a protected run in one series".into());
     }
     header.protected = meta.protected;
     header.date.insert(meta.date);
@@ -497,7 +502,7 @@ fn one(
     let mut cuts: Vec<Cut> = lines(folder, "faults.jsonl")?;
     cuts.sort_by_key(|c| c.from_us);
     if let Some(c) = cuts.iter().find(|c| c.to_us < c.from_us || c.kind.is_empty()) {
-        return Err(format!("faults.jsonl: отказ с {}: пустой kind или to_us раньше from_us", c.from_us));
+        return Err(format!("faults.jsonl: fault at {}: empty kind or to_us before from_us", c.from_us));
     }
     let loads = loads(folder)?;
     // Контрольный прогон: ни журнала, ни окон, и часы сверять не с чем.
@@ -551,7 +556,7 @@ fn one(
     // По отказам: застала ли его хоть одна нагрузка и есть ли замер «всего».
     let (mut under_load, mut measured) = (vec![false; cuts.len()], vec![false; cuts.len()]);
     for Load { name, history, summary, life } in &loads {
-        let found = check(history, failures).map_err(|e| format!("история {name}: {e}"))?;
+        let found = check(history, failures).map_err(|e| format!("history {name}: {e}"))?;
         report.losses.outside += found.lost_acked(false);
         report.losses.in_window += found.lost_acked(true);
         report.losses.unclear += found.violations.iter().filter(|v| v.unclear).count();
@@ -622,11 +627,11 @@ fn one(
     for (at, (cut, failover)) in cuts.iter().zip(&own).enumerate() {
         if meta.protected && !measured[at] {
             let reason = match failover {
-                _ if lost == Some(at) => "машина потеряна в полном окне",
-                None => "failover не было",
-                Some(f) if !f.steps.contains_key("PROMOTED") => "не дошёл до PROMOTED",
-                _ if !under_load[at] => "нагрузки не было",
-                _ => "клиент не получил ответа",
+                _ if lost == Some(at) => "machine lost in a full window",
+                None => "no failover",
+                Some(f) if !f.steps.contains_key("PROMOTED") => "did not reach PROMOTED",
+                _ if !under_load[at] => "no load running",
+                _ => "no client got an answer",
             };
             report.excluded.push(Excluded { folder: number, kind: cut.kind.clone(), from_us: cut.from_us, reason });
         }
@@ -676,25 +681,28 @@ impl Text for Report {
 
     fn write(&self, out: &mut String) -> std::fmt::Result {
         let h = &self.header;
-        writeln!(out, "# Серия отказов{}\n", if h.protected { "" } else { ": контрольный прогон без защиты" })?;
-        h.list(out, ["дата", "коммит", "virtax", "железо", "dead_after, с", "расстановка"])?;
+        writeln!(out, "# Fault series{}\n", if h.protected { "" } else { ": control run without protection" })?;
+        h.list(out)?;
         let l = &self.losses;
-        writeln!(out, "\n## Подтверждённые записи\n")?;
-        writeln!(out, "- **потеряно вне окон, старше базовой точки и неясные: {}**", l.outside)?;
-        writeln!(out, "- из них неясные (часы или неизвестная базовая точка): {}", l.unclear)?;
-        writeln!(out, "- потеряно внутри окон (отдельно, в сумму не входит): {}", l.in_window)?;
-        writeln!(out, "- машин потеряно отказом в полном окне (SPEC §4.4): {}", self.lost_machines)?;
+        writeln!(out, "\n## Acknowledged writes\n")?;
+        writeln!(out, "- **lost outside windows, older than the base point, or unclear: {}**", l.outside)?;
+        writeln!(out, "- of them unclear (clocks or unknown base point): {}", l.unclear)?;
+        writeln!(out, "- lost inside windows (separate, not in the sum): {}", l.in_window)?;
+        writeln!(out, "- machines lost to a fault in a full window (SPEC §4.4): {}", self.lost_machines)?;
         writeln!(out, "- unverified: {}, unread: {}", l.unverified, l.unread)?;
         let mut kinds: BTreeMap<String, [usize; 2]> = BTreeMap::new();
         for f in &self.violations {
             kinds.entry(format!("{:?}", f.violation.kind)).or_default()[usize::from(f.violation.in_window)] += 1;
         }
-        writeln!(out, "\nНарушения линеаризуемости:{}\n", if kinds.is_empty() { " нет" } else { "" })?;
+        writeln!(out, "\nLinearizability violations:{}\n", if kinds.is_empty() { " none" } else { "" })?;
         for (kind, [outside, inside]) in kinds {
-            writeln!(out, "- {kind}: вне окон, старше базовой точки и неясные {outside}, в окнах {inside}")?;
+            writeln!(
+                out,
+                "- {kind}: outside windows, older than the base point, or unclear {outside}, inside windows {inside}"
+            )?;
         }
 
-        writeln!(out, "\n## Отказы\n\n| вид | в окне | вне окна | неясно |\n| --- | --- | --- | --- |")?;
+        writeln!(out, "\n## Faults\n\n| kind | in a window | outside windows | unclear |\n| --- | --- | --- | --- |")?;
         let mut classes: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
         for f in &self.faults {
             let column = match f.class {
@@ -710,18 +718,18 @@ impl Text for Report {
         if h.protected {
             let lonely = self.faults.iter().filter(|f| f.failover.is_none());
             let lonely: Vec<String> =
-                lonely.map(|f| format!("{} (папка {}, {})", f.kind, f.folder, f.from_us)).collect();
+                lonely.map(|f| format!("{} (folder {}, {})", f.kind, f.folder, f.from_us)).collect();
             let extra: Vec<String> =
-                self.spontaneous.iter().map(|f| format!("term {} (папка {})", f.term, f.folder)).collect();
-            writeln!(out, "\n- отказ без failover: {} {}", lonely.len(), lonely.join(", "))?;
-            writeln!(out, "- failover без отказа: {} {}", extra.len(), extra.join(", "))?;
-            writeln!(out, "- failover не дошёл до PROMOTED: {}", self.unfinished)?;
-            writeln!(out, "- плановых переездов (не отказы): {}", self.moves)?;
+                self.spontaneous.iter().map(|f| format!("term {} (folder {})", f.term, f.folder)).collect();
+            writeln!(out, "\n- faults without a failover: {} {}", lonely.len(), lonely.join(", "))?;
+            writeln!(out, "- failovers without a fault: {} {}", extra.len(), extra.join(", "))?;
+            writeln!(out, "- failovers that did not reach PROMOTED: {}", self.unfinished)?;
+            writeln!(out, "- planned moves (not faults): {}", self.moves)?;
         }
 
         writeln!(
             out,
-            "\n## Соединения\n\n| клиенты | было | не подключились | оборвалось после отказа | с потерянной машиной |"
+            "\n## Connections\n\n| clients | total | never connected | dropped after a fault | with the lost machine |"
         )?;
         writeln!(out, "| --- | --- | --- | --- | --- |")?;
         let (mut kept, mut cut, mut apart) = (0, 0, [0; APART.len()]);
@@ -740,23 +748,25 @@ impl Text for Report {
         }
         writeln!(
             out,
-            "\n- клиенты с keepalive, без быстрого возврата и vmm: оборвалось {cut} из {kept} заставших отказ критерия или порвавшихся без отказа"
+            "\n- clients with keepalive, reboot-fast and vmm aside: dropped {cut} of {kept} that met a criterion fault or broke \
+             without a fault"
         )?;
         for (kind, n) in APART.iter().zip(apart) {
-            writeln!(out, "- отдельно от критерия, {kind}: {n}")?;
+            writeln!(out, "- outside the criterion, {kind}: {n}")?;
         }
 
         if h.protected {
-            writeln!(out, "\n## RTO, мкс\n")?;
+            writeln!(out, "\n## RTO, µs\n")?;
             writeln!(
                 out,
-                "Ширина ошибки часов: {} мкс. Этапы через двое часов (обнаружение, первый ответ) взяты по наибольшему, \
-                 «обнаружение» и «всего» — от начала промежутка отказа; сумма этапов не равна «всего».\n",
+                "Clock error width: {} µs. Stages timed by two clocks (detection, first answer) take the largest value; \
+                 \"detection\" and \"total\" count from the start of the fault interval; the stages do not add up to \
+                 \"total\".\n",
                 self.clock_error_us.unwrap_or_default()
             )?;
             writeln!(
                 out,
-                "| отказ | этап | клиенты | n | p50 | p95 | p99 |\n| --- | --- | --- | --- | --- | --- | --- |"
+                "| fault | stage | clients | n | p50 | p95 | p99 |\n| --- | --- | --- | --- | --- | --- | --- |"
             )?;
             for r in &self.rto {
                 let clients = r.clients.as_deref().unwrap_or("—");
@@ -764,19 +774,19 @@ impl Text for Report {
                 writeln!(out, "| {fault} | {stage} | {clients} | {n} | {} | {} | {} |", r.p50_us, r.p95_us, r.p99_us)?;
             }
             for Excluded { folder, kind, from_us, reason } in &self.excluded {
-                writeln!(out, "\n- не вошёл в «всего»: {kind} (папка {folder}, {from_us}): {reason}")?;
+                writeln!(out, "\n- not in \"total\": {kind} (folder {folder}, {from_us}): {reason}")?;
             }
             for (key, kinds) in &self.unanswered {
                 let kinds = by_kind(kinds);
-                writeln!(out, "\n- {key}: без ответа после PROMOTED ({kinds}), в RTO этих случаев нет")?;
+                writeln!(out, "\n- {key}: no answer after PROMOTED ({kinds}), these cases are not in RTO")?;
             }
         }
 
-        writeln!(out, "\n## Прогон\n")?;
+        writeln!(out, "\n## Run\n")?;
         if let Some(share) = self.protected_share {
-            writeln!(out, "- доля защищённого времени: {:.2}%", share * 100.0)?;
+            writeln!(out, "- protected share of time: {:.2}%", share * 100.0)?;
         }
-        writeln!(out, "- машину пересоздавали: {}", self.recreated)?;
+        writeln!(out, "- times the machine was re-created: {}", self.recreated)?;
         for note in &self.notes {
             writeln!(out, "- {note}")?;
         }
