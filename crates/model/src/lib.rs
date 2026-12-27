@@ -1,0 +1,444 @@
+//! Модель протокола Lazarus на Stateright (SPEC §4.5, ADR-0011): перебирает порядок, потери и дубли сообщений, смерть узлов,
+//! перезапуски агента, машины и контроллера. Проверяет протокол, а не код и не поведение virtax. Что упрощено и чего в
+//! модели нет — docs/modules/model.md.
+//!
+//! Состояние одно на всех, а не акторы: машина из точки получает копию памяти гостя вместе с учётом агента.
+
+mod ctrl;
+mod guest;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use stateright::{Model, Property};
+
+pub use ctrl::{Ctrl, Kind, Step};
+pub use guest::{Guest, REQUESTS};
+
+/// SPEC §4.5, инвариант 1: машина, чей `Promote` принят, знает всё, что видел клиент.
+pub const SYNCHRONY: &str = "1. External Synchrony";
+/// Инвариант 2: пакеты одного `term` выпускает одна машина.
+pub const ONE_WRITER: &str = "2. Single External Writer";
+/// Инвариант 3: вне окна `E_last` не меньше любой выпущенной эпохи.
+pub const MONOTONE: &str = "3. Монотонность E_last";
+/// Не инварианты, а доказательства, что прогон не пустой: до такого состояния он дошёл.
+pub const FAILED_OVER: &str = "поднятая машина ответила клиенту";
+pub const WINDOW_LOSS: &str = "отказ в окне потерял виденное клиентом";
+pub const FELL_BACK: &str = "подъём из предыдущей точки";
+
+/// Поколений за прогон не больше: каждое, кроме первого, — отказ или вторая попытка из той же точки.
+const TERMS: usize = 10;
+
+/// Пределы прогона.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Наибольший номер эпохи.
+    pub epochs: u8,
+    /// Запросов клиента, не больше [`REQUESTS`].
+    pub requests: u8,
+    /// Отказов всех видов вместе.
+    pub faults: u8,
+    /// Опоздавших вызовов в пути, кроме вызова текущего шага.
+    pub calls: usize,
+}
+
+/// Правила протокола; порча — одно из них выключено.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// Граница эпохи — `Seal`. Нет — хук `before-capture`: номера в нём нет, и снимок делают и без ответа на него.
+    pub sealed_by_call: bool,
+    /// После готовности точки `boot` сверяют с ответом `Seal` (ADR-0013).
+    pub boot_after_ready: bool,
+    /// `Release` называет запуск агента, запечатавший эпоху (ADR-0016).
+    pub run_in_release: bool,
+    /// Точка несёт меткой `boot` из ответа `Seal`, и поднятая машина обязана назвать его же, иначе берут предыдущую готовую
+    /// точку (ctrl-restart.md). Это условие и исключает принятую дыру ADR-0013: контроллер перезапустился, а в той же эпохе
+    /// машина перезагрузилась до снимка, и воркер умер. Нет — новый запуск верит тому `boot`, что в памяти точки.
+    pub boot_on_point: bool,
+}
+
+impl Rules {
+    pub const LAZARUS: Self =
+        Self { sealed_by_call: true, boot_after_ready: true, run_in_release: true, boot_on_point: true };
+
+    /// Правила самого агента целы: по ним и видно, какие вызовы он уже не исполнит.
+    fn strict(&self) -> bool {
+        self.sealed_by_call && self.run_in_release
+    }
+}
+
+pub struct Protocol {
+    pub limits: Limits,
+    pub rules: Rules,
+    in_window: AtomicUsize,
+}
+
+impl Protocol {
+    pub fn new(limits: Limits, rules: Rules) -> Self {
+        assert!(usize::from(limits.requests) <= REQUESTS, "запросов не больше {REQUESTS}");
+        Self { limits, rules, in_window: AtomicUsize::new(0) }
+    }
+
+    /// Состояний, где отказ пришёлся на окно: инварианты 1 и 3 в них не обещаны.
+    pub fn in_window(&self) -> usize {
+        self.in_window.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Machine {
+    /// Поколение, в котором её подняли: в нём она одна.
+    pub id: u8,
+    pub alive: bool,
+    /// Доходит ли до неё связь. Отрезанную кластер может счесть мёртвой, а вызов до неё ещё дойдёт — с опозданием.
+    pub linked: bool,
+    /// `Promote` принят, и с тех пор машина не перезагружалась.
+    pub promoted: bool,
+    pub guest: Guest,
+}
+
+/// Машина и номер эпохи; `(0, 0)` — точки нет.
+pub type Key = (u8, u8);
+pub const NONE: Key = (0, 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// `Capture` принят, машина работает дальше.
+    Asked,
+    /// Снимок сделан.
+    Taken,
+    Ready,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Point {
+    pub key: Key,
+    pub stage: Stage,
+    /// Метка: `boot` из ответа `Seal`.
+    pub boot: u8,
+    /// Метка решения о failover: его поколение; 0 — решения нет.
+    pub decided: u8,
+    /// Снимок машины целиком.
+    pub guest: Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Call {
+    Seal { term: u8, epoch: u8 },
+    Release { term: u8, epoch: u8, run: u8 },
+    Promote { term: u8, epoch: u8 },
+    Status,
+}
+
+/// Ответ на вызов текущего шага: на вызовы прошлых шагов контроллер не смотрит.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Answer {
+    Sealed {
+        held: bool,
+        boot: u8,
+        run: u8,
+    },
+    /// Выпущено или отказ: контроллер в обоих случаях идёт дальше.
+    Released,
+    /// Отказ `Promote` и следующий за ним `Status` слиты: `false` — у машины другой `boot`.
+    Promoted(bool),
+    Status {
+        boot: u8,
+        sealed: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct World {
+    /// Наибольший ответ, который видел клиент.
+    pub seen: u8,
+    /// Последняя — нынешняя, до неё отрезанные старые.
+    pub machines: Vec<Machine>,
+    pub points: Vec<Point>,
+    pub ctrl: Ctrl,
+    /// Вызовы прошлых шагов. Из сети они не пропадают: потерянный — тот, что не дойдёт никогда, дубль — дошедший ещё раз.
+    pub late: Vec<(u8, Call)>,
+    pub faults: u8,
+    /// Сколько выдано новых `boot` и `run`.
+    pub fresh: u8,
+    /// Наибольшая выпущенная эпоха и машина, выпускавшая пакеты каждого `term`.
+    pub released: u8,
+    pub writers: [u8; TERMS],
+    pub two_writers: bool,
+    /// Поднимали не из последней готовой точки, а из предыдущей.
+    pub fell_back: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Приложение исполнило запрос, и ответ в очереди: запрос новый или повторённый TCP, если память машины его не помнит.
+    Reply(usize),
+    Retransmit(usize),
+    /// Вызов текущего шага исполнен агентом, в первый раз или повтором; `heard: false` — ответ потерян.
+    Execute {
+        call: Call,
+        heard: bool,
+    },
+    /// Исполнен опоздавший вызов.
+    ExecuteLate(usize),
+    /// Агент сообщил о пакете: контроллер начинает эпоху.
+    Dirty,
+    /// Старая машина убрана, новая создана из `E_last`.
+    Raise,
+    OpenWindow(Kind),
+    /// Узел признан мёртвым.
+    Bury,
+    /// `hook` — перед снимком сработал хук; граница от него — только в прогоне с порчей.
+    Snapshot {
+        point: usize,
+        hook: bool,
+    },
+    PointReady(usize),
+    PointFails(usize),
+    AgentRestarts(usize),
+    Reboots(usize),
+    WorkerDies(usize),
+    WorkerCutOff(usize),
+    CtrlRestarts,
+}
+
+impl World {
+    fn current(&self) -> Option<usize> {
+        self.machines.iter().rposition(|machine| machine.id == self.ctrl.term)
+    }
+
+    fn emit(&mut self, machine: usize, term: u8, out: guest::Output) {
+        if out.value == 0 {
+            return;
+        }
+        self.seen = self.seen.max(out.value);
+        self.released = self.released.max(out.epoch);
+        let (id, writer) = (self.machines[machine].id, &mut self.writers[usize::from(term)]);
+        self.two_writers |= *writer != 0 && *writer != id;
+        *writer = id;
+    }
+
+    /// Агент исполнил вызов. `None` — отказ: контроллер повторит.
+    fn execute(&mut self, rules: &Rules, at: usize, call: Call) -> Option<Answer> {
+        let guest = &mut self.machines[at].guest;
+        match call {
+            Call::Seal { term, epoch } => {
+                let held = if rules.sealed_by_call {
+                    guest.seal(term, epoch).then(|| guest.holds_sealed())?
+                } else {
+                    guest.term = term;
+                    guest.holds()
+                };
+                Some(Answer::Sealed { held, boot: guest.boot, run: guest.run })
+            }
+            Call::Release { term, epoch, run } => {
+                let out = guest.release(term, epoch, rules.run_in_release.then_some(run));
+                self.emit(at, term, out);
+                Some(Answer::Released)
+            }
+            Call::Promote { term, epoch } => {
+                let out = guest.promote(term, epoch);
+                let accepted = out.is_some() || guest.boot == self.ctrl.boot;
+                if accepted && self.current() == Some(at) && self.ctrl.step == Step::Promote {
+                    self.machines[at].promoted = true;
+                    // Отказ пришёлся на окно: гарантии не было, счёт виденного и выпущенного — с этой точки.
+                    let from = self.points.iter().find(|point| point.key == self.ctrl.last);
+                    if let Some(from) = from.filter(|_| self.ctrl.window.is_some()) {
+                        (self.seen, self.released) = (self.seen.min(from.guest.count), from.key.1);
+                    }
+                }
+                self.emit(at, term, out.unwrap_or_default());
+                Some(Answer::Promoted(accepted))
+            }
+            Call::Status => Some(Answer::Status { boot: guest.boot, sealed: guest.sealed }),
+        }
+    }
+
+    /// Убирает опоздавшие вызовы, которые уже ничего не изменят, когда бы и сколько раз ни дошли: состояний меньше, исходы
+    /// те же.
+    fn forget(&mut self, model: &Protocol) {
+        let (machines, faults) = (&self.machines, self.faults < model.limits.faults);
+        self.late.retain(|(to, call)| {
+            let to = machines.iter().find(|machine| machine.id == *to && machine.alive);
+            to.is_some_and(|to| !model.rules.strict() || !to.guest.ignores(*call, faults))
+        });
+    }
+
+    /// Состояние, в котором машину потеряли в окне, а новой ещё нет.
+    fn lost_in_window(&self) -> bool {
+        self.ctrl.window.is_some() && matches!(self.ctrl.step, Step::Raise | Step::Greet | Step::Promote | Step::Failed)
+    }
+
+    fn knows_seen(&self) -> bool {
+        self.current().is_none_or(|at| !self.machines[at].promoted || self.machines[at].guest.count >= self.seen)
+    }
+}
+
+impl Model for Protocol {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        // Первая машина под защитой: базовой точки ещё нет.
+        let machine = Machine { id: 1, alive: true, linked: true, promoted: true, guest: Guest::default() };
+        vec![World {
+            seen: 0,
+            machines: vec![machine],
+            points: Vec::new(),
+            ctrl: Ctrl::arming(),
+            late: Vec::new(),
+            faults: 0,
+            fresh: 0,
+            released: 0,
+            writers: [0; TERMS],
+            two_writers: false,
+            fell_back: false,
+        }]
+    }
+
+    fn actions(&self, world: &World, actions: &mut Vec<Action>) {
+        actions.extend([Action::Dirty, Action::Raise]);
+        if let Some(call) = world.ctrl.call() {
+            actions.push(Action::Execute { call, heard: true });
+            actions.extend((call != Call::Status).then_some(Action::Execute { call, heard: false }));
+        }
+        actions.extend((0..world.late.len()).map(Action::ExecuteLate));
+        if world.ctrl.step == Step::Idle {
+            actions.extend([Kind::Generation, Kind::Full].map(Action::OpenWindow));
+        }
+        actions.push(Action::Bury);
+        let faults = world.faults < self.limits.faults;
+        for (at, machine) in world.machines.iter().enumerate().filter(|(_, machine)| machine.alive) {
+            actions.extend([Action::Reply(at), Action::Retransmit(at)]);
+            if faults {
+                actions.extend([Action::AgentRestarts(at), Action::Reboots(at), Action::WorkerDies(at)]);
+                actions.extend(machine.linked.then_some(Action::WorkerCutOff(at)));
+            }
+        }
+        for (at, point) in world.points.iter().enumerate() {
+            match point.stage {
+                Stage::Asked => {
+                    actions.push(Action::Snapshot { point: at, hook: false });
+                    actions.extend((!self.rules.sealed_by_call).then_some(Action::Snapshot { point: at, hook: true }));
+                }
+                Stage::Taken => actions.push(Action::PointReady(at)),
+                Stage::Ready => {}
+            }
+            if faults && point.stage != Stage::Ready {
+                actions.push(Action::PointFails(at));
+            }
+        }
+        actions.extend(faults.then_some(Action::CtrlRestarts));
+    }
+
+    fn next_state(&self, last: &World, action: Action) -> Option<World> {
+        let mut world = last.clone();
+        let current = world.current();
+        match action {
+            Action::Reply(at) => {
+                let guest = &mut world.machines[at].guest;
+                if guest.count >= self.limits.requests {
+                    return None;
+                }
+                guest.handle_request();
+            }
+            Action::Retransmit(at) => {
+                if !world.machines[at].guest.retransmit(world.seen) {
+                    return None;
+                }
+            }
+            Action::Execute { call, heard } => {
+                let at = current.filter(|&at| world.machines[at].alive)?;
+                let answer = world.execute(&self.rules, at, call)?;
+                if heard {
+                    world.hear(self, answer);
+                }
+            }
+            Action::ExecuteLate(which) => {
+                let (to, call) = world.late[which];
+                let at = world.machines.iter().position(|machine| machine.id == to && machine.alive)?;
+                world.execute(&self.rules, at, call);
+            }
+            Action::Dirty => world.dirty(self)?,
+            Action::Raise => world.raise(self)?,
+            Action::OpenWindow(kind) => world.open_window(self, kind)?,
+            Action::Bury => {
+                let lost = current.is_some_and(|at| !world.machines[at].alive);
+                if !lost || matches!(world.ctrl.step, Step::Raise | Step::Failed) {
+                    return None;
+                }
+                world.lose(self);
+            }
+            Action::Snapshot { point, hook } => {
+                let of = world.points[point].key.0;
+                let machine = world.machines.iter_mut().find(|machine| machine.id == of && machine.alive)?;
+                if hook {
+                    machine.guest.close(machine.guest.sealed + 1);
+                }
+                let point = &mut world.points[point];
+                (point.guest, point.stage) = (machine.guest, Stage::Taken);
+                if !self.rules.boot_on_point {
+                    point.boot = point.guest.boot;
+                }
+            }
+            Action::PointReady(at) => {
+                world.points[at].stage = Stage::Ready;
+                world.point_ready(self, at);
+            }
+            Action::PointFails(at) => {
+                world.faults += 1;
+                world.point_failed(at);
+            }
+            Action::AgentRestarts(at) => {
+                (world.faults, world.fresh) = (world.faults + 1, world.fresh + 1);
+                world.machines[at].guest.restart_agent(world.fresh);
+            }
+            Action::Reboots(at) => {
+                (world.faults, world.fresh) = (world.faults + 1, world.fresh + 1);
+                world.machines[at].guest = Guest::booted(world.fresh);
+                world.machines[at].promoted = false;
+            }
+            Action::WorkerDies(at) => {
+                world.faults += 1;
+                let id = world.machines[at].id;
+                world.machines[at] =
+                    Machine { id, alive: false, linked: false, promoted: false, guest: Guest::default() };
+            }
+            Action::WorkerCutOff(at) => {
+                world.faults += 1;
+                world.machines[at].linked = false;
+                if current == Some(at) && !matches!(world.ctrl.step, Step::Raise | Step::Failed) {
+                    world.lose(self);
+                }
+            }
+            Action::CtrlRestarts => {
+                world.faults += 1;
+                world.restart(self)?;
+            }
+        }
+        world.forget(self);
+        Some(world)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(SYNCHRONY, |model: &Self, world: &World| {
+                model.in_window.fetch_add(usize::from(world.lost_in_window()), Ordering::Relaxed);
+                world.knows_seen()
+            }),
+            Property::always(ONE_WRITER, |_, world: &World| !world.two_writers),
+            Property::always(MONOTONE, |_, world: &World| {
+                world.ctrl.window.is_some() || world.ctrl.last.1 >= world.released
+            }),
+            Property::sometimes(FAILED_OVER, |_, world: &World| {
+                world
+                    .current()
+                    .is_some_and(|at| world.machines[at].id > 1 && world.writers[usize::from(world.ctrl.term)] != 0)
+            }),
+            Property::sometimes(WINDOW_LOSS, |_, world: &World| {
+                let raised = world.current().map(|at| &world.machines[at]);
+                world.lost_in_window() && raised.is_some_and(|raised| raised.guest.count < world.seen)
+            }),
+            Property::sometimes(FELL_BACK, |_, world: &World| world.fell_back && world.ctrl.step == Step::Promote),
+        ]
+    }
+}
