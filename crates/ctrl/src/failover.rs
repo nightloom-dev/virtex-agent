@@ -194,6 +194,8 @@ pub trait Failover: Send + Sync {
     async fn copy_clean(&self, point: &str, clean: &Clean) -> Result<(u64, u64), Failure>;
     /// Удаляет чистые копии этой защиты, кроме `but`.
     async fn drop_clean(&self, unit: &str, but: Option<&Clean>) -> Result<(), Failure>;
+    /// Машины всех поколений, поднятые из этой точки, кроме отделённых. Среди них может быть и поднятая человеком.
+    async fn raised(&self, point: &str) -> Result<Vec<Machine>, Failure>;
     /// Id новой машины из точки и копий её дисков на воркере `on`, с именем точки, прежними адресами и закрытым
     /// выходом. Ответ не значит, что она работает.
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure>;
@@ -357,10 +359,15 @@ impl Failover for Virtax {
         Ok(())
     }
 
+    async fn raised(&self, point: &str) -> Result<Vec<Machine>, Failure> {
+        let mut raised = self.client.machines().list().label(FROM, point).await?;
+        raised.retain(|machine| !detached(&machine.labels));
+        Ok(raised)
+    }
+
     async fn raise(&self, point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> Result<String, Failure> {
         let &Raise { on, term, e_last, marks } = how;
-        let list = self.client.machines().list().label(TERM, term.to_string()).label(FROM, point);
-        if let Some(made) = list.await?.into_iter().next() {
+        if let Some(made) = self.raised(point).await?.iter().find(|made| cloud::term(&made.labels) == term) {
             return Ok(made.id.to_string());
         }
         let kept: Point = self.client.point(point).get().await?;

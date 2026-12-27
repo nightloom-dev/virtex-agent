@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,7 +38,9 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Status};
-use virtax::{Client, DiskId, Net, Point, PointState, PortProtocol, PublicPort, Size, Target, UsesService};
+use virtax::{
+    Client, DiskId, Error, Exhausted, Net, Point, PointState, PortProtocol, PublicPort, Size, Target, UsesService,
+};
 
 const WITHIN: Duration = Duration::from_secs(20);
 /// То же для перебора убийств: случаев идёт восемь сразу, и в каждом failover, а то и два.
@@ -65,6 +68,20 @@ type Late = Arc<Mutex<Option<(String, Arc<Notify>, Arc<Notify>)>>>;
 
 /// Подделка и сколько ещё машин в ней умрёт, едва запустившись.
 type Losing = (Arc<Fake>, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unraised {
+    /// Отказ, который повтором не исправить.
+    Refused,
+    /// Места на воркере нет: такой отказ повторяют.
+    NoRoom,
+    /// Машина создана, а ответ пропал.
+    Lost,
+    /// Ответа нет, а исполнится вызов потом.
+    Late,
+}
+
+type Creating = Pin<Box<dyn Future<Output = Result<String, Failure>> + Send>>;
 
 /// Настоящий `Virtax`, у которого тест может подвесить `Capture` одной машины и добавить событие кластера.
 #[derive(Clone)]
@@ -106,8 +123,10 @@ struct Wrapped {
     kill: Arc<Kill>,
     /// Столько следующих запущенных машин failover теряет: VMM убит.
     doomed: Arc<Mutex<Option<Losing>>>,
-    /// Следующий `Create` из точки кластер отклонит.
-    unraised: Arc<AtomicBool>,
+    /// Чем кончается `Create` из точки на первом воркере, если не машиной.
+    unraised: Arc<Mutex<Option<Unraised>>>,
+    /// `Create`, который исполнится, когда машину поднимают уже на другом воркере.
+    belated: Arc<Mutex<Option<Creating>>>,
     /// Следующее решение о failover доходит до кластера через столько.
     slow_decision: Arc<Mutex<Option<Duration>>>,
     /// Две правки меток машины начинаются разом.
@@ -227,10 +246,44 @@ macro_rules! failover {
                 tokio::time::sleep(slow.unwrap_or_default()).await;
                 self.act("decide", self.real.decide(point, decision)).await
             }
-            $(async fn $step(&self, $($name: $type),*) -> Result<$answer, Failure> {
-                if stringify!($step) == "raise" && self.unraised.swap(false, Ordering::SeqCst) {
-                    return Err(Failure::Refused("воркеру не до машин".into()));
+            async fn raised(&self, point: &str) -> Result<Vec<virtax::Machine>, Failure> {
+                self.real.raised(point).await
+            }
+            async fn raise(
+                &self,
+                point: &str,
+                disks: &BTreeMap<String, DiskId>,
+                how: &Raise<'_>,
+            ) -> Result<String, Failure> {
+                let unraised = self.unraised.lock().unwrap().filter(|_| how.on == WORKERS[0]);
+                let belated = self.belated.lock().unwrap().take_if(|_| unraised.is_none());
+                if let Some(belated) = belated {
+                    belated.await.expect("опоздавшая машина");
                 }
+                match unraised {
+                    None => {}
+                    Some(Unraised::Refused) => return Err(Failure::Refused("воркеру не до машин".into())),
+                    Some(Unraised::NoRoom) => {
+                        return Err(Error::Exhausted(Exhausted::NoRoom { why: None, lacks: Vec::new() }).into());
+                    }
+                    Some(Unraised::Lost) => {
+                        self.real.raise(point, disks, how).await?;
+                        return Err(Failure::Retry("ответ пропал".into()));
+                    }
+                    Some(Unraised::Late) => {
+                        let (real, point, disks, on) = (self.real.clone(), point.to_owned(), disks.clone(), WORKERS[0]);
+                        let own = |(key, value): &(&str, &str)| (key.to_string(), value.to_string());
+                        let (marks, term, e_last): (Vec<_>, _, _) = (how.marks.iter().map(own).collect(), how.term, how.e_last);
+                        *self.belated.lock().unwrap() = Some(Box::pin(async move {
+                            let marks: Vec<_> = marks.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+                            real.raise(&point, &disks, &Raise { on, term, e_last, marks: &marks }).await
+                        }));
+                        return Err(Failure::Retry("кластер не ответил вовремя".into()));
+                    }
+                }
+                self.act("raise", self.real.raise(point, disks, how)).await
+            }
+            $(async fn $step(&self, $($name: $type),*) -> Result<$answer, Failure> {
                 self.act(stringify!($step), self.real.$step($($name),*)).await
             })*
         }
@@ -247,7 +300,6 @@ failover! {
         -> BTreeMap<String, DiskId>;
     copy_clean(point: &str, clean: &Clean) -> (u64, u64);
     drop_clean(unit: &str, but: Option<&Clean>) -> ();
-    raise(point: &str, disks: &BTreeMap<String, DiskId>, how: &Raise<'_>) -> String;
     move_port(port: &PublicPort, machine: &str) -> ();
 }
 
@@ -567,6 +619,7 @@ async fn rig(settings: Settings) -> Rig {
         kill: Arc::default(),
         doomed: Arc::default(),
         unraised: Arc::default(),
+        belated: Arc::default(),
         slow_decision: Arc::default(),
         together: Arc::default(),
         pool: Arc::default(),
@@ -1943,6 +1996,35 @@ async fn standby_that_dies_under_the_new_machine_and_returns_is_failed_over_agai
     }
 }
 
+/// Обычному failover отступать некуда: отказ в `Create` повторяют тем же поколением, с тревогой, пока он не пройдёт.
+#[tokio::test]
+async fn refused_create_of_an_ordinary_failover_is_repeated_until_it_passes() {
+    let mut case = doomed(settings()).await;
+    case.hosts[1] = None;
+    case.rig.killed(1, |worker| !worker.linked).await;
+    *case.rig.cloud.unraised.lock().unwrap() = Some(Unraised::Refused);
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    case.rig.step(2, Step::Disks).await;
+    case.rig.becomes(|unit| unit.alarm.contains("воркеру не до машин")).await;
+    *case.rig.cloud.unraised.lock().unwrap() = None;
+    case.rig.state(&case.unit, State::Protected).await;
+    case.left_home().await;
+}
+
+/// Метки точки переходят и на машину, которую человек поднял из неё сам: по ним она похожа на нашу, но failover её не тронет.
+#[tokio::test]
+async fn machine_a_human_raised_from_our_point_outlives_the_failover() {
+    let mut case = doomed(settings()).await;
+    let own = case.rig.machine().await;
+    let point = case.rig.unit().point;
+    let marks = case.rig.client.machine(own.as_str()).update().label("lazarus.point", point);
+    marks.label("lazarus.term", "1").await.expect("метки");
+    case.rig.fake.kill_vmm(&case.unit).expect("VMM убит");
+    case.rig.failed_over(&case.unit).await;
+    case.left_alone().await;
+    assert_eq!(case.rig.record(&own).await.wanted, virtax::Phase::Running);
+}
+
 #[tokio::test]
 async fn new_machine_whose_vmm_is_killed_before_the_agent_answers_is_raised_again() {
     // Срок ответа агента действует и на первую подготовку защиты: 300 мс ей под чужой нагрузкой мало.
@@ -2596,32 +2678,104 @@ async fn service_log_says_once_a_window_why_the_machine_stays() {
     assert_eq!((said(" отложен "), said("писали после чистой копии"), said("снята поздно")), (3, 1, 2), "{text}");
 }
 
-/// Кластер новую машину переезда не создал или она не запускается: её поднимает на резервном обычный failover из той же
-/// точки, и от неудачи ничего не остаётся.
+/// Почему машины переезда на прежнем воркере не будет.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stuck {
+    /// `Create` не проходит; вторым — умирает ли потом и воркер.
+    Create(Unraised, bool),
+    /// Машина создана, но не запускается.
+    Start,
+    /// Кластер отменил её запуск.
+    CalledOff,
+}
+
+/// Кластер новую машину переезда не создал или не запустил: её поднимает на резервном обычный failover из той же точки, и
+/// от неудачи ничего не остаётся. Ответ `Create` мог и пропасть, а сам он — опоздать: лишней машины тоже нет.
 #[tokio::test]
 async fn move_that_does_not_raise_the_machine_ends_on_the_standby() {
-    for refused in [true, false] {
-        let mut rig = rig(Settings { start_within: Duration::from_millis(300), ..brisk(moving()) }).await;
-        let (_, hosts, port) = served(&mut rig).await;
+    let create = [(Unraised::Refused, false), (Unraised::NoRoom, false), (Unraised::Late, false)];
+    let create = create.into_iter().chain([(Unraised::NoRoom, true), (Unraised::Lost, true)]);
+    for stuck in create.map(|(how, dies)| Stuck::Create(how, dies)).chain([Stuck::Start, Stuck::CalledOff]) {
+        let mut settings = brisk(moving());
+        match stuck {
+            // Окончательный отказ и смерть воркера видны раньше любого срока.
+            Stuck::Create(Unraised::Refused, _) | Stuck::Create(_, true) => settings.cloud_timeout = HOUR,
+            Stuck::Create(..) => settings.cloud_timeout = Duration::from_secs(2),
+            Stuck::Start => settings.start_within = Duration::from_millis(300),
+            Stuck::CalledOff => settings.start_within = HOUR,
+        }
+        let mut rig = rig(settings).await;
+        let (_, mut hosts, port) = served(&mut rig).await;
         let old = rig.record(&rig.unit().machine).await;
-        rig.cloud.unraised.store(refused, Ordering::SeqCst);
-        rig.fake.set_delays(Delays { start: if refused { Duration::ZERO } else { HOUR }, ..Delays::default() });
+        let starts = matches!(stuck, Stuck::Create(..));
+        rig.fake.set_delays(Delays { start: if starts { Delays::default().start } else { HOUR }, ..Delays::default() });
+        *rig.cloud.unraised.lock().unwrap() = if let Stuck::Create(how, _) = stuck { Some(how) } else { None };
         let mut packets = Vec::new();
         rig.serve(&hosts, 7, &mut packets).await;
+        match stuck {
+            Stuck::Create(_, true) => {
+                rig.step(2, Step::Disks).await;
+                hosts[0] = None;
+                rig.fake.kill_worker(WORKERS[0]);
+            }
+            Stuck::CalledOff => {
+                let made = rig.step(2, Step::Ports).await;
+                rig.fake.call_off_start(&made, "no room on the worker").expect("отмена");
+            }
+            _ => {}
+        }
         rig.step(3, Step::Verdict).await;
         rig.fake.set_delays(Delays::default());
         rig.step(3, Step::Promoted).await;
         rig.serve(&hosts, 9, &mut packets).await;
         let new = rig.moved(&old, &port, 3, 7, WORKERS[1]).await;
-        assert!(rig.steps(2).iter().all(|step| step.planned && step.step() < Step::Running), "{refused}");
-        assert!(rig.steps(3).iter().all(|step| !step.planned), "{refused}");
+        assert!(rig.steps(2).iter().all(|step| step.planned && step.step() < Step::Running), "{stuck:?}");
+        assert!(rig.steps(3).iter().all(|step| !step.planned), "{stuck:?}");
+        // Созданную назвали бы, даже если о ней не ответили.
+        let created = rig.steps(2).iter().any(|step| step.step() == Step::Created);
+        assert_eq!(created, !starts || stuck == Stuck::Create(Unraised::Lost, true), "{stuck:?}");
+        let fenced = rig.past.iter().filter_map(|event| match &event.what {
+            Some(What::State(change)) if change.to() == State::Fencing => Some(change.why.as_str()),
+            _ => None,
+        });
+        let why = ["planned move to a shorter disk", "planned move failed: the new machine did not start"];
+        assert_eq!(fenced.collect::<Vec<_>>(), why, "{stuck:?}");
         let written = rig.fake.written(&new);
-        assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&new), "{refused}");
+        assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&new), "{stuck:?}");
         assert_eq!(rig.unit().counters.expect("счётчики").failovers, 1);
         let Everything { machines, disks, .. } = rig.cloud.real.everything().await.expect("кластер");
         // Машина и стоянка; диски их и чистая копия.
-        assert_eq!((machines.len(), disks.iter().filter(|disk| !disk.frozen).count()), (2, 3), "{refused}");
+        assert_eq!((machines.len(), disks.iter().filter(|disk| !disk.frozen).count()), (2, 3), "{stuck:?}");
     }
+}
+
+/// Ответ `Create` пропал, а машина здорова: переезд кончается на ней, второй паузы ради резервного воркера нет.
+#[tokio::test]
+async fn move_whose_create_was_not_answered_ends_with_that_machine() {
+    let mut rig = rig(Settings { cloud_timeout: Duration::from_secs(2), ..brisk(moving()) }).await;
+    let (_, hosts, port) = served(&mut rig).await;
+    let old = rig.record(&rig.unit().machine).await;
+    *rig.cloud.unraised.lock().unwrap() = Some(Unraised::Lost);
+    let mut packets = Vec::new();
+    rig.serve(&hosts, 7, &mut packets).await;
+    rig.step(2, Step::Disks).await;
+    let created = tokio::time::timeout(WITHIN, async {
+        loop {
+            let made = rig.client.machines().list().label("lazarus.unit", old.id.to_string()).await.expect("машины");
+            if let [made] = &made[..] {
+                return made.id.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let created = created.await.expect("новая машина");
+    rig.serve(&hosts, 9, &mut packets).await;
+    rig.step(2, Step::Promoted).await;
+    let new = rig.moved(&old, &port, 2, 7, WORKERS[0]).await;
+    assert_eq!(new, created, "повтор не создаёт вторую и не удаляет первую");
+    let written = rig.fake.written(&new);
+    assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&new));
+    assert_eq!(rig.unit().counters.expect("счётчики").failovers, 0);
 }
 
 /// Диск не меняли — копия прежняя, и через failover, и через рестарт; запись её меняет, конец защиты удаляет.

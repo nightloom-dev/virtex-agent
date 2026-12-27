@@ -523,6 +523,24 @@ async fn disks_of_a_planned_move_come_from_the_clean_copy() {
     }
 }
 
+/// Одну из двух копий унесло, и её сняли заново с более поздней точки: возраст всего набора — по ней, какой бы ни был блок.
+#[tokio::test]
+async fn clean_copy_is_as_old_as_its_latest_disk() {
+    for block in ["boot", "data"] {
+        let (_fake, client, cloud) = start().await;
+        let old = with_data(&client).await;
+        let same = clean("u", "boot-1", 5);
+        for (epoch, taken) in [(7, 7), (8, 7), (9, 9), (10, 9)] {
+            let point = cloud.capture(&old, &mark(epoch)).await.expect("снимок").id.to_string();
+            ready(&client, &point).await;
+            if epoch == 9 {
+                cloud.remove_disk(clean_of(&client, "u").await[block].as_ref()).await.expect("удаление");
+            }
+            assert_eq!(cloud.copy_clean(&point, &same).await, Ok((3, taken)), "{block}, {epoch}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn running_machine_is_removed_only_after_it_stops() {
     let (fake, client, cloud) = start().await;
