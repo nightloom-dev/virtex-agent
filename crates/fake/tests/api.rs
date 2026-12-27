@@ -389,6 +389,41 @@ async fn a_copy_of_a_ready_disk_is_ready_in_the_answer() {
 }
 
 #[tokio::test]
+async fn a_delayed_copy_becomes_ready_later() {
+    let (fake, client) = start().await;
+    let source = disk(&client).await;
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+
+    let copy = client.disk(&source.id).copy().await.expect("копия");
+    assert!(matches!(copy.state, DiskState::Making { .. }), "{copy:?}");
+    let refused = client.machines().create_oci(&copy.id, Size::default()).await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::NotReady { .. }))), "{refused:?}");
+    an_hour_later().await;
+    let ready = client.disk(&copy.id).ready().await.expect("готова");
+    assert_eq!(ready.state, DiskState::Ready);
+    assert!(fake.fail_disk(copy.id.as_ref(), "поздно").is_err(), "готовый не проваливается");
+}
+
+#[tokio::test]
+async fn a_failed_copy_never_becomes_ready() {
+    let (fake, client) = start().await;
+    let source = disk(&client).await;
+    fake.set_delays(Delays { copy: HOUR, ..Delays::default() });
+    let copy = client.disk(&source.id).copy().await.expect("копия");
+
+    fake.fail_disk(copy.id.as_ref(), "пул не записал").expect("отказ");
+    an_hour_later().await;
+    let failed = client.disk(&copy.id).get().await.expect("диск");
+    assert_eq!(failed.state, DiskState::Failed { why: "пул не записал".into() });
+    let waited = client.disk(&copy.id).ready().await.expect("ответ, а не ожидание без конца");
+    assert_eq!(waited.state, failed.state);
+    let refused = client.machines().create_oci(&copy.id, Size::default()).await;
+    assert!(matches!(refused, Err(Error::Conflict(Conflict::NeverReady { .. }))), "{refused:?}");
+    client.disk(&copy.id).remove().await.expect("удаление");
+    assert!(fake.fail_disk(copy.id.as_ref(), "нет его").is_err());
+}
+
+#[tokio::test]
 async fn a_stopped_machine_is_on_no_worker() {
     let (fake, client) = start().await;
     let running = machine(&client).await;
@@ -503,7 +538,9 @@ async fn capture_answers_before_the_point_is_taken() {
 
 #[test]
 fn no_delay_is_zero_by_default() {
-    let Delays { taken, ready, empty, image, stop, start, guest, dead, merge } = Delays::default();
+    let Delays { taken, ready, empty, image, copy, stop, start, guest, dead, merge } = Delays::default();
+    // Копия на virtax готова уже в ответе.
+    assert!(copy.is_zero());
     for delay in [taken, ready, empty, image, stop, start, guest, dead, merge] {
         assert!(!delay.is_zero() && delay < Duration::from_secs(1), "{delay:?}");
     }

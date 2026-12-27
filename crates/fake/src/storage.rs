@@ -32,7 +32,7 @@ impl State {
         self.points.get_mut(id).ok_or_else(|| refusal::no_point(id))
     }
 
-    /// Новый диск. Готовым появляется только копия.
+    /// Новый диск. Готовым появляется только копия без задержки.
     fn new_disk(&mut self, mut disk: Disk, described: Option<model::Described>) -> Disk {
         describe(&mut disk.name, &mut disk.labels, &mut disk.tags, described);
         (disk.id, disk.made) = (self.new_id("dsk"), now());
@@ -44,11 +44,20 @@ impl State {
         disk
     }
 
-    /// Диск записан в пул, если его за это время не удалили.
+    /// Диск записан в пул, если его за это время не удалили и он не провален.
     fn ready_disk(&mut self, id: &str) {
-        let Some(disk) = self.disks.get_mut(id) else { return };
+        let Some(disk) = self.disks.get_mut(id).filter(|disk| disk.failed.is_none()) else { return };
         disk.ready = true;
         self.happen(What::DiskReady(events::DiskReady { disk: id.to_owned() }));
+    }
+
+    pub(crate) fn fail_disk(&mut self, id: &str, why: &str) -> Result<(), Status> {
+        let disk = self.disks.get_mut(id).ok_or_else(|| refusal::no_disk(id))?;
+        if disk.ready {
+            return Err(Status::failed_precondition("диск уже готов"));
+        }
+        disk.failed = Some(why.to_owned());
+        Ok(())
     }
 
     fn copy(&mut self, request: disks::CopyRequest) -> Result<Disk, Status> {
@@ -59,8 +68,9 @@ impl State {
         if !source.ready {
             return Err(refusal::not_ready(not_ready::What::Disk(source.id.clone())));
         }
-        // Имя копии не переходит, метки и теги переходят. Готова она сразу, события `DiskReady` о ней нет.
-        let copy = Disk { name: String::new(), frozen: false, ..source.clone() };
+        // Имя копии не переходит, метки и теги переходят. Готовая в ответе, события `DiskReady` о ней нет.
+        let ready = self.delays.copy.is_zero();
+        let copy = Disk { name: String::new(), frozen: false, ready, ..source.clone() };
         let copy = self.new_disk(copy, request.described);
         // Диск, с которым работает машина, копия замораживает: у источника слоем больше. Закрытый — нет.
         let open = self.user(&request.disk).is_some_and(|machine| self.memory.contains_key(machine));
@@ -249,7 +259,13 @@ impl Disks for Api {
     }
 
     async fn copy(&self, request: Request<disks::CopyRequest>) -> Result<Response<Disk>, Status> {
-        self.0.change(|state| state.copy(request.into_inner())).map(Response::new)
+        let delay = self.0.lock().delays.copy;
+        let copy = self.0.change(|state| state.copy(request.into_inner()))?;
+        if !copy.ready {
+            let id = copy.id.clone();
+            self.0.later(delay, move |state| state.ready_disk(&id));
+        }
+        Ok(Response::new(copy))
     }
 
     async fn get(&self, request: Request<disks::GetRequest>) -> Result<Response<Disk>, Status> {

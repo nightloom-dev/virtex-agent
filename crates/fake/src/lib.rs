@@ -44,8 +44,8 @@ const CONTROL: &str = "control-1";
 /// Воркеры подделки; машина без `on` встаёт на первый.
 pub const WORKERS: [&str; 2] = ["worker-1", "worker-2"];
 
-/// Сколько идёт то, что на virtax не делается за время ответа. Ни одна задержка по умолчанию не ноль: вызвавший,
-/// который не ждёт, должен получить отказ.
+/// Сколько идёт то, что на virtax не делается за время ответа. Ни одна такая задержка по умолчанию не ноль: вызвавший,
+/// который не ждёт, должен получить отказ. Ноль только у `copy`: на virtax копия готова уже в ответе.
 #[derive(Clone, Copy, Debug)]
 pub struct Delays {
     /// От ответа `Capture` до снимка.
@@ -56,6 +56,8 @@ pub struct Delays {
     pub empty: Duration,
     /// От ответа `Disk/FromImage` до `Ready` диска.
     pub image: Duration,
+    /// От ответа `Disk/Copy` до `Ready` копии; ноль — она готова в самом ответе.
+    pub copy: Duration,
     /// От ответа `Stop` до фазы `stopped`.
     pub stop: Duration,
     /// От ответа `Create` до фазы `running`.
@@ -76,6 +78,7 @@ impl Default for Delays {
             ready: small,
             empty: small,
             image: small,
+            copy: Duration::ZERO,
             stop: small,
             start: small,
             guest: small,
@@ -189,6 +192,15 @@ impl Fake {
     /// Подняли ли машину из точки хоть на одном диске не с тем содержимым, что у диска точки. Помнится и после `Remove`.
     pub fn wrong_disk(&self, machine: &str) -> bool {
         self.world.lock().wrong_disks.contains(machine)
+    }
+
+    /// Не готовый ещё диск не станет готовым никогда: `failed` с этой причиной. События об этом нет.
+    ///
+    /// # Errors
+    ///
+    /// Диска нет или он уже готов.
+    pub fn fail_disk(&self, disk: &str, why: &str) -> Result<(), Status> {
+        self.world.change(|state| state.fail_disk(disk, why))
     }
 
     /// Пакеты машины, ушедшие наружу, по порядку. Переживают машину.
@@ -322,6 +334,8 @@ struct State {
     /// Что ушло наружу, по машинам.
     sent: BTreeMap<String, Vec<String>>,
     agent_socket: Option<PathBuf>,
+    /// Последнее слово init каждой машине: следующее ждёт его.
+    words: BTreeMap<String, JoinHandle<()>>,
     faults: worker::Faults,
     /// Следующий вызов получает отказ.
     refuse: bool,

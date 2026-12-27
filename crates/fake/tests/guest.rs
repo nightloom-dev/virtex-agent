@@ -253,18 +253,45 @@ impl guest_server::Guest for Agent {
     }
 }
 
-#[tokio::test]
-async fn a_real_agent_is_configured_hooked_and_asked() {
-    let (fake, client) = start().await;
-    let socket = path(&fake, "agent");
-    let (told, mut heard) = mpsc::unbounded_channel();
+/// Настоящий агент на unix-сокете: дальше за всех гостей подделки отвечает он. Отдаёт то, что ему сказал init.
+fn real_agent(fake: &Fake) -> Heard {
+    let socket = path(fake, "agent");
+    let (told, heard) = mpsc::unbounded_channel();
     let incoming = UnixListenerStream::new(UnixListener::bind(&socket).expect("сокет агента"));
     let router = Server::builder()
         .add_service(guard_server::GuardServer::new(Agent(told.clone())))
         .add_service(guest_server::GuestServer::new(Agent(told)));
     tokio::spawn(router.serve_with_incoming(incoming));
     fake.guest_socket(&socket);
-    let mut next = async || tokio::time::timeout(WITHIN, heard.recv()).await.expect("вовремя").expect("агент");
+    Heard { heard, socket }
+}
+
+struct Heard {
+    heard: mpsc::UnboundedReceiver<String>,
+    socket: PathBuf,
+}
+
+impl Heard {
+    async fn next(&mut self) -> String {
+        tokio::time::timeout(WITHIN, self.heard.recv()).await.expect("вовремя").expect("агент")
+    }
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+async fn configured(client: &Client, id: &MachineId, config: &str) {
+    let service = UsesService::new(GUEST_SERVICE).config(config);
+    client.machine(id).add_service(service).await.expect("конфиг");
+}
+
+#[tokio::test]
+async fn a_real_agent_is_configured_hooked_and_asked() {
+    let (fake, client) = start().await;
+    let mut agent = real_agent(&fake);
 
     let (id, address) = machine(&client).await;
     // Конфиг сменился, пока агент не слушал: первым словом он получает уже новый.
@@ -272,9 +299,9 @@ async fn a_real_agent_is_configured_hooked_and_asked() {
     client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("ноль")).await.expect("сервис");
     client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("раз")).await.expect("конфиг");
     pass(HOUR).await;
-    assert_eq!(next().await, format!("configure {id} раз 0"));
+    assert_eq!(agent.next().await, format!("configure {id} раз 0"));
     client.machine(&id).add_service(UsesService::new(GUEST_SERVICE).config("два")).await.expect("конфиг");
-    assert_eq!(next().await, format!("configure {id} два 1"));
+    assert_eq!(agent.next().await, format!("configure {id} два 1"));
 
     listening(&client, &id).await;
     assert_eq!(status(&client, &id).await.term, 42);
@@ -285,8 +312,7 @@ async fn a_real_agent_is_configured_hooked_and_asked() {
 
     let point = client.machine(&id).capture().wait().await.expect("точка");
     restore(&client, &point.id, &id, &address).await;
-    assert_eq!(next().await, "hook 1");
-    std::fs::remove_file(socket).expect("уборка");
+    assert_eq!(agent.next().await, "hook 1");
 }
 
 #[tokio::test]
@@ -624,4 +650,105 @@ async fn a_guest_that_reboots_mid_capture_loses_the_point_in_silence() {
     let next = client.machine(&id).capture().await.expect("снимок").id;
     let next = tokio::time::timeout(WITHIN, client.point(&next).ready()).await.expect("вовремя").expect("точка");
     assert_eq!(next.state, PointState::Ready);
+}
+
+/// У бинаря рантайм многопоточный: слова подряд не должны обгонять друг друга.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_changes_reach_the_agent_in_order() {
+    let (fake, client) = start().await;
+    let mut agent = real_agent(&fake);
+    let (id, _) = machine(&client).await;
+    configured(&client, &id, "0").await;
+    assert_eq!(agent.next().await, format!("configure {id} 0 0"));
+    for change in 1..=500 {
+        configured(&client, &id, &change.to_string()).await;
+    }
+    for change in 1..=500 {
+        assert_eq!(agent.next().await, format!("configure {id} {change} 1"));
+    }
+}
+
+#[tokio::test]
+async fn the_same_config_is_not_told_twice() {
+    let (fake, client) = start().await;
+    let mut agent = real_agent(&fake);
+    let (id, _) = machine(&client).await;
+    configured(&client, &id, "раз").await;
+    assert_eq!(agent.next().await, format!("configure {id} раз 0"));
+    configured(&client, &id, "раз").await;
+    configured(&client, &id, "два").await;
+    assert_eq!(agent.next().await, format!("configure {id} два 1"));
+}
+
+#[tokio::test]
+async fn a_service_added_before_running_to_a_machine_from_a_point_is_configured_once() {
+    for guest in [HOUR / 2, HOUR] {
+        let (fake, client) = start().await;
+        let mut agent = real_agent(&fake);
+        let (id, _) = machine(&client).await;
+        let point = client.machine(&id).capture().wait().await.expect("точка").id;
+        let disk = client.point(&point).get().await.expect("точка").disk("boot").expect("диск точки").clone();
+        let copy = client.disk(&disk).copy().await.expect("копия");
+        fake.set_delays(Delays { start: HOUR, guest, ..Delays::default() });
+        let net = Net::new("net0", NETWORK);
+        let new = client.machines().create_from_point(&point, &copy.id).net(net).await.expect("машина").id;
+        configured(&client, &new, "раз").await;
+        pass(HOUR).await;
+        // Сначала машина доходит до running: срок агента считается оттуда.
+        let phase = client.machine(&new).get().await.expect("машина").phase;
+        assert_eq!(phase, Phase::Running);
+        pass(HOUR).await;
+        assert_eq!(agent.next().await, format!("configure {new} раз 0"), "guest {guest:?}");
+        // Второго приветствия за первым нет.
+        configured(&client, &new, "два").await;
+        assert_eq!(agent.next().await, format!("configure {new} два 1"), "guest {guest:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_point_taken_before_the_agent_listens_is_configured_not_hooked() {
+    let (fake, client) = start().await;
+    let mut agent = real_agent(&fake);
+    let (id, address) = machine(&client).await;
+    fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+    configured(&client, &id, "раз").await;
+    let point = client.machine(&id).capture().wait().await.expect("точка").id;
+    let new = restore(&client, &point, &id, &address).await;
+    pass(HOUR).await;
+    assert_eq!(agent.next().await, format!("configure {new} раз 0"));
+}
+
+#[tokio::test]
+async fn a_returned_service_listens_only_after_its_own_delay() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    fake.set_delays(Delays { guest: HOUR, ..Delays::default() });
+    client.machine(&id).remove_service(GUEST_SERVICE).await.expect("снять");
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE)).await.expect("вернуть");
+    let early = ask(&client, &id, StatusRequest {}).await;
+    assert!(matches!(early, Err(Error::Missing(Missing::NothingListens))), "{early:?}");
+
+    // Таймер этого агента снимается вместе с ним и следующего не будит.
+    pass(HOUR / 2).await;
+    client.machine(&id).remove_service(GUEST_SERVICE).await.expect("снять");
+    client.machine(&id).add_service(UsesService::new(GUEST_SERVICE)).await.expect("вернуть");
+    pass(HOUR / 2).await;
+    let early = ask(&client, &id, StatusRequest {}).await;
+    assert!(matches!(early, Err(Error::Missing(Missing::NothingListens))), "{early:?}");
+    pass(HOUR / 2).await;
+    listening(&client, &id).await;
+}
+
+#[tokio::test]
+async fn promote_of_an_epoch_behind_the_sealed_one_is_refused() {
+    let (fake, client) = start().await;
+    let (id, _) = guarded(&client).await;
+    fake.packet(id.as_ref(), "a").expect("пакет");
+    seal(&client, &id, 4).await;
+    seal(&client, &id, 5).await;
+    let mut host = worker(&fake, "worker-1").await;
+    let behind = PromoteRequest { term: 1, epoch: 4 }.encode_to_vec();
+    let refused = hosted_call(&mut host, &id, PromoteRequest::METHOD, behind).await.expect_err("эпоха позади");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert!(fake.sent(id.as_ref()).is_empty());
 }
