@@ -132,52 +132,90 @@ mod tests {
         }
     }
 
-    /// Строки не из комментариев, в которых есть хоть одно из слов (слова — строчными).
-    fn lines_with<'a>(text: &'a str, words: &[&str]) -> Vec<&'a str> {
-        let comment = |l: &str| l.starts_with("//") || l.starts_with('#');
-        text.lines()
-            .map(str::trim)
-            .filter(|l| !comment(l) && words.iter().any(|word| l.to_lowercase().contains(word)))
-            .collect()
-    }
-
-    /// Такие строки во всех файлах под этими путями от корня репозитория; `least` — меньше файлов значит, ищем не там.
-    fn found(paths: &[&str], words: &[&str], least: usize) -> Vec<String> {
+    /// Файлы под этими путями от корня репозитория: путь и текст без строк-комментариев. Чего нет — ошибка: ищем не там.
+    fn sources(paths: &[&str]) -> Vec<(String, String)> {
         let here = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR: запускать через cargo test");
         let mut paths: Vec<PathBuf> = paths.iter().map(|path| format!("{here}/../../{path}").into()).collect();
-        let (mut read, mut bad) = (0, Vec::new());
+        let mut files = Vec::new();
         while let Some(path) = paths.pop() {
+            let name = path.display().to_string();
             if path.is_dir() {
-                let dir = std::fs::read_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                paths.extend(dir.map(|entry| entry.expect("запись каталога").path()));
-            } else if let Ok(text) = std::fs::read_to_string(&path) {
-                read += 1;
-                bad.extend(lines_with(&text, words).iter().map(|line| format!("{}: {line}", path.display())));
+                let entries = std::fs::read_dir(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+                paths.extend(entries.map(|entry| entry.expect("запись каталога").path()));
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+                files.push((name, code(&String::from_utf8_lossy(&bytes))));
             }
         }
-        assert!(read >= least, "прочитано файлов: {read}, ждали от {least}");
-        bad
+        files
     }
 
+    fn code(text: &str) -> String {
+        let comment = |l: &&str| l.trim_start().starts_with("//") || l.trim_start().starts_with('#');
+        text.lines().filter(|l| !comment(l)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Что берут из крейта `virtax`: имена после `virtax::`, в том числе списком. Сам крейт под другим именем — «virtax».
+    fn taken_from_virtax(code: &str) -> Vec<&str> {
+        let part_of_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        let mut taken = Vec::new();
+        for (at, word) in code.match_indices("virtax") {
+            let after = &code[at + word.len()..];
+            // «virtax.cluster.…» — полное имя сообщения, а не крейт.
+            if code[..at].ends_with(part_of_name) || after.starts_with(part_of_name) || after.starts_with('.') {
+                continue;
+            }
+            match after.strip_prefix("::") {
+                None => taken.push(word),
+                Some(list) if list.starts_with('{') => {
+                    let list = list[1..].split_once('}').map_or(list, |(inside, _)| inside);
+                    taken.extend(list.split(',').map(str::trim).filter(|name| !name.is_empty()));
+                }
+                Some(path) => taken.push(path.split(|c| !part_of_name(c)).next().unwrap_or_default()),
+            }
+        }
+        taken
+    }
+
+    /// `virtax::Client` — это Control API, а с ним говорит только ctrl (ADR-0007): в host можно лишь ошибки.
     #[test]
-    fn host_does_not_take_the_client_of_the_control_api() {
-        let words = ["virtax::client", "virtax::{client", "virtax::*", "virtax as"];
-        let bad = found(&["crates/host/src"], &words, 3);
-        assert!(bad.is_empty(), "host зовёт Control API, а это дело ctrl (ADR-0007): {bad:#?}");
-        let text =
-            "use virtax::Client;\nuse virtax::{Client, Error};\n// virtax::Client\nuse virtax::{Error, Missing};";
-        assert_eq!(lines_with(text, &words).len(), 2);
+    fn host_takes_only_errors_from_virtax() {
+        let foreign = |code: &str| {
+            let names = taken_from_virtax(code).into_iter().filter(|name| !["Error", "Missing"].contains(name));
+            names.map(String::from).collect::<Vec<_>>()
+        };
+        for (file, code) in sources(&["crates/host/src"]) {
+            assert_eq!(foreign(&code), [""; 0], "{file}: host берёт из virtax лишнее");
+        }
+        for text in ["use virtax::{Error, Missing};", "use virtax_cluster_proto::X;", "virtax::Error::from(e)"] {
+            assert_eq!(foreign(text), [""; 0], "{text}");
+        }
+        for (text, name) in [
+            ("use virtax::Client;", "Client"),
+            ("use virtax::{Api, Error};", "Api"),
+            ("use virtax::{\n    Error,\n    Client,\n};", "Client"),
+            ("let c = virtax::Client::new();", "Client"),
+            ("use virtax::*;", ""),
+            ("use virtax::{self as v};", "self as v"),
+            ("use virtax as v;", "virtax"),
+        ] {
+            assert_eq!(foreign(text), [name], "{text}");
+        }
     }
 
     /// Вывод не пускают мимо очереди и не открывают после смерти агента (ADR-0004).
     #[test]
     fn output_never_bypasses_the_queue() {
-        let words = ["bypass", "fail_open"];
-        let bad = found(&["crates/guest", "deploy", "justfile"], &words, 20);
-        assert!(bad.is_empty(), "вывод идёт мимо очереди: {bad:#?}");
+        let open = |code: &str| {
+            let words = |l: &&str| ["bypass", "fail_open"].iter().any(|word| l.to_lowercase().contains(word));
+            code.lines().filter(words).map(String::from).collect::<Vec<_>>()
+        };
+        for (file, code) in sources(&["crates/guest", "deploy", "justfile"]) {
+            assert_eq!(open(&code), [""; 0], "{file}: вывод идёт мимо очереди");
+        }
         let rule = "iptables -A POSTROUTING -j NFQUEUE --queue-num 7 --queue-bypass";
         let text = format!("// {rule}\n  # {rule}\n  {rule}\nflags = NFQA_CFG_F_FAIL_OPEN;");
-        assert_eq!(lines_with(&text, &words).len(), 2);
+        assert_eq!(open(&code(&text)).len(), 2);
     }
 
     #[test]

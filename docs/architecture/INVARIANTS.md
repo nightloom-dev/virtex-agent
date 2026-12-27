@@ -13,5 +13,5 @@
 - **INV-6** Крейт модуля зависит от другого модуля только через crates/contracts; исключение — dev-зависимость `ctrl` и `host` от `fake` (ADR-0015). check: test:crates/arch-tests/src/lib.rs
 - **INV-7** Контракты не зависят от крейтов воркспейса. check: test:crates/arch-tests/src/lib.rs
 - **INV-8** Внешние крейты — только из crates.io, с разрешённой лицензией, без yanked-версий и `*` в версиях. check: deny:deny.toml
-- **INV-9** Крейты virtax — прямая зависимость только `ctrl`, `host` и `fake`, `virtax-control-api` и `virtax::Client` — только `ctrl` и `fake` (ADR-0025). check: test:crates/arch-tests/src/lib.rs
+- **INV-9** Крейты virtax — прямая зависимость только `ctrl`, `host` и `fake`, `virtax-control-api` — только `ctrl` и `fake`; исходники `host` (без тестов) берут из `virtax` только `Error` и `Missing` (ADR-0025). check: test:crates/arch-tests/src/lib.rs
 - **INV-10** В `crates/guest`, `deploy` и `justfile` вне комментариев нет ни обхода очереди (`bypass`), ни `FAIL_OPEN` (ADR-0004, ADR-0025). check: test:crates/arch-tests/src/lib.rs
