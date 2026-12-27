@@ -1083,28 +1083,30 @@ impl Runner {
     /// подтверждена новая базовая или из E_last поднята новая машина. `before` — окно до события.
     fn windows(&mut self, before: Option<Compaction>) {
         let e_last = self.machine.e_last().map(|(epoch, _)| epoch);
+        let base = self.machine.base().unwrap_or_default();
+        let opened = |window: Compaction| {
+            let reason = match window.reason {
+                Reason::Epochs => proto::WindowReason::Epochs,
+                Reason::Idle => proto::WindowReason::Idle,
+            };
+            let base_epoch = if window.kind == Kind::Generation { base } else { 0 };
+            What::WindowOpened(proto::WindowOpened {
+                kind: wire(window.kind).into(),
+                reason: reason.into(),
+                base_epoch,
+            })
+        };
         match (self.machine.compaction(), self.common.journal.opened(&self.unit), e_last) {
-            (Some(window), None, _) => {
-                let reason = match window.reason {
-                    Reason::Epochs => proto::WindowReason::Epochs,
-                    Reason::Idle => proto::WindowReason::Idle,
-                };
-                let base = self.machine.base().filter(|_| window.kind == Kind::Generation);
-                self.tell(What::WindowOpened(proto::WindowOpened {
-                    kind: wire(window.kind).into(),
-                    reason: reason.into(),
-                    base_epoch: base.unwrap_or_default(),
-                }));
-            }
-            // Вид в журнале уже не сменить: `WindowClosed` обязан назвать тот же. Правду говорят `Status` и тревога.
-            (Some(now), Some(_), _) if before.is_some_and(|before| before.kind != now.kind) => {
+            (Some(window), None, _) => self.tell(opened(window)),
+            // Гарантия не вернулась, а стало хуже. Одно окно на оба вида в журнале не показать: потерю в полном прощают, а
+            // откат дальше базовой точки в окне поколения — нет. Поэтому прежнее кончается, и тут же открыто полное.
+            (Some(now), Some(kind), _) if before.is_some_and(|before| before.kind != now.kind) => {
+                self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch: base }));
+                self.tell(opened(now));
+                let generations = self.machine.generations();
+                self.common.journal.update(&self.unit, |unit, _| unit.generation = generations);
                 let text = "the generation window became a full compaction: a failure now loses memory".to_owned();
                 self.alarms.set(Cause::Full, Some(text));
-                self.common.journal.update(&self.unit, |unit, _| {
-                    if let Some(open) = &mut unit.window {
-                        open.kind = wire(now.kind).into();
-                    }
-                });
             }
             (None, Some(kind), Some(base_epoch)) => {
                 self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));

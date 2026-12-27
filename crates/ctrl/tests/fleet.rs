@@ -2530,11 +2530,12 @@ struct Seen {
 }
 
 /// Окна журнала с проверкой порядка: пары одного вида, внутри эпох нет, первая после окна — новая базовая, а после отказа
-/// окно закрыто сразу за `PROMOTED` и той же точкой.
+/// окно закрыто сразу за `PROMOTED` и той же точкой. Окно поколения, ставшее полным, закрыто прежней базовой, и полное
+/// открыто сразу за ним.
 fn windows(log: &[Event]) -> Vec<Seen> {
     let (mut seen, mut open, mut epochs, mut base_due) = (Vec::<Seen>::new(), None, 0, None);
     let (mut promoted, mut at) = (None, 0);
-    for event in log {
+    for (n, event) in log.iter().enumerate() {
         // Новый запуск контроллера ведёт журнал с начала и начинает со своей базовой точки.
         if std::mem::replace(&mut at, event.at) >= event.at {
             base_due = None;
@@ -2558,8 +2559,15 @@ fn windows(log: &[Event]) -> Vec<Seen> {
                 let (opened, opened_us) = open.take().expect("закрыто неоткрытое окно");
                 assert_eq!(closed.kind, opened.kind, "{event:?}");
                 let raised = promoted == Some(closed.base_epoch);
-                assert!(raised || closed.base_epoch > opened.base_epoch, "{closed:?}");
-                base_due = (!raised).then_some(closed.base_epoch);
+                let next = log.get(n + 1).and_then(|next| next.what.clone()).and_then(self::opened);
+                let worse = opened.kind() == WindowKind::Generation
+                    && next.is_some_and(|next| next.kind() == WindowKind::Full && next.reason == opened.reason);
+                if worse {
+                    assert_eq!(closed.base_epoch, opened.base_epoch, "{closed:?}");
+                } else {
+                    assert!(raised || closed.base_epoch > opened.base_epoch, "{closed:?}");
+                }
+                base_due = (!raised && !worse).then_some(closed.base_epoch);
                 let (kind, reason, closed_us) = (opened.kind(), opened.reason(), event.time_us);
                 seen.push(Seen { kind, reason, opened_us, closed_us, epochs, raised });
                 epochs = 0;
@@ -3264,7 +3272,7 @@ async fn alarm_about_the_pool_follows_the_machine_to_its_worker() {
 }
 
 #[tokio::test]
-async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name() {
+async fn second_overdue_point_ends_the_window_and_opens_a_full_one() {
     let soon = machine::Settings {
         idle: Duration::MAX,
         merge: Duration::from_millis(30),
@@ -3278,6 +3286,9 @@ async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name
     rig.told(alarm).await;
     *rig.cloud.waiting.lock().unwrap() = Some(LAYERS.into());
     assert_eq!(rig.told(opened).await.kind(), WindowKind::Generation);
+    // Журнал не молчит: по нему bench и AC-7 узнают машину, потерянную в полном окне.
+    let full = tokio::time::timeout(WITHIN, rig.told(opened)).await.expect("открыто полное окно");
+    assert_eq!((full.kind(), full.reason(), full.base_epoch), (WindowKind::Full, WindowReason::Epochs, 0));
     while !rig.told(alarm).await.text.contains("became a full compaction") {}
     assert_eq!(overdue(&rig.past), 2);
     let unit = rig.becomes(|unit| unit.epoch == 0).await;
@@ -3289,10 +3300,11 @@ async fn second_overdue_point_makes_the_window_full_but_it_closes_under_its_name
     rig.fake.start_pool();
     rig.released(&machine).await;
     assert_eq!(rig.fake.sent(&machine), ["p"]);
-    let seen = windows(&rig.past);
-    assert_eq!((seen.len(), seen[0].kind), (1, WindowKind::Generation));
+    let seen: Vec<_> = windows(&rig.past).iter().map(|window| window.kind).collect();
+    assert_eq!(seen, [WindowKind::Generation, WindowKind::Full]);
     let unit = rig.unit();
     assert_eq!((unit.state(), unit.generation, unit.alarm.as_str()), (State::Protected, 0, ""));
+    assert_eq!(closed_windows(&unit), 2);
 }
 
 #[tokio::test]

@@ -130,7 +130,8 @@ def windows(log):
     """Окна без гарантии, у каждого есть конец, и обычных эпох внутри нет: в окне вывод не выпускают (ADR-0005).
 
     Закрыть окно вправе базовая точка, готовая внутри него, точка, из которой после открытия подняли машину, или конец
-    защиты: из такого окна машина уходит в UNSPECIFIED.
+    защиты: из такого окна машина уходит в UNSPECIFIED. Окно поколения, ставшее полным, кончается прежней базовой точкой,
+    и следующее же событие открывает полное.
     WindowClosed пишется при подтверждении базовой точки, а EpochDone — после выпуска, поэтому место EpochDone в журнале
     неважно; при отказе между ними его не будет вовсе, но тогда из этой точки и поднимут машину.
     """
@@ -150,7 +151,11 @@ def windows(log):
                 raise Broken(f"открыто окно {kind}, а закрыто {c['kind']}, событие {e['at']}")
             fresh = [b for b, ready in bases if opened <= ready <= closed] + [b for b, at in raised if at > opened]
             after = next((s["to"] for later in log[n + 1 :] if (s := later.get("state"))), None)
-            if c["base_epoch"] not in fresh and after != "UNSPECIFIED":
+            following = [later.get("window_opened") for later in log[n + 1 : n + 2]]
+            full = kind == "GENERATION" and any(o and o["kind"] == "FULL" for o in following)
+            if full:
+                fresh = [begin["window_opened"]["base_epoch"]]
+            if c["base_epoch"] not in fresh and (full or after != "UNSPECIFIED"):
                 raise Broken(f"окно закрыто, а новой базовой точки в нём не было, событие {e['at']}")
             out.append(Window(kind, opened, closed))
             begin = None
