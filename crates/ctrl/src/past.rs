@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use contracts::lazarus::WindowKind;
-use virtax::{DiskId, Machine, Point, PointState, PublicPort, Target};
+use virtax::{Disk, DiskId, Machine, Point, PointState, PublicPort, Target};
 
 use crate::cloud::{self, BOOT_ID, Everything, FAILED, Mark, STANDBY, WORKER};
-use crate::failover::{Decision, End, FROM, UNIT};
+use crate::failover::{Decision, End, FROM, UNIT, detached};
 use crate::machine::{Left, PointId};
 
 /// Машина, которой больше нет, и диски, оставшиеся от неё.
@@ -37,8 +37,10 @@ pub(crate) struct Past {
 /// Failover, который не довели.
 pub(crate) struct Midway {
     pub(crate) decision: Decision,
-    /// Старой машины уже нет.
+    /// Старой машины уже нет, или она отделена.
     pub(crate) fenced: bool,
+    /// `disks` держит отделённая машина: с ней они и уйдут.
+    pub(crate) detached: bool,
     /// Сколько новых машин подряд потеряно до этого решения.
     pub(crate) lost: u32,
     /// Диски старой машины по именам блоков и порты с целями, какими они были до переводов.
@@ -56,13 +58,14 @@ pub(crate) fn read(all: &Everything) -> (Vec<Past>, Vec<Gone>) {
     let latest: BTreeMap<_, _> = seen.decisions.iter().map(|(point, d)| (d.unit.as_str(), (*point, d))).collect();
 
     let mut units: Vec<Past> = latest.values().filter_map(|(point, decision)| seen.midway(point, decision)).collect();
-    for machine in all.machines.iter().filter(|m| cloud::unprotected(Some(m)).is_none() && is_marked(m)) {
+    let current = |m: &&Machine| cloud::unprotected(Some(m)).is_none() && is_marked(m) && !detached(&m.labels);
+    for machine in all.machines.iter().filter(current) {
         if !units.iter().any(|past| past.unit == unit(machine)) {
             units.push(seen.whole(machine));
         }
     }
 
-    // Точки с нашими метками, чью машину человек удалил или снял с защиты (ADR-0021).
+    // Точки с нашими метками, чью машину человек удалил или снял с защиты (ADR-0021), а мы отделили.
     let kept: HashSet<_> = units.iter().flat_map(|p| p.old.iter().map(|(id, _)| id).chain([&p.machine])).collect();
     let mut ended = Vec::new();
     for (unit, (_, decision)) in latest {
@@ -72,7 +75,8 @@ pub(crate) fn read(all: &Everything) -> (Vec<Past>, Vec<Gone>) {
     }
     for (point, _) in &seen.marked {
         let of = point.of.to_string();
-        let ours = seen.machine(&of).is_none_or(|machine| cloud::unprotected(Some(machine)).is_some());
+        let done = |machine: &Machine| cloud::unprotected(Some(machine)).is_some() || detached(&machine.labels);
+        let ours = seen.machine(&of).is_none_or(done);
         if ours && !kept.contains(&of) {
             join(&mut ended, [(of, Vec::new())]);
         }
@@ -128,7 +132,10 @@ impl Seen<'_> {
         }
         let (of, mark) = (point.of.to_string(), Mark::read(&point.labels)?);
         let is_old = |m: &&Machine| {
-            m.id == point.of || is_marked(m) && unit(m) == decision.unit && cloud::term(&m.labels) < term
+            // Отделённая прошлыми поколениями — не та, что меняют сейчас.
+            let earlier = detached(&m.labels) && cloud::term(&m.labels) + 1 < term;
+            let ours = m.id == point.of || is_marked(m) && unit(m) == decision.unit && cloud::term(&m.labels) < term;
+            ours && !earlier
         };
         let old = self.all.machines.iter().find(is_old);
         let (labels, shape) = old.map_or((&point.labels, &point.shape), |old| (&old.labels, &old.shape));
@@ -158,7 +165,8 @@ impl Seen<'_> {
             failed: None,
             midway: Some(Midway {
                 decision: decision.clone(),
-                fenced: old.is_none(),
+                fenced: old.is_none_or(|old| detached(&old.labels)),
+                detached: old.or_else(|| self.machine(point.of.as_ref())).is_some_and(|old| detached(&old.labels)),
                 lost: u32::try_from(term.saturating_sub(mark.term + 1)).unwrap_or(u32::MAX),
                 disks: shape.blocks().map(|block| (block.name.clone(), block.disk.clone())).collect(),
                 ports: ports.collect(),
@@ -204,23 +212,26 @@ impl Seen<'_> {
         Past { unit, machine: id, name, worker, standby, term, points, boot_id, window, old, midway: None, failed }
     }
 
-    /// Удалённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий. Диски поколения
-    /// `term` — нынешней машины.
+    /// Удалённые и отделённые машины защиты от старых к новым с их дисками: их называют точки с решениями и метки копий.
+    /// Диски поколения `term` — нынешней машины. Диск машины, которая ещё есть, не удалить, и точки ждали бы её: отделённая
+    /// уйдёт вместе со своими, а диски той, что меняют сейчас, помнит [`Midway`].
     fn old(&self, unit: &str, term: u64) -> Vec<Gone> {
         let mut old = Vec::new();
+        let blocks = self.all.machines.iter().flat_map(|machine| machine.shape.blocks());
+        let held: HashSet<_> = blocks.map(|block| &block.disk).collect();
         for (point, _) in self.decisions.iter().filter(|(_, decision)| decision.unit == unit) {
-            let copies =
-                self.all.disks.iter().filter(|disk| {
-                    !disk.frozen && raised_from(&disk.labels, point) && cloud::term(&disk.labels) != term
-                });
+            let past = |disk: &&Disk| raised_from(&disk.labels, point) && cloud::term(&disk.labels) != term;
+            let copies = self.all.disks.iter().filter(past).map(|disk| disk.id.clone());
             // Замороженные уходят со своей точкой.
-            let left = |disk: &DiskId| self.all.disks.iter().any(|known| known.id == *disk && !known.frozen);
-            let own = point.shape.blocks().map(|block| block.disk.clone()).filter(left);
+            let left = |disk: &DiskId| {
+                !held.contains(disk) && self.all.disks.iter().any(|known| known.id == *disk && !known.frozen)
+            };
+            let own = point.shape.blocks().map(|block| block.disk.clone());
             let lost = self.marked.iter().filter(|(p, _)| raised_from(&p.labels, point));
-            join(&mut old, [(point.of.to_string(), own.chain(copies.map(|disk| disk.id.clone())).collect())]);
+            join(&mut old, [(point.of.to_string(), own.chain(copies).filter(left).collect())]);
             join(&mut old, lost.map(|(p, _)| (p.of.to_string(), Vec::new())));
         }
-        old.retain(|(id, _)| self.machine(id).is_none());
+        old.retain(|(id, _)| self.machine(id).is_none_or(|machine| detached(&machine.labels)));
         old
     }
 }
@@ -238,7 +249,7 @@ fn is_marked(machine: &Machine) -> bool {
 }
 
 /// Id защиты: свой у первой машины, меткой у поднятых.
-fn unit(machine: &Machine) -> String {
+pub(crate) fn unit(machine: &Machine) -> String {
     machine.labels.get(UNIT).cloned().unwrap_or_else(|| machine.id.to_string())
 }
 

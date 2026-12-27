@@ -1,14 +1,15 @@
 //! Все защищаемые машины и разводка событий: что пришло от хостов и кластера, отдаётся исполнителю своей машины.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use contracts::lazarus::Worker;
+use contracts::lazarus::{self as proto, State, Worker};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tonic::Status;
+use virtax::Machine;
 
 use crate::access::Workers;
 use crate::cloud::{Cloud, CloudEvent, Failure, Node, Pool};
@@ -16,7 +17,7 @@ use crate::journal::Journal;
 use crate::link::{Link, LinkEvent};
 use crate::machine;
 use crate::past::{self, Past};
-use crate::unit::{self, Input, Reply};
+use crate::unit::{self, Input, Reply, within};
 
 /// Сроки исполнителя. Значения по умолчанию — догадки, не замеры.
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +37,11 @@ pub struct Settings {
     pub door: Duration,
     /// Сколько вызовы агента не проходят подряд до тревоги (A-46).
     pub agent_silent: Duration,
+    /// Сколько хост живого воркера подряд отвечает, что машины на нём нет, пока она не потеряна (ADR-0022).
+    pub agent_gone: Duration,
+    /// Сколько после `Stop` старую машину не удалить, пока у неё не снимут карты. Раз в столько же её потом пробуют
+    /// удалить снова (ADR-0022).
+    pub remove_within: Duration,
     /// Как часто читать место в пуле.
     pub pool_every: Duration,
     /// Тревога, когда воркеру машины доступно меньше такой доли пула сверх запаса: 8 — восьмой (A-37).
@@ -55,6 +61,8 @@ impl Default for Settings {
             poll: Duration::from_millis(100),
             door: Duration::from_secs(2),
             agent_silent: Duration::from_secs(10),
+            agent_gone: Duration::from_secs(10),
+            remove_within: Duration::from_secs(5),
             pool_every: Duration::from_secs(10),
             pool_low: 8,
             pool_enough: 4,
@@ -74,6 +82,8 @@ pub(crate) struct Common {
     silent: Mutex<HashSet<String>>,
     /// Место в пуле, как его прочитали в последний раз; пока не прочли — пустой.
     pub(crate) pool: Mutex<Pool>,
+    /// Отделили ещё одну старую машину.
+    pub(crate) detached: Notify,
 }
 
 impl Common {
@@ -140,8 +150,8 @@ impl Fleet {
         table: String,
         settings: Settings,
     ) -> Self {
-        let (journal, nodes, silent, pool) = Default::default();
-        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent, pool });
+        let (journal, nodes, silent, pool, detached) = Default::default();
+        let common = Arc::new(Common { cloud, link, settings, journal, nodes, silent, pool, detached });
         let units = Units::default();
         let stale = Arc::new(Notify::new());
         let mut routing = JoinSet::new();
@@ -219,7 +229,7 @@ fn begin(
 async fn restore(common: Arc<Common>, units: Units, early: Early) {
     let began = Instant::now();
     let all = loop {
-        match unit::within(common.settings.cloud_timeout, common.cloud.everything()).await {
+        match within(common.settings.cloud_timeout, common.cloud.everything()).await {
             Ok(all) => break all,
             Err(why) => tracing::warn!(?why, "защиты прошлого запуска не прочитаны"),
         }
@@ -243,7 +253,55 @@ async fn restore(common: Arc<Common>, units: Units, early: Early) {
     for (machine, standby, reply) in lock(&early).take().into_iter().flatten() {
         protect(&common, &units, &machine, standby, reply);
     }
-    unit::discard(&common, &ended).await;
+    // Не раньше: диски отделённой машины нужны failover, который прошлый запуск не довёл.
+    tokio::join!(unit::discard(&common, &ended), bury(&common, &units));
+}
+
+/// Удаляет отделённые машины вместе с дисками, как только virtax даст, и говорит защитам, какие ещё остались (ADR-0022).
+/// Не кончается.
+async fn bury(common: &Common, units: &Units) {
+    // Прочитанное помнится: у машины, удалённой только что, могли остаться диски.
+    let mut left: BTreeMap<String, Machine> = BTreeMap::new();
+    loop {
+        let read = within(common.settings.cloud_timeout, common.cloud.failover().detached()).await;
+        let unread = read.is_err();
+        match read {
+            Ok(read) => left.extend(read.into_iter().map(|machine| (machine.id.to_string(), machine))),
+            Err(why) => tracing::warn!(?why, "отделённые машины не прочитаны"),
+        }
+        for (id, machine) in std::mem::take(&mut left) {
+            let buried = remove_detached(common, &machine).await;
+            if let Err(why) = &buried {
+                tracing::warn!(id, ?why, "отделённая машина не удалена");
+            }
+            if buried != Ok(true) {
+                left.insert(id, machine);
+            }
+        }
+        for (unit, to) in lock(units).iter() {
+            let own = left.iter().filter(|(_, machine)| past::unit(machine) == *unit);
+            let _ = to.inbox.send(Input::Detached(own.map(|(id, _)| id.clone()).collect()));
+        }
+        tokio::select! {
+            () = common.detached.notified() => {}
+            () = tokio::time::sleep(common.settings.remove_within), if unread || !left.is_empty() => {}
+        }
+    }
+}
+
+/// `false` — ещё рано.
+async fn remove_detached(common: &Common, machine: &Machine) -> Result<bool, Failure> {
+    let (cloud, limit) = (common.cloud.failover(), common.settings.cloud_timeout);
+    // Имена и метки копиям failover берёт у дисков старой машины, пока новая базовая точка не подтверждена.
+    let unit = common.journal.unit(&past::unit(machine));
+    let needed = |unit: proto::Unit| matches!(unit.state(), State::Arming | State::Fencing | State::Restoring);
+    if unit.is_some_and(needed) || !within(limit, cloud.remove(machine.id.as_ref())).await? {
+        return Ok(false);
+    }
+    for block in machine.shape.blocks() {
+        within(limit, cloud.remove_disk(block.disk.as_ref())).await?;
+    }
+    Ok(true)
 }
 
 /// Всем машинам этого воркера.
@@ -350,7 +408,7 @@ async fn follow_nodes(common: Arc<Common>, units: Units, stale: Arc<Notify>, tab
 /// Читает место в пуле. Не прочитали — в силе прошлый ответ: ни поднять тревогу, ни снять её не из-за чего.
 async fn follow_pool(common: Arc<Common>, units: Units) {
     loop {
-        match unit::within(common.settings.cloud_timeout, common.cloud.pool()).await {
+        match within(common.settings.cloud_timeout, common.cloud.pool()).await {
             Ok(pool) => {
                 *lock(&common.pool) = pool;
                 tell_all(&units, &Input::Pool);

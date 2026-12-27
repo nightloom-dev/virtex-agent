@@ -221,7 +221,7 @@ impl Virtax {
     }
 
     /// Правит метки машины; `false` — машины нет.
-    async fn relabel(
+    pub(crate) async fn relabel(
         &self,
         machine: &str,
         change: impl FnOnce(&Machine, &mut BTreeMap<String, String>) + Send,
