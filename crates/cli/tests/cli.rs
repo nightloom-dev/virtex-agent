@@ -27,10 +27,10 @@ const TOKEN: &str = "operator-secret-0123";
 
 #[derive(Default)]
 struct Script {
-    /// `Protect` зовёт это и не отвечает: соединение рвут, пока вызов висит.
+    /// `Protect` и `Status`, которые остаются без ответа: по счёту с нуля.
+    mute: std::ops::Range<usize>,
+    /// Соединение рвут, пока такой вызов висит.
     cut: Option<Arc<Notify>>,
-    /// `Status` не отвечает вовсе.
-    mute: bool,
     /// Отказ на `Protect`; без него — успех.
     refuse: Option<&'static str>,
     /// Ответы `Status` по порядку; последний повторяется.
@@ -40,6 +40,20 @@ struct Script {
 }
 
 struct Fake(Arc<Script>);
+
+impl Fake {
+    async fn asked(&self, call: String) {
+        let number = {
+            let mut asked = self.0.asked.lock().unwrap();
+            asked.push(call);
+            asked.len() - 1
+        };
+        if self.0.mute.contains(&number) {
+            self.0.cut.iter().for_each(|cut| cut.notify_one());
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 fn check<T>(request: &Request<T>) -> Result<(), Status> {
     let given = request.metadata().get("authorization").and_then(|v| v.to_str().ok());
@@ -56,11 +70,7 @@ impl Operator for Fake {
     async fn protect(&self, request: Request<ProtectRequest>) -> Result<Response<ProtectAnswer>, Status> {
         check(&request)?;
         let ProtectRequest { machine, standby } = request.into_inner();
-        self.0.asked.lock().unwrap().push(format!("protect {machine} {standby}"));
-        if let Some(cut) = &self.0.cut {
-            cut.notify_one();
-            std::future::pending::<()>().await;
-        }
+        self.asked(format!("protect {machine} {standby}")).await;
         match self.0.refuse {
             Some(why) => Err(Status::failed_precondition(why)),
             None => Ok(Response::new(ProtectAnswer { unit: Some(unit(State::Arming)) })),
@@ -69,10 +79,7 @@ impl Operator for Fake {
 
     async fn status(&self, request: Request<UnitsRequest>) -> Result<Response<UnitsAnswer>, Status> {
         check(&request)?;
-        self.0.asked.lock().unwrap().push(format!("status {}", request.get_ref().unit));
-        if self.0.mute {
-            std::future::pending::<()>().await;
-        }
+        self.asked(format!("status {}", request.get_ref().unit)).await;
         let mut statuses = self.0.statuses.lock().unwrap();
         let next = if statuses.len() > 1 { statuses.pop_front() } else { statuses.front().cloned() };
         next.expect("Status в сценарии").map(Response::new)
@@ -249,6 +256,34 @@ async fn protect_gives_up_after_the_timeout() {
 }
 
 #[tokio::test]
+async fn protect_asks_again_after_a_lost_answer_or_connection() {
+    for cut in [None, Some(Arc::new(Notify::new()))] {
+        let script = states(&[State::Arming, State::Protected]);
+        let mut stand = stand(Script { mute: 2..3, cut: cut.clone(), ..script }).await;
+        if let Some(cut) = cut {
+            stand.address = severable(stand.address.clone(), cut).await;
+        }
+        let (ok, _, err) = stand.run(&PROTECT).await;
+        assert!(ok, "{err}");
+        assert_eq!(stand.asked().len(), 4, "{:?}", stand.asked());
+    }
+}
+
+#[tokio::test]
+async fn protect_stops_at_a_refusal_and_names_the_silence_when_the_time_is_up() {
+    let statuses = VecDeque::from([answer(vec![unit(State::Arming)]), Err(Status::unavailable("not ready"))]);
+    let refused = stand(Script { statuses: Mutex::new(statuses), ..Script::default() }).await;
+    let (ok, _, err) = refused.run(&PROTECT).await;
+    assert_eq!((ok, err.as_str()), (false, "lazarus: the controller refused (Unavailable): not ready\n"));
+
+    let silent = stand(Script { mute: 1..usize::MAX, ..Script::default() }).await;
+    let (ok, _, err) = silent.run(&[&PROTECT[..], &["--timeout", "4"]].concat()).await;
+    assert!(!ok);
+    let why = "within 4 s (state: unknown; the controller is unreachable (DeadlineExceeded): no answer to Status)";
+    assert!(err.contains(why), "{err}");
+}
+
+#[tokio::test]
 async fn status_prints_the_reference_table_with_the_open_window() {
     let mut compacting = unit(State::Compacting);
     compacting.window = Some(Window { kind: 1, reason: 1, since_us: 6_800_000 });
@@ -380,16 +415,18 @@ async fn an_unreachable_controller_is_an_error() {
     assert!(!err.contains(TOKEN));
 }
 
-/// Пропускает байты к `to`, пока не позовут `cut`, потом закрывает оба соединения.
+/// Пропускает байты к `to`, пока не позовут `cut`; тогда закрывает оба соединения и ждёт новое.
 async fn severable(to: String, cut: Arc<Notify>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
-        tokio::select! {
-            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-            () = cut.notified() => {}
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(&to).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                () = cut.notified() => {}
+            }
         }
     });
     address
@@ -398,7 +435,7 @@ async fn severable(to: String, cut: Arc<Notify>) -> String {
 #[tokio::test]
 async fn a_broken_connection_is_not_called_a_refusal() {
     let cut = Arc::new(Notify::new());
-    let mut stand = stand(Script { cut: Some(cut.clone()), ..Script::default() }).await;
+    let mut stand = stand(Script { mute: 0..1, cut: Some(cut.clone()), ..Script::default() }).await;
     stand.address = severable(stand.address.clone(), cut).await;
     let (ok, _, err) = stand.run(&PROTECT).await;
     assert!(!ok);
@@ -407,7 +444,7 @@ async fn a_broken_connection_is_not_called_a_refusal() {
 
 #[tokio::test]
 async fn a_controller_that_does_not_answer_is_unreachable() {
-    let stand = stand(Script { mute: true, ..Script::default() }).await;
+    let stand = stand(Script { mute: 0..1, ..Script::default() }).await;
     let (ok, _, err) = stand.run(&["status"]).await;
     assert!(!ok);
     assert_eq!(err, "lazarus: the controller is unreachable (DeadlineExceeded): no answer to Status\n");
