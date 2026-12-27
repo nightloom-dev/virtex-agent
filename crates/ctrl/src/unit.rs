@@ -178,6 +178,8 @@ struct Runner {
     cleaning: HashSet<String>,
     /// Защиту начал прошлый запуск контроллера: у машины его точки, а какие, автомат не знает. До первой уборки.
     resumed: bool,
+    /// Машину защищают заново после `FAILED`: что осталось от брошенной защиты, скажут метки. До первой уборки.
+    again: bool,
     /// Места в пуле этому воркеру было мало, а столько, чтобы снять тревогу, ещё не стало.
     cramped: bool,
     /// На машине может быть метка открытого окна.
@@ -200,8 +202,8 @@ struct Runner {
     parking: Option<bool>,
     /// Почему защиту пора кончить (ADR-0021).
     ended: Option<&'static str>,
-    /// Почему защита кончается в `FAILED` и слова тревоги об этом: их покажут вместе с ним.
-    giving_up: Option<(String, String)>,
+    /// Почему защита кончается в `FAILED` и слова тревоги об этом: их покажут вместе с ним. Слов нет — в силе прежняя.
+    giving_up: Option<(String, Option<String>)>,
 }
 
 pub(crate) async fn run(
@@ -233,7 +235,7 @@ pub(crate) async fn run(
                 let asked = (standby, Some(reply));
                 let next = Runner::new(runner.common, runner.unit, asked, runner.place, runner.inbox);
                 next.changed(proto::State::Unspecified, "protect");
-                Runner { term: runner.term, ..next }
+                Runner { term: runner.term, again: true, ..next }
             }
             (None, Some(why)) => return runner.retire(why).await,
             (None, None) => return,
@@ -337,6 +339,7 @@ impl Runner {
             old: Vec::new(),
             cleaning: HashSet::new(),
             resumed: false,
+            again: false,
             cramped: false,
             marked,
             closing: None,
@@ -389,6 +392,7 @@ impl Runner {
         self.waiting.clear();
         self.agreed.clear();
         self.checking = None;
+        self.spare();
         self.look();
         while self.ended.is_none() {
             tokio::select! {
@@ -406,6 +410,23 @@ impl Runner {
             }
         }
         None
+    }
+
+    /// Попытки вышли: копии дисков всех, кроме последней, только занимают пул. Точки и последняя машина с дисками остаются
+    /// человеку.
+    fn spare(&mut self) {
+        let (common, unit) = (self.common.clone(), self.unit.clone());
+        self.spawn(async move {
+            let limit = common.settings.cloud_timeout;
+            insist(&common, &unit, || async {
+                for disk in past::spent(&within(limit, common.cloud.everything()).await?, &unit) {
+                    within(limit, common.cloud.failover().remove_disk(disk.as_ref())).await?;
+                }
+                Ok(())
+            })
+            .await;
+            Done::Cleaned(Vec::new())
+        });
     }
 
     /// Берёт защиту с того места, где её оставил прошлый запуск (ADR-0007).
@@ -755,7 +776,9 @@ impl Runner {
     fn attempts(&self) {
         let lost = self.machine.lost();
         match &self.giving_up {
-            Some((_, words)) if self.machine.state() == State::Failed => self.alarms.last(words.clone()),
+            Some((_, words)) if self.machine.state() == State::Failed => {
+                words.iter().for_each(|words| self.alarms.last(words.clone()));
+            }
             _ => {
                 let repeated = (lost >= 2).then(|| format!("the new machine is lost again and again: {lost}"));
                 self.alarms.set(Cause::Attempts, repeated);
@@ -787,13 +810,17 @@ impl Runner {
         // вторую уборку той же машины следующие базовые точки не заводят.
         let old: Vec<_> = self.old.iter().filter(|(id, _)| self.cleaning.insert(id.clone())).cloned().collect();
         let base = self.machine.e_last().map(|(epoch, point)| (epoch, point.clone()));
-        let littered = base.filter(|_| std::mem::take(&mut self.resumed));
+        let again = std::mem::take(&mut self.again);
+        let littered = base.filter(|_| std::mem::take(&mut self.resumed) || again);
         if old.is_empty() && littered.is_none() {
             return;
         }
-        let (common, id) = (self.common.clone(), self.id.clone());
+        let (common, id, unit, term) = (self.common.clone(), self.id.clone(), self.unit.clone(), self.term);
         self.spawn(async move {
             discard(&common, &old).await;
+            if again {
+                discard(&common, &leftovers(&common, &unit, term).await).await;
+            }
             if let Some((epoch, base)) = littered {
                 insist(&common, &id, || remove_all(&common, &id, Some(&base), epoch)).await;
             }
@@ -882,7 +909,9 @@ impl Runner {
         }
         self.gather();
         let why = refusal.message();
-        self.giving_up = Some((why.to_owned(), format!("protection did not start: {why}")));
+        // Тревога прежнего `FAILED` говорит, откуда поднимать руками; новый отказ узнает тот, кто звал.
+        let words = (!self.again).then(|| format!("protection did not start: {why}"));
+        self.giving_up = Some((why.to_owned(), words));
         self.apply(Event::Rejected, "");
         self.turn_away(refusal);
     }
@@ -1031,7 +1060,7 @@ impl Runner {
         self.windows(window);
         if self.machine.giving_up() && self.giving_up.is_none() {
             let why = if rebooted { REBOOTED } else { why };
-            self.giving_up = Some((why.to_owned(), self.last_words(why)));
+            self.giving_up = Some((why.to_owned(), Some(self.last_words(why))));
         }
         self.attempts();
         if self.state() != state {
@@ -1375,7 +1404,7 @@ impl Runner {
         let resumed = self.resumed;
         // Попытки кончаются решением на точке, а без неё потеряна сама машина.
         let decided = self.anchor.clone().filter(|_| self.machine.e_last().is_some()).map(|point| (point, self.term));
-        let words = self.giving_up.as_ref().map(|(_, words)| words.clone()).unwrap_or_default();
+        let words = self.giving_up.as_ref().and_then(|(_, words)| words.clone()).unwrap_or_default();
         let opened = self.common.journal.opened(&self.unit);
         let (marked, closing) = (self.marked, self.closing.clone());
         self.spawn(async move {
