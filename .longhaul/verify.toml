@@ -24,9 +24,10 @@ fast = true
 name = "arch"
 run = "cargo test -q -p arch-tests"
 
+# Потоков втрое больше ядер: тесты ctrl и bench ждут настоящих сроков, процессор берут на 5–30 % времени.
 [[step]]
 name = "test"
-run = "cargo test -q --workspace --exclude arch-tests"
+run = "RUST_TEST_THREADS=12 cargo test -q --workspace --exclude arch-tests"
 # --fast: тесты крейтов модуля ветки (имена пакетов — из Cargo.toml путей модуля в MODULES), иначе всё
 fast = "cargo test -q $(for d in $LONGHAUL_PATHS; do sed -n 's/^name *= *\"\\(.*\\)\"/-p \\1/p' \"$d/Cargo.toml\" 2>/dev/null | head -1; done)"
 
