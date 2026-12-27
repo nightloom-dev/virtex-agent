@@ -708,13 +708,13 @@ fn write_at_any_moment_keeps_the_machine_where_it_is() {
     }
 }
 
-/// Срок идёт от метки на машине, а без неё или с меткой больше последней занятой эпохи — от первой эпохи этого запуска.
-/// Копия с диска этой машины не старше его половины, с диска прежней — не позже точки, из которой подняли эту.
+/// Срок идёт от метки на машине, а без неё — от первой эпохи этого запуска. Копия с диска этой машины не старше его
+/// половины, с диска прежней — не позже точки, из которой подняли эту.
 #[test]
 fn term_and_age_are_counted_from_the_point_the_machine_was_raised_from() {
     let own = [(Some(100), 7, 103, Some(109)), (Some(100), 7, 104, None)];
     let former = [(Some(100), 6, 100, Some(109)), (Some(100), 6, 101, None), (Some(98), 6, 98, Some(105))];
-    let unknown = [(None, 6, 50, Some(109)), (Some(120), 6, 50, Some(109))];
+    let unknown = [(None, 6, 50, Some(109))];
     for (e_last, term, epoch, moved) in own.into_iter().chain(former).chain(unknown) {
         let (mut world, mut seen) = World::calm(3, 6, 100);
         world.e_last = e_last;

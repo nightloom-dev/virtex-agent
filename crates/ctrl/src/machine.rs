@@ -582,8 +582,7 @@ impl Machine {
                     return lost;
                 }
                 self.boot_id = Some(boot_id);
-                // Больше последнего занятого — номера с тех пор начали заново.
-                (self.since, self.writes) = (e_last.filter(|epoch| *epoch <= self.taken), writes);
+                (self.since, self.writes) = (e_last, writes);
                 self.older.clear();
                 return self.seal();
             }
