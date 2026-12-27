@@ -3004,6 +3004,51 @@ async fn move_that_does_not_raise_the_machine_ends_on_the_standby() {
     }
 }
 
+/// Опоздавшую машину переезда virtax не отдаёт: ждут её одну, а диск и точки прежней удалены. Новый запуск, пока она цела, —
+/// так же.
+// Поломка: `discard` не спрашивает, чьи диски держат отделённые. Проверено.
+#[tokio::test]
+async fn late_machine_of_a_move_does_not_hold_the_cleanup_of_the_former_one() {
+    for anew in [false, true] {
+        let (cloud_timeout, remove_within) = (Duration::from_secs(2), Duration::from_millis(400));
+        let mut rig = rig(Settings { cloud_timeout, remove_within, ..brisk(moving()) }).await;
+        let (unit, mut hosts, _port) = served(&mut rig).await;
+        let old = rig.record(&unit).await;
+        *rig.cloud.unraised.lock().unwrap() = Some(Unraised::Late);
+        let mut packets = Vec::new();
+        rig.serve(&hosts, 7, &mut packets).await;
+        rig.step(2, Step::Disks).await;
+        rig.fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
+        if anew {
+            rig.cloud.kill.arm(Some(("detach".to_owned(), 1)));
+            tokio::time::timeout(WITHIN, async {
+                while !rig.cloud.kill.dead.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("контроллер убит");
+            hosts = relieve(&mut rig, hosts).await.map(Some);
+        }
+        rig.step(3, Step::Promoted).await;
+        rig.state(&unit, State::Protected).await;
+        rig.serve(&hosts, 9, &mut packets).await;
+        let [late] = &rig.cloud.real.detached().await.expect("отделённые")[..] else {
+            panic!("опоздавшей нет")
+        };
+        assert_eq!(rig.record(late.id.as_ref()).await.labels["lazarus.term"], "2");
+        rig.gone(&old).await;
+        let now = rig.unit();
+        let written = rig.fake.written(&now.machine);
+        assert!(packets.iter().all(|packet| written.contains(packet)) && !rig.fake.wrong_disk(&now.machine));
+        assert!(now.alarm.contains(late.id.as_ref()), "{now:?}");
+
+        // Отдадут — уйдёт и она со своим диском.
+        hosts[0] = None;
+        rig.buried(0, late).await;
+    }
+}
+
 /// Ответ `Create` пропал, а машина здорова: переезд кончается на ней, второй паузы ради резервного воркера нет.
 #[tokio::test]
 async fn move_whose_create_was_not_answered_ends_with_that_machine() {
