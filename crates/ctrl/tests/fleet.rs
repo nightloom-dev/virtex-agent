@@ -5410,6 +5410,8 @@ async fn new_run_after_a_full_window_numbers_epochs_above_the_released_ones() {
             rig.erase(&machine).await;
             rig.labels_back(&machine).await;
         }
+        // Живой контроллер успел бы запечатать эпоху и у нового агента, и номер помнила бы не только метка.
+        rig.cloud.kill.dead.store(true, Ordering::SeqCst);
         rig.agent_restarts(&machine).await;
         *rig.cloud.hangs.lock().unwrap() = None;
         let hosts = relieve(&mut rig, hosts).await;
