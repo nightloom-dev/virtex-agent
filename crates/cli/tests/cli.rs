@@ -195,7 +195,7 @@ async fn protect_waits_until_the_unit_is_protected() {
 #[tokio::test]
 async fn protect_prints_why_it_was_refused_or_failed() {
     let refused = stand(Script { refuse: Some("the machine is not oci"), ..states(&[State::Arming]) }).await;
-    let (ok, out, err) = refused.run(&PROTECT).await;
+    let (ok, out, err) = refused.run(&[&PROTECT[..], &["--timeout", "10"]].concat()).await;
     assert!(!ok && out.is_empty());
     assert_eq!(err, "lazarus: the controller refused (FailedPrecondition): the machine is not oci\n");
 
