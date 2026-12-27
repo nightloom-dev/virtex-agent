@@ -251,7 +251,7 @@ try целый 0 EXP3_RUNS=3 <<EOF &
 из точки на worker-0 ответила
 в том же соединении, на следующий INCR — тоже.
 Release прежней эпохи отклонён: error: эпоха запечатана другим запуском агента
-итог: успех
+result: success
 EOF
 try один-сервер 0 LAZARUS_LAYOUT=single STUB_NODES=single STUB_DO=allocate:late STUB_LOST="port route" <<EOF &
 из точки на worker-0 ответила
@@ -297,67 +297,67 @@ try смерть-не-дошёл 0 STUB_DO=kill:cut EXP3_REPLY_S=3 \
     <<<"- $death**нет** — прогон 1: выпущенный ответ не дошёл до клиента за 3 с" &
 # Сломалось вокруг удержания: вывода нет, скрипт говорит, на чём встал.
 try порт-закрыт 1 STUB_DO=allocate:cut <<EOF &
-ошибка: клиент не подключился за 10 с: публичный порт пускает только LAZARUS_CLIENTS
+error: клиент не подключился за 10 с: публичный порт пускает только LAZARUS_CLIENTS
 - $held$no_proof 0 из 3
 EOF
 try запрос-пропал 1 STUB_DO=incr:lost <<EOF &
-ошибка: timed out waiting for: INCR в Redis
+error: timed out waiting for: INCR в Redis
 - $held$no_proof 0 из 3
 EOF
 try обрыв-соединения 1 STUB_DO=point:rst <<EOF &
-ошибка: соединение клиента закрылось; кто прислал RST, видно только на ingress
+error: соединение клиента закрылось; кто прислал RST, видно только на ingress
 - $held$no_proof 0 из 3
 EOF
 try перезагрузка 1 STUB_DO=point:reboot <<EOF &
-ошибка: машина из точки загрузилась заново: boot_id другой
+error: машина из точки загрузилась заново: boot_id другой
 - $held$no_proof 0 из 3
 EOF
 try воркер-пропал 1 STUB_DO=point:gone <<EOF &
-ошибка: машина из точки не отвечает: error: the machine's worker does not answer
+error: машина из точки не отвечает: error: the machine's worker does not answer
 - $held$no_proof 0 из 3
 EOF
 try воркер-пропал-на-promote 1 STUB_DO=promote:gone EXP3_REPLY_S=3 <<EOF &
-ошибка: машина не отвечает: error: the machine's worker does not answer
+error: машина не отвечает: error: the machine's worker does not answer
 - $held$no_proof 0 из 3
 EOF
 try promote-без-связи 1 STUB_DO=promote:offline <<EOF &
-ошибка: Promote: error: no control node is leading right now
+error: Promote: error: no control node is leading right now
 - $held$no_proof 0 из 3
 EOF
 try promote-завис 1 STUB_DO=promote:hang GUEST_LIMIT=6 <<EOF &
-ошибка: Promote: агент не ответил за 6 с
+error: Promote: агент не ответил за 6 с
 - $held$no_proof 0 из 3
 EOF
 try promote-замершей 1 STUB_DO=promote:paused <<EOF &
-ошибка: Promote: error: the machine cannot do this in the phase it is in
+error: Promote: error: the machine cannot do this in the phase it is in
 - $held$no_proof 0 из 3
 EOF
 try release-без-связи 1 STUB_DO=release:offline <<EOF &
-ошибка: Release: error: no control node is leading right now
+error: Release: error: no control node is leading right now
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
 try точка-не-готова 1 STUB_STUCK_AT=1 <<EOF &
-ошибка: Capture кончился как not-ready. не готова за 2 с: its capture as point pnt_
+error: Capture кончился как not-ready. не готова за 2 с: its capture as point pnt_
 $why
 - $held$no_proof 0 из 3
 EOF
 try пустая-очередь 1 STUB_DO=seal:empty <<EOF &
-ошибка: Seal перед снимком: в очереди пусто или агент не ответил
+error: Seal перед снимком: в очереди пусто или агент не ответил
 - $held$no_proof 0 из 3
 EOF
 try нечего-терять 1 STUB_DO=last-seal:empty <<EOF &
-ошибка: перед смертью агента в очереди пусто
+error: перед смертью агента в очереди пусто
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
 try агент-не-убит 1 STUB_DO=kill:miss <<EOF &
-ошибка: агент не убит
+error: агент не убит
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
 try агент-не-вернулся 1 STUB_DO=kill:vanish <<EOF &
-ошибка: timed out waiting for: агент после SIGKILL
+error: timed out waiting for: агент после SIGKILL
 - $held$no_proof 1 из 3
 - $death$no_proof 0 из 3
 EOF
@@ -370,8 +370,8 @@ try пул-мал-у-второго 1 STUB_POOL=68719476736 STUB_RESERVE=0 \
 # Ctrl-C, когда порт уже на стоянке: убрано всё, и стоянка тоже.
 try прерван 130 STUB_INT="port route" <<EOF &
 - $held$no_proof 0 из 3
-убрано всё с меткой
-итог: ПРОВАЛ, код 130
+removed everything labelled
+result: FAILED, code 130
 EOF
 
 bad=0

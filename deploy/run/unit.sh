@@ -11,7 +11,7 @@ PATH=$PATH:$ROOT/target/release # lazarus и lazarus-bench: cargo build --releas
 declare -A LOAD=()     # живые нагрузки: pid → имя
 FULL_LOSS_COUNTS=''    # задаёт bench.sh: машина, потерянная отказом в полном окне, — не провал (SPEC §4.4)
 LOST=''                # failover: машина потеряна именно так
-FAILED_NEXT=''         # задают demo и chaos: что делать человеку после FAILED; тогда текст тревоги — по-английски
+FAILED_NEXT=''         # задают demo и chaos: что делать человеку после FAILED, и тогда называем ещё и полное окно
 
 # machine_up [ФЛАГИ vx machine create…] — машина с агентом в своей сети (agent_create). Задаёт MACHINE, ADDRESS, NODE
 # (узел ssh её воркера) и TARGET (куда подключаться клиенту Redis).
@@ -215,7 +215,7 @@ failover() {
 # not_failed — из FAILED машина сама не выйдет: ждать дальше нечего.
 not_failed() {
     ! unit_is '.state == "FAILED"' || {
-        [[ -n $FAILED_NEXT ]] || die "защита FAILED: $(unit .alarm)"
+        [[ -n $FAILED_NEXT ]] || die "protection FAILED: $(unit .alarm)"
         local what='protection FAILED'
         ! unit_is '.window.kind == "FULL"' || what='the machine was lost in a full compaction window'
         printf '%s: %s\n%s\n' "$what" "$(unit .alarm)" "$FAILED_NEXT" >&2

@@ -223,7 +223,7 @@ moment() {
 waited() {
     [[ -e $state/worker1/back && $(tail -n 1 <<<"$out") -ge $(<"$state/worker1/back") ]] ||
         fail "узел сочли вернувшимся рано"
-    [[ $out == *"worker1 вернулся за "*" с"* ]] || fail "не сказано, сколько ждали"
+    [[ $out == *"worker1 came back after "*" s"* ]] || fail "не сказано, сколько ждали"
 }
 
 # Пустой список, опечатка в нём, узел не из него: на узел никто не ходил.
@@ -285,10 +285,10 @@ done
 
 # Прогон прерван сразу после обрыва: уборка дожидается сети и только потом берётся за машины.
 run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=20
-[[ $code == 143 && $report == *"worker1 вернулся за "*"убрано всё с меткой"* ]] || fail "прерванный прогон"
+[[ $code == 143 && $report == *"worker1 came back after "*"removed everything labelled"* ]] || fail "прерванный прогон"
 [[ -e $state/worker1/back && ! -e $state/early ]] || fail "уборка машин не дождалась сети"
 run 'fault_cut worker1 4; kill -TERM $$' FAULT_BACK_S=1
-[[ $report == *"worker1 did not come back in 1 s"*"cleanup faults_cleanup failed"*"убрано всё с меткой"* ]] ||
+[[ $report == *"worker1 did not come back in 1 s"*"cleanup faults_cleanup failed"*"removed everything labelled"* ]] ||
     fail "невернувшийся узел остановил уборку"
 
 run 'fault_host worker1; now_us'
@@ -312,7 +312,7 @@ done
 # «Не знаю» — это не «нет»: ни строки в stdout и ни строки в файле результата.
 for broken in down pgrep-broken; do
     run "touch \"\$STUB/worker1/$broken\"; if got=\$(vmm_at worker1 $ours); then echo принят; fi; echo \"[\$got]\""
-    [[ $code == 0 && $out == '[]' && $report != *ошибка* ]] || fail "vmm_at при $broken"
+    [[ $code == 0 && $out == '[]' && $report != *error:* ]] || fail "vmm_at при $broken"
 done
 
 # Пул: строка одна, на оба узла; возврат заведён раньше закрытия; открыт через СЕКУНД от начала вызова, и долгая
@@ -350,14 +350,14 @@ NOPOOL=worker2 run 'fault_pool 3' LAZARUS_FAULT_NODES='worker1 worker2'
 IDLE=worker2 run 'fault_pool 3' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
 [[ $code == 1 && -z $out && $(<"$state/err") == *"worker2: в сторону пула никто не стучался"* ]] ||
     fail "пустой счётчик принят"
-[[ -e $state/worker2/opened && ! -e $state/early && $report == *"убрано всё с меткой"* ]] ||
+[[ -e $state/worker2/opened && ! -e $state/early && $report == *"removed everything labelled"* ]] ||
     fail "пустой счётчик: уборка не дождалась пула"
 # Прогон прерван с закрытым пулом: после отказа и посреди него.
 for probe in 'fault_pool 4; kill -TERM $$' '(sleep 2; kill -TERM $$) & fault_pool 4'; do
     idle='' # посреди отказа: счётчик пуст, пока не прервут
     [[ $probe == fault_pool* ]] || idle=worker2
     IDLE=$idle run "$probe" LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
-    [[ $code == 143 && $report == *"убрано всё с меткой"* ]] || fail "прерванный прогон с закрытым пулом"
+    [[ $code == 143 && $report == *"removed everything labelled"* ]] || fail "прерванный прогон с закрытым пулом"
     [[ -e $state/worker1/opened && -e $state/worker2/opened && ! -e $state/early ]] ||
         fail "уборка машин не дождалась пула"
 done
@@ -371,12 +371,12 @@ for node in worker1 worker2; do
     [[ -e $state/$node/opened && ! -e $state/$node/shut ]] || fail "$node: таймер сработал раньше закрытия, пул закрыт"
 done
 run 'fault_pool 4; kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=1
-[[ $report == *"пул всё ещё закрыт"*"cleanup faults_cleanup failed"*"убрано всё с меткой"* ]] ||
+[[ $report == *"пул всё ещё закрыт"*"cleanup faults_cleanup failed"*"removed everything labelled"* ]] ||
     fail "неоткрытый пул остановил уборку"
 
 # Узел молчит, когда пул уже пора открыть: молчание — не «открыт».
 run 'fault_pool 4; touch "$STUB/worker1/down"; (sleep 6; rm "$STUB/worker1/down") & kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=20
-[[ $code == 143 && $report == *"убрано всё с меткой"* && ! -e $state/early ]] || fail "уборка не дождалась молчащего узла"
+[[ $code == 143 && $report == *"removed everything labelled"* && ! -e $state/early ]] || fail "уборка не дождалась молчащего узла"
 # Список таблиц не читается: это тоже не «открыт».
 run 'fault_pool 4; touch "$STUB/worker1/nft-broken"; kill -TERM $$' LAZARUS_FAULT_NODES='worker1 worker2' FAULT_BACK_S=6
 [[ $report == *"worker1: пул всё ещё закрыт"* ]] || fail "сбой nft list tables принят за открытый пул"

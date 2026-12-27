@@ -158,7 +158,7 @@ node_back() {
         sleep 1
     done
     rm "$OWNED/fault-$1"
-    echo "$1 вернулся за $((SECONDS - start)) с"
+    echo "$1 came back after $((SECONDS - start)) s"
 }
 
 # Одного alive мало: кластер считает узел живым ещё dead_after после отказа. Зовётся в условии, где set -e не действует.

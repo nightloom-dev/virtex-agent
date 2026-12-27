@@ -286,7 +286,7 @@ whole() {
     has "- lazarus-bench check, pg-3: нарушений 0"
     want=$(awk '/^\| (pg|redis|ssh)-/ { if (NR != last + 1) n++; last = NR } END { print n }' <<<"$report")
     [[ $want == 5 ]] || fail "таблица соединений порвана: кусков $want на 5 попыток"
-    has "убрано всё с меткой"
+    has "removed everything labelled"
     all_removed
     # Порядок одной попытки: стоянка и эпохи, отказ, Stop, порты на стоянку, Remove, копия, Create, порты, агент, Promote.
     want=$(awk '/^reboot /{on=1} on' <<<"$log" | awk '
@@ -407,7 +407,7 @@ settled() {
 not_back() {
     ((code != 0)) || fail "$name: прогон успешен"
     # И с новым значением, и с прежним.
-    [[ $(grep -c "ошибка: после перезапуска virtax-control воркер worker-1 не вернулся за 3 с" <<<"$report") == 2 ]] ||
+    [[ $(grep -c "error: после перезапуска virtax-control воркер worker-1 не вернулся за 3 с" <<<"$report") == 2 ]] ||
         fail "$name: не назван воркер"
     has "$deaths**не доказано**"
     toml_is 12
