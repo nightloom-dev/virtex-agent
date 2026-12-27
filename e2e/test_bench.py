@@ -222,7 +222,7 @@ class BenchRun(Play):
     def test_series_and_control(self):
         self.connected()
         code, out = self.bench(stand := Bench(), per_machine=4)
-        self.assertEqual((code, "итог: успех" in out), (0, True), out)
+        self.assertEqual((code, "result: success" in out), (0, True), out)
         # Виды идут по кругу через раунды. После vmm нагрузки заведены заново; в контроле — на каждый отказ свои.
         three = ["reboot", "vmm", "cut"]
         rounds = {
@@ -277,11 +277,11 @@ class BenchRun(Play):
 
     def test_control_that_loses_nothing(self):
         code, out = self.bench(Bench(harmless=True), failures=3)
-        self.assertEqual((code, "ничего не потерял" in out), (1, True), out)
+        self.assertEqual((code, "lost nothing" in out), (1, True), out)
 
     def test_machine_that_did_not_come_back(self):
         code, out = self.bench(Bench(third={"steps": STEPS[:2]}))
-        self.assertEqual((code, "раунд series-001 провален" in out), (1, True), out)
+        self.assertEqual((code, "round series-001 failed" in out), (1, True), out)
         folders = self.folders()
         self.assertEqual([name for name, row in folders.items() if row[2]], ["control", "series-002", "series-003"])
         self.assertIn("series-001", folders, "папка проваленного раунда остаётся")
@@ -289,9 +289,9 @@ class BenchRun(Play):
 
     def test_machine_lost_in_the_full_window(self):
         code, out = self.bench(stand := Bench(failed={2: "FULL"}))
-        self.assertEqual((code, "итог: успех" in out), (0, True), out)
-        self.assertIn("машин потеряно в полном окне: 1\n", out)
-        self.assertIn("машина потеряна в полном окне (SPEC §4.4): окно нечем закрыть", out)
+        self.assertEqual((code, "result: success" in out), (0, True), out)
+        self.assertIn("machines lost in a full compaction window: 1\n", out)
+        self.assertIn("machine lost in a full compaction window (SPEC §4.4): окно нечем закрыть", out)
         # Отказ, отнявший машину, в счёт не идёт: его вид повторяет следующая, и отказов добирают до шести.
         rounds = {name: (row[0], row[2]) for name, row in self.folders().items() if name != "control"}
         expected = {
@@ -311,20 +311,20 @@ class BenchRun(Play):
             with self.subTest(window=window):
                 shutil.rmtree(self.home / ".lazarus-state/runs", ignore_errors=True)
                 code, out = self.bench(Bench(failed={2: window}), failures=3)
-                self.assertEqual((code, "раунд series-001 провален" in out), (1, True), out)
-                self.assertIn("защита FAILED: окно нечем закрыть", out)
+                self.assertEqual((code, "round series-001 failed" in out), (1, True), out)
+                self.assertIn("protection FAILED: окно нечем закрыть", out)
                 self.assertNotIn("timed out waiting for", out)
                 self.assertFalse(self.folders()["series-001"][2], out)
-                self.assertIn("машин потеряно в полном окне: 0\n", out)
+                self.assertIn("machines lost in a full compaction window: 0\n", out)
 
     def test_machines_lost_before_any_failover_stop_the_series(self):
         code, out = self.bench(Bench(failed=dict.fromkeys((1, 2, 3), "FULL")))
-        self.assertEqual((code, "потеряли машину до первого failover — стоп" in out), (1, True), out)
+        self.assertEqual((code, "lost the machine before the first failover — stopping" in out), (1, True), out)
         self.assertEqual([row[2] for row in self.folders().values()], [True, True, True], out)
 
     def test_three_failed_rounds_stop_the_series(self):
         code, out = self.bench(stand := Bench(shut=True))
-        self.assertEqual((code, "три раунда подряд провалены" in out), (1, True), out)
+        self.assertEqual((code, "three rounds in a row failed" in out), (1, True), out)
         self.assertEqual(list(self.folders()), ["series-001", "series-002", "series-003"])
         self.assertEqual((self.reports(), stand.count["network"]), ({}, 3), out)
 
@@ -334,7 +334,7 @@ class BenchRun(Play):
                 stand.script.terminate()
 
         code, out = self.bench(Bench(on={"reboot worker": second}))
-        self.assertEqual((code, "итог: ПРОВАЛ, код 143" in out), (143, True), out)
+        self.assertEqual((code, "result: FAILED, code 143" in out), (143, True), out)
         self.assertEqual([row[2] for row in self.folders().values()], [True, False], out)
         reports = self.reports()
         self.assertEqual((list(reports), len(reports["bench"]["faults"])), (["bench"], 3), out)

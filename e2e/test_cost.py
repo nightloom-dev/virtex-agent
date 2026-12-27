@@ -477,20 +477,20 @@ class Scripts(stands.Play):
     def test_ac13_full_pool(self):
         """В пуле осталось меньше 320 эпох: нагрузку кончаем сами, и час не засчитан."""
         stand, out = self.red("ac-13.sh", "НАРУШЕНИЕ: нагрузка шла 0.", size=350)
-        self.assertIn("ошибка: the pool has", out)
+        self.assertIn("error: the pool has", out)
         self.assertAlmostEqual(stand.took, 10, delta=1)  # на первой же выборке, где места мало
 
     def test_ac13_dead_load(self):
         """Соединения закрылись посреди часа — отчёт по тому, что успели; нагрузка не подключилась — отчёта нет."""
         cut = {"ss -tinH": lambda stand: stand.epochs() > 100 and stand.disconnect()}
         _, out = self.red("ac-13.sh", "НАРУШЕНИЕ: нагрузка шла 0.", on=cut)
-        self.assertIn("ошибка: load redis-1 ended too early", out)
+        self.assertIn("error: load redis-1 ended too early", out)
         self.red("ac-13.sh", "load redis-1: lazarus-bench: не подключились", beside=(), shut=True)
 
     def test_no_report(self):
         for script in ("ac-13.sh", "ac-14.sh"):
             with self.subTest(script):
-                self.red(script, "ошибка: отчёта нет: сменился запуск контроллера", beside=(), vague=True)
+                self.red(script, "error: отчёта нет: сменился запуск контроллера", beside=(), vague=True)
 
     def test_ac14(self):
         stand = Stand()
