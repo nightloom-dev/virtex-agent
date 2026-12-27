@@ -16,7 +16,7 @@ use contracts::lazarus::host_said::Said;
 use contracts::lazarus::operator_client::OperatorClient;
 use contracts::lazarus::{
     Alarm, Answered, CtrlSaid, EpochDone, Event, EventsRequest, FailoverStep, Heartbeat, HostSaid, OutputDirty,
-    PromoteRequest, ProtectRequest, ReleaseRequest, State, SealRequest, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
+    PromoteRequest, ProtectRequest, ReleaseRequest, SealRequest, State, StatusAnswer, StatusRequest, Unit, UnitsAnswer,
     UnitsRequest, WindowKind, WindowOpened, WindowReason, Worker,
 };
 use contracts::{GUEST_SERVICE, GuardCall, guard};
