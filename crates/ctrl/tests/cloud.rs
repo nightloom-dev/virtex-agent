@@ -425,9 +425,27 @@ async fn running_machine_is_removed_only_after_it_stops() {
     let (fake, client, cloud) = start().await;
     let machine = machine(&client).await;
     fake.set_delays(Delays { stop: HOUR, ..Delays::default() });
-    assert!(matches!(cloud.remove(&machine).await, Err(Failure::Retry(_))));
+    assert_eq!(cloud.remove(&machine).await, Ok(false));
     cloud.stop(&machine).await.expect("остановка");
-    assert!(matches!(cloud.remove(&machine).await, Err(Failure::Retry(_))), "ещё не остановлена");
+    assert_eq!(cloud.remove(&machine).await, Ok(false), "ещё не остановлена");
+}
+
+/// Отделённая машина работает дальше, но адрес её уже свободен, и найти её можно (ADR-0022).
+#[tokio::test]
+async fn detached_machine_loses_its_cards_and_keeps_its_labels() {
+    let (_fake, client, cloud) = start().await;
+    let machine = with_data(&client).await;
+    assert_eq!(cloud.detached().await, Ok(Vec::new()));
+    let before = read(&client, &machine).await;
+    for _ in 0..2 {
+        cloud.detach(&machine, "unit-1").await.expect("отделена");
+    }
+    let [apart] = &cloud.detached().await.expect("список")[..] else { panic!("она одна") };
+    assert_eq!((apart.id.to_string(), apart.shape.nets().count()), (machine, 0));
+    assert_eq!(disks_of(apart), disks_of(&before));
+    assert_eq!(apart.labels.get("lazarus.unit").map(String::as_str), Some("unit-1"));
+    assert!(before.labels.iter().all(|(key, value)| apart.labels.get(key) == Some(value)), "{:?}", apart.labels);
+    cloud.detach("нет такой", "unit-1").await.expect("отделять нечего");
 }
 
 #[tokio::test]

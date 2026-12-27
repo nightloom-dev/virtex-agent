@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tonic::{Code, Status};
 use virtax::{Phase, Point, PointState};
 
-use crate::alarms::{self, Alarms, Cause};
+use crate::alarms::{self, Absence, Alarms, Cause};
 use crate::cloud::{self, Failure, Mark};
 use crate::failover::{self, End, FROM};
 use crate::fleet::{Common, Place, lock};
@@ -51,6 +51,8 @@ pub(crate) enum Input {
     Nodes,
     /// Прочитано место в пуле.
     Pool,
+    /// Старые машины этой защиты, отделённые, но ещё не удалённые (ADR-0022).
+    Detached(Vec<String>),
     NodeDead {
         worker: String,
     },
@@ -325,6 +327,17 @@ impl Runner {
         if matches!(input, Input::Nodes | Input::Pool) && !self.failing_over() {
             self.check_cluster();
         }
+        // Новой защите до подготовки ещё не до тревог, а список придёт снова.
+        if let Input::Detached(left) = &input
+            && (self.boot_id.is_some() || self.resumed)
+        {
+            let text = format!(
+                "старая машина осталась в кластере, карты у неё сняты, а удалить её virtax не даёт: {}; поможет \
+                 перезагрузка её воркера",
+                left.join(", ")
+            );
+            self.alarms.set(Cause::Detached, (!left.is_empty()).then_some(text));
+        }
         // Неподготовленной машины для событий ещё нет: что случилось за время подготовки, перечитываем после неё.
         if self.boot_id.is_none() {
             return;
@@ -343,7 +356,8 @@ impl Runner {
                 let why = format!("узел {worker} мёртв");
                 self.apply(Event::NodeDead, &why);
             }
-            Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } | Input::Pool => {}
+            Input::HeartbeatLost { .. } | Input::HeartbeatBack { .. } | Input::NodeDead { .. } => {}
+            Input::Pool | Input::Detached(_) => {}
             Input::Points => self.read_points(),
             Input::Look => self.look(),
             Input::Nodes => self.park(),
@@ -528,7 +542,7 @@ impl Runner {
                 self.apply(Event::Restored { boot_id: status.boot_id }, &why);
             }
             None => {
-                let why = format!("новая машина остановилась на {}", self.worker);
+                let why = format!("новая машина остановилась или пропала на {}", self.worker);
                 self.apply(Event::RestoredLost, &why);
             }
         }
@@ -653,6 +667,7 @@ impl Runner {
             self.tell(What::WindowClosed(proto::WindowClosed { kind: kind.into(), base_epoch }));
         }
         self.alarms.set(Cause::Attempts, None);
+        self.alarms.set(Cause::Detached, None);
         self.alarms.clear();
         let (from, to) = (self.state(), proto::State::Unspecified);
         tracing::info!(unit = self.unit, machine = self.id, ?from, why, "защита окончена");
@@ -840,7 +855,10 @@ impl Runner {
                 }
                 // В SUSPECT ведёт только пропавший heartbeat, какое бы событие ни застало машину с ним.
                 _ if self.state() == proto::State::Suspect => format!("heartbeat {} пропал", self.worker),
-                _ if self.state() == proto::State::Restoring => "старая машина удалена".to_owned(),
+                _ if self.state() == proto::State::Restoring => match &self.failover {
+                    Some(failover) if failover.detached() => "старая машина не удаляется: карты у неё сняты".to_owned(),
+                    _ => "старая машина удалена".to_owned(),
+                },
                 _ if self.state() == proto::State::Compacting && why.is_empty() => "окно компактификации".to_owned(),
                 _ if rebooted => REBOOTED.to_owned(),
                 "" => "базовая точка подтверждена".to_owned(),
@@ -1089,6 +1107,10 @@ impl Runner {
         if self.boot_id.is_none() || self.failing_over() {
             return;
         }
+        let settings = self.common.settings;
+        if let Some(why) = self.alarms.absent(&self.worker, settings.agent_gone) {
+            return self.apply(Event::NodeDead, &why);
+        }
         let around = self.common.link.around(&self.worker);
         if !around {
             self.missed = 0;
@@ -1097,7 +1119,9 @@ impl Runner {
                 self.apply(Event::HeartbeatBack, "поток хоста появился");
             }
         }
-        let due = around || self.machine.resting() && self.quiet_since.elapsed() >= self.common.settings.door;
+        let quiet = self.machine.resting() && self.quiet_since.elapsed() >= settings.door;
+        // Молчащего агента спрашиваем и посреди эпохи: о пропавшей машине больше никто не скажет (ADR-0022).
+        let due = around || quiet || self.alarms.unheard(settings.door);
         if self.polling || !due {
             return;
         }
@@ -1334,9 +1358,10 @@ fn said(status: Status) -> Failure {
 async fn prepare(common: &Common, id: &str, standby: &str, resumed: bool) -> Done {
     let refused = |why: String| Done::Prepared(Err(Status::failed_precondition(why)));
     let mut last = "кластер не ответил".to_owned();
+    let mut absence = Absence::default();
     let trying = async {
         loop {
-            match attempt(common, id, standby, resumed).await {
+            match attempt(common, id, standby, resumed, &mut absence).await {
                 Ok(done) => return done,
                 Err(Failure::Refused(why)) => return refused(why),
                 Err(Failure::Retry(why)) => last = why,
@@ -1357,7 +1382,13 @@ async fn known_worker(common: &Common, name: &str) -> Result<(), Failure> {
     Err(Failure::Refused(format!("резервного воркера {name} нет")))
 }
 
-async fn attempt(common: &Common, id: &str, standby: &str, resumed: bool) -> Result<Done, Failure> {
+async fn attempt(
+    common: &Common,
+    id: &str,
+    standby: &str,
+    resumed: bool,
+    absence: &mut Absence,
+) -> Result<Done, Failure> {
     let refused = |why: String| Err(Failure::Refused(why));
     let cloud = &common.cloud;
     let machine = cloud.machine(id).await?;
@@ -1390,7 +1421,12 @@ async fn attempt(common: &Common, id: &str, standby: &str, resumed: bool) -> Res
         known_worker(common, standby).await?;
     }
     cloud.add_guest(id).await?;
+    let began = Instant::now();
     let asked = common.link.call(&worker, id, &StatusRequest {}, common.settings.agent_timeout).await;
+    absence.heard(began, asked.as_ref().err());
+    if let Some(why) = absence.lost(&worker, common.settings.agent_gone).filter(|_| resumed) {
+        return Ok(Done::Lost(why));
+    }
     let status = asked.map_err(|e| Failure::Retry(format!("агент молчит: {}", e.message())))?;
     if !status.fault.is_empty() {
         return refused(format!("агент не держит вывод: {}", status.fault));

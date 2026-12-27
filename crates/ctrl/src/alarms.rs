@@ -27,6 +27,8 @@ pub(crate) enum Cause {
     Parking,
     /// Шаг failover не выходит, в том числе новая машина не запускается.
     Failover,
+    /// Старую машину virtax не удаляет, карты у неё уже сняты (ADR-0022).
+    Detached,
     /// Точка не становится готовой.
     Capture,
     /// Окно поколения стало полной компактификацией, или в окне без точек потеряли машину.
@@ -42,12 +44,45 @@ pub(crate) fn unanswered(refusal: &Status) -> bool {
     matches!(refusal.code(), Code::Unavailable | Code::NotFound | Code::DeadlineExceeded)
 }
 
+/// Сколько хост подряд отвечает, что машины на его воркере нет (ADR-0022). Запасным путём `NOT_FOUND` — машины нет и в
+/// кластере: это разберёт первый шаг failover.
+#[derive(Default)]
+pub(crate) struct Absence {
+    since: Option<Instant>,
+    lasted: Duration,
+}
+
+impl Absence {
+    /// Чем кончился вызов агента, начатый в `began`. Всё, кроме `NOT_FOUND`, и молчание тоже, счёт обрывает.
+    pub(crate) fn heard(&mut self, began: Instant, refusal: Option<&Status>) {
+        let absent = refusal.is_some_and(|refusal| refusal.code() == Code::NotFound);
+        self.since = absent.then(|| self.since.unwrap_or(began));
+        self.lasted = self.since.map_or(Duration::ZERO, |since| since.elapsed());
+    }
+
+    /// Прошёл ли срок: тогда машина потеряна, и это — почему.
+    pub(crate) fn lost(&self, worker: &str, limit: Duration) -> Option<String> {
+        let text = || format!("машины нет на {worker}: хост отвечает так {} с", self.lasted.as_secs());
+        (self.since.is_some() && self.lasted >= limit).then(text)
+    }
+}
+
 /// Молчание агента: отсчёт общий для всех вызовов.
 struct Silence {
     /// Начало первого вызова без ответа после последнего ответа.
     since: Option<Instant>,
+    /// Начало последнего вызова.
+    last: Instant,
+    absence: Absence,
     /// Вызовы, начатые раньше, были о машине, тревоги которой сняты.
     cleared: Instant,
+}
+
+impl Silence {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { since: None, last: now, absence: Absence::default(), cleared: now }
+    }
 }
 
 #[derive(Clone)]
@@ -60,8 +95,7 @@ pub(crate) struct Alarms {
 
 impl Alarms {
     pub(crate) fn new(journal: Arc<Journal>, unit: String) -> Self {
-        let silence = Arc::new(Mutex::new(Silence { since: None, cleared: Instant::now() }));
-        Self { journal, unit, raised: Arc::default(), silence }
+        Self { journal, unit, raised: Arc::default(), silence: Arc::new(Mutex::new(Silence::new())) }
     }
 
     /// Чем кончился вызов агента, начатый в `began`: без ответа `limit` подряд — тревога, один раз; первый ответ её
@@ -71,6 +105,8 @@ impl Alarms {
         if began < silence.cleared {
             return;
         }
+        silence.last = began;
+        silence.absence.heard(began, refusal);
         let Some(refusal) = refusal.filter(|refusal| unanswered(refusal)) else {
             silence.since = None;
             return self.set(Cause::Agent, None);
@@ -83,6 +119,17 @@ impl Alarms {
         }
     }
 
+    /// Агент не ответил, и с последнего вызова прошло `pause`: пора спросить ещё, чем бы защита ни была занята.
+    pub(crate) fn unheard(&self, pause: Duration) -> bool {
+        let silence = lock(&self.silence);
+        silence.since.is_some() && silence.last.elapsed() >= pause
+    }
+
+    /// Почему машина потеряна, если хост `limit` подряд отвечает, что на `worker` её нет.
+    pub(crate) fn absent(&self, worker: &str, limit: Duration) -> Option<String> {
+        lock(&self.silence).absence.lost(worker, limit)
+    }
+
     /// Поднимает тревогу этой причины с таким текстом или снимает её; без перемен в журнал ничего не идёт.
     pub(crate) fn set(&self, cause: Cause, text: Option<String>) {
         self.change(|raised| match text {
@@ -91,11 +138,12 @@ impl Alarms {
         });
     }
 
-    /// Снимает все, что были о машине, которой больше нет. Счёт потерянных машин — о защите: его тревога остаётся.
+    /// Снимает все, что были о машине, которой больше нет. Счёт потерянных машин — о защите, а отделённые ещё не удалены:
+    /// эти тревоги остаются.
     pub(crate) fn clear(&self) {
         let mut silence = lock(&self.silence);
-        *silence = Silence { since: None, cleared: Instant::now() };
-        self.change(|raised| raised.retain(|cause, _| *cause == Cause::Attempts));
+        *silence = Silence::new();
+        self.change(|raised| raised.retain(|cause, _| matches!(cause, Cause::Attempts | Cause::Detached)));
     }
 
     /// Защита в `FAILED`: из тревог остаётся одна эта.
@@ -122,6 +170,26 @@ impl Alarms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn machine_is_lost_only_when_every_answer_of_the_term_was_not_found() {
+        let mut absence = Absence::default();
+        let (limit, not_found) = (Duration::from_secs(10), Status::not_found("нет такой машины"));
+        let mut asked = async |refusal: Option<&Status>, wait: u64| {
+            let began = Instant::now();
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            absence.heard(began, refusal);
+            absence.lost("w", limit)
+        };
+        // Молчание, отказ самого агента и ответ одинаково обрывают счёт.
+        let (silent, refused) = (Status::unavailable("нет связи"), Status::failed_precondition("не тот boot_id"));
+        for broken in [Some(&silent), Some(&refused), None] {
+            assert_eq!(asked(Some(&not_found), 9).await, None);
+            assert_eq!(asked(broken, 9).await, None);
+        }
+        assert_eq!(asked(Some(&not_found), 9).await, None);
+        assert_eq!(asked(Some(&not_found), 1).await.as_deref(), Some("машины нет на w: хост отвечает так 10 с"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn silence_is_counted_from_the_last_answer_and_forgets_cleared_machines() {
