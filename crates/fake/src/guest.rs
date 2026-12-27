@@ -273,32 +273,48 @@ impl World {
 
     /// init здоровается с агентом: новый слушает только через `Delays::guest`, поднятый из точки — сразу. `Configure`
     /// несёт конфиг на тот момент, когда агент начал слушать.
-    pub(crate) fn greet(self: &Arc<Self>, state: &State, id: String, hook: bool) {
+    pub(crate) fn greet(self: &Arc<Self>, state: &mut State, id: String, hook: bool) {
         let Some(memory) = state.memory.get(&id) else { return };
         let Some(run) = memory.agent.as_ref().map(|agent| agent.run.clone()) else { return };
-        let after = if memory.listens { Duration::ZERO } else { state.delays.guest };
+        // Слушающему слово встаёт в очередь сразу, чтобы смена конфига его не обогнала.
+        if memory.listens {
+            return self.welcome(state, &id, &run, hook);
+        }
         let world = self.clone();
-        self.later(after, move |state| {
-            let Some(service) = state.guest_service(&id) else { return };
-            let told = if hook {
-                let moment = init::Hook::AfterStartFromPoint.into();
-                (HOOK, init::HookRequest { moment }.encode_to_vec())
-            } else {
-                configure(&id, service, init::Why::Started)
-            };
-            // Агента за это время могли перезапустить: у нового свой срок.
-            let memory = state.memory.get_mut(&id);
-            let Some(memory) = memory.filter(|m| m.agent.as_ref().is_some_and(|agent| agent.run == run)) else {
-                return;
-            };
-            memory.listens = true;
-            tokio::spawn(world.tell(id, told));
-        });
+        self.later(state.delays.guest, move |state| world.welcome(state, &id, &run, hook));
     }
 
-    /// Слово init агенту. Не ответил или отказал — virtax идёт дальше без него.
-    pub(crate) async fn tell(self: Arc<Self>, id: String, (method, said): Told) {
-        let _ = tokio::time::timeout(INIT_WAITS, self.call(&id, GUEST_SERVICE, method, said)).await;
+    /// Агент этого запуска слушает: первое слово ему.
+    fn welcome(self: &Arc<Self>, state: &mut State, id: &str, run: &str, hook: bool) {
+        let Some(service) = state.guest_service(id) else { return };
+        let told = if hook {
+            let moment = init::Hook::AfterStartFromPoint.into();
+            (HOOK, init::HookRequest { moment }.encode_to_vec())
+        } else {
+            configure(id, service, init::Why::Started)
+        };
+        // Агента за это время могли перезапустить: у нового свой срок.
+        let memory = state.memory.get_mut(id);
+        let Some(memory) = memory.filter(|m| m.agent.as_ref().is_some_and(|agent| agent.run == run)) else {
+            return;
+        };
+        memory.listens = true;
+        self.say(state, id, told);
+    }
+
+    /// Ставит слово init в очередь машины: агент получает их по одному и в этом порядке. Не ответил или отказал —
+    /// virtax идёт дальше без него.
+    pub(crate) fn say(self: &Arc<Self>, state: &mut State, id: &str, (method, said): Told) {
+        let before = state.words.remove(id);
+        let (world, machine) = (self.clone(), id.to_owned());
+        let word = tokio::spawn(async move {
+            if let Some(before) = before {
+                // Ошибка — прошлое слово упало: это уже видно в его задаче.
+                let _ = before.await;
+            }
+            let _ = tokio::time::timeout(INIT_WAITS, world.call(&machine, GUEST_SERVICE, method, said)).await;
+        });
+        state.words.insert(id.to_owned(), word);
     }
 }
 

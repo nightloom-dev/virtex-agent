@@ -485,7 +485,7 @@ impl Inside for Api {
                     .find(|used| !before.contains(used));
                 if let Some(used) = changed {
                     let told = configure(&machine.id, used, Why::ConfigChanged);
-                    tokio::spawn(self.0.clone().tell(machine.id.clone(), told));
+                    self.0.say(state, &machine.id, told);
                 }
             }
             Ok::<_, Status>(machine)
