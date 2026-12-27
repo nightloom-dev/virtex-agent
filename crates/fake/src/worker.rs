@@ -166,9 +166,8 @@ impl State {
     pub(crate) fn explain_layers(&mut self, of: &str) {
         let stuck = self.faults.stuck.iter().filter_map(|id| self.points.get(id));
         let latest = stuck.filter(|p| p.of == of && !p.ready && p.failed.is_none()).max_by_key(|p| number(&p.id));
-        let why = latest.map(|point| {
-            format!("its capture as point {} {NOT_GONE_THROUGH} {MOST_LAYERS} {LAYERS}", point.id)
-        });
+        let why =
+            latest.map(|point| format!("its capture as point {} {NOT_GONE_THROUGH} {MOST_LAYERS} {LAYERS}", point.id));
         let Some(machine) = self.machines.get_mut(of) else { return };
         // Чужую причину не стираем.
         let ours = machine.waiting.as_ref().is_some_and(|said| said.contains(LAYERS));
