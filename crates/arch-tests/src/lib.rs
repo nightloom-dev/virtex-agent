@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
     use std::process::Command;
 
     const CONTRACTS: &str = "contracts";
@@ -131,37 +132,52 @@ mod tests {
         }
     }
 
-    /// Строки не из комментариев, где вывод пускают мимо очереди или открывают после смерти агента.
-    fn open_output(text: &str) -> Vec<&str> {
+    /// Строки не из комментариев, в которых есть хоть одно из слов (слова — строчными).
+    fn lines_with<'a>(text: &'a str, words: &[&str]) -> Vec<&'a str> {
         let comment = |l: &str| l.starts_with("//") || l.starts_with('#');
         text.lines()
             .map(str::trim)
-            .filter(|l| !comment(l))
-            .filter(|l| ["bypass", "fail_open"].iter().any(|word| l.to_lowercase().contains(word)))
+            .filter(|l| !comment(l) && words.iter().any(|word| l.to_lowercase().contains(word)))
             .collect()
     }
 
-    #[test]
-    fn output_never_bypasses_the_queue() {
+    /// Такие строки во всех файлах под этими путями от корня репозитория; `least` — меньше файлов значит, ищем не там.
+    fn found(paths: &[&str], words: &[&str], least: usize) -> Vec<String> {
         let here = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR: запускать через cargo test");
-        let mut dirs = ["crates/guest", "deploy"].map(|dir| format!("{here}/../../{dir}").into()).to_vec();
+        let mut paths: Vec<PathBuf> = paths.iter().map(|path| format!("{here}/../../{path}").into()).collect();
         let (mut read, mut bad) = (0, Vec::new());
-        while let Some(dir) = dirs.pop() {
-            let dir: std::path::PathBuf = dir;
-            for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-                let path = entry.expect("запись каталога").path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if let Ok(text) = std::fs::read_to_string(&path) {
-                    read += 1;
-                    bad.extend(open_output(&text).iter().map(|line| format!("{}: {line}", path.display())));
-                }
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                let dir = std::fs::read_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                paths.extend(dir.map(|entry| entry.expect("запись каталога").path()));
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                read += 1;
+                bad.extend(lines_with(&text, words).iter().map(|line| format!("{}: {line}", path.display())));
             }
         }
-        assert!(read > 20, "прочитано файлов: {read} — ищем не там");
-        assert!(bad.is_empty(), "вывод идёт мимо очереди (ADR-0004): {bad:#?}");
+        assert!(read >= least, "прочитано файлов: {read}, ждали от {least}");
+        bad
+    }
+
+    #[test]
+    fn host_does_not_take_the_client_of_the_control_api() {
+        let words = ["virtax::client", "virtax::{client", "virtax::*", "virtax as"];
+        let bad = found(&["crates/host/src"], &words, 3);
+        assert!(bad.is_empty(), "host зовёт Control API, а это дело ctrl (ADR-0007): {bad:#?}");
+        let text =
+            "use virtax::Client;\nuse virtax::{Client, Error};\n// virtax::Client\nuse virtax::{Error, Missing};";
+        assert_eq!(lines_with(text, &words).len(), 2);
+    }
+
+    /// Вывод не пускают мимо очереди и не открывают после смерти агента (ADR-0004).
+    #[test]
+    fn output_never_bypasses_the_queue() {
+        let words = ["bypass", "fail_open"];
+        let bad = found(&["crates/guest", "deploy", "justfile"], &words, 20);
+        assert!(bad.is_empty(), "вывод идёт мимо очереди: {bad:#?}");
         let rule = "iptables -A POSTROUTING -j NFQUEUE --queue-num 7 --queue-bypass";
-        assert_eq!(open_output(&format!("// {rule}\n  # {rule}\n  {rule}\nflags = NFQA_CFG_F_FAIL_OPEN;")).len(), 2);
+        let text = format!("// {rule}\n  # {rule}\n  {rule}\nflags = NFQA_CFG_F_FAIL_OPEN;");
+        assert_eq!(lines_with(&text, &words).len(), 2);
     }
 
     #[test]
