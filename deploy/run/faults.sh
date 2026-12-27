@@ -91,7 +91,7 @@ vmm_at() {
     local out
     fault_allowed "$1"
     if ! out=$(on_node "$1" vmm-at "$2") || [[ ! $out =~ ^([0-9]+|-)$ ]]; then
-        echo "$1: не узнать, жив ли процесс машины $2" >&2
+        echo "$1: cannot tell whether the process of machine $2 is alive" >&2
         return 1
     fi
     echo "$out"

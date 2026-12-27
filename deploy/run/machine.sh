@@ -127,7 +127,7 @@ mib() {
     case $1 in
         *G) echo $((${1%G} * 1024)) ;;
         *M) echo "${1%M}" ;;
-        *) die "размер памяти: 256M или 1G, а не '$1'" ;;
+        *) die "memory size must be like 256M or 1G, not '$1'" ;;
     esac
 }
 
