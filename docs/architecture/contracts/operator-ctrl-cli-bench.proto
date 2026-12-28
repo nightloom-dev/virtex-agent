@@ -133,6 +133,7 @@ message WindowOpened {         // записано до удаления пер�
   uint64 base_epoch = 3;       // куда откатит отказ; 0 — некуда
 }
 // Новая базовая точка подтверждена, машину подняли из точки (сразу после STEP_PROMOTED) или защиту сняли.
+// Окно GENERATION, ставшее полным, закрывается с прежней base_epoch, следующее событие — WindowOpened с FULL.
 message WindowClosed { WindowKind kind = 1; uint64 base_epoch = 2; }
 message FailoverStep {
   enum Step {
