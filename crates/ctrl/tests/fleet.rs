@@ -5673,7 +5673,8 @@ impl Restarted {
             let [unit] = &units[..] else { return false };
             if matches!(self.how, Killed::GivenUp | Killed::Emptied | Killed::Rebooted) && unit.state() == State::Failed
             {
-                return self.rig.spared().await;
+                // Диска уже нет, а удаление ещё не записано: иначе в переборе его не будет.
+                return self.rig.spared().await && self.rig.cloud.kill.going.load(Ordering::SeqCst) == 0;
             }
             let moved = self.epochs() || unit.machine != self.unit && self.rig.cloud.doomed.lock().unwrap().is_none();
             // Беда бывает и на последнем пакете: о смерти машины контроллер узнает позже, чем спросят здесь.
