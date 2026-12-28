@@ -5797,7 +5797,10 @@ impl Restarted {
                 assert!(told.insert((event.run.clone(), step.term, step.step)), "дважды {step:?}: {:?}", self.rig.past);
                 assert!(!self.rig.fake.wrong_disk(&step.machine), "чужое содержимое: {step:?}");
                 let kept = self.rig.fake.sent(&step.machine).iter().all(|packet| written.contains(packet));
-                assert!(kept || !matches!(self.how, Killed::Moved(_)), "выпущенное потеряно: {step:?}, {written:?}");
+                // Эту или следующую потеряли в открытом потом окне: откат до базовой точки — цена окна (ADR-0005).
+                let window = windows.iter().any(|window| window.raised && window.opened_us > event.time_us);
+                let excused = window || !matches!(self.how, Killed::Moved(_));
+                assert!(kept || excused, "выпущенное потеряно: {step:?}, {written:?}");
             }
         }
     }
