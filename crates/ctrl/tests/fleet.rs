@@ -2890,10 +2890,16 @@ async fn disk_never_outgrows_the_term_and_one_more_generation_in_four_hundred_ep
     rig.fake.set_delays(Delays { taken: ms, ready: ms, merge: ms, ..Delays::default() });
     let (_, hosts, port) = served(&mut rig).await;
     let (mut packets, mut longest) = (Vec::new(), 0);
-    for (term, epoch) in [(2, 83), (3, 166), (4, 249), (5, 332)] {
+    let mut skipped = 0;
+    for (term, taken) in [(2, 83), (3, 166), (4, 249), (5, 332)] {
         let old = rig.record(&rig.unit().machine).await;
-        longest = longest.max(rig.serve(&hosts, epoch + 2, &mut packets).await);
+        longest = longest.max(rig.serve(&hosts, taken + skipped + 8, &mut packets).await);
         rig.step(term, Step::Promoted).await;
+        // Счёт — снятым эпохам: `Dirty` опоздал, пакет ушёл с прошлой — пустая занимает номер без точки (ADR-0026).
+        let epoch = rig.steps(term)[0].epoch;
+        let done = |event: &&Event| matches!(&event.what, Some(What::Epoch(done)) if done.epoch <= epoch);
+        assert_eq!(rig.past.iter().filter(done).count() as u64, taken, "переезд на эпохе {epoch}");
+        skipped = epoch - taken;
         let new = rig.moved(&old, &port, term, epoch, WORKERS[0]).await;
         let written = rig.fake.written(&new);
         assert!(packets.iter().all(|packet| written.contains(packet)), "выпущенное потеряно");
