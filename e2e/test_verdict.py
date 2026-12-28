@@ -507,6 +507,22 @@ class Ac5(unittest.TestCase):
             v.windows(run.events())
         self.assertEqual(len(v.windows(run.state("UNSPECIFIED", "COMPACTING").events())), 1)
 
+    def test_window_that_becomes_full_ends_and_a_full_one_begins(self):
+        """Гарантия не вернулась: оба окна без неё, и потерянную машину журнал называет по второму."""
+        run = Run().protect().epochs(3).open()
+        base = run.base
+        run.close(base=base).open("FULL").epoch(base=True).close("FULL")
+        self.assertEqual([w.kind for w in v.windows(run.events())], ["GENERATION", "FULL"])
+        for name, broken in {
+            "полное открыто не сразу": Run().protect().open().close(base=1).state("PROTECTED").open("FULL"),
+            "открыто снова поколения": Run().protect().open().close(base=1).open(),
+            "закрыто не прежней базовой точкой": Run().protect().epochs(3).open().close(base=2).open("FULL"),
+            "полное, ставшее полным": Run().protect().open("FULL").close("FULL", base=0).open("FULL"),
+        }.items():
+            broken.epoch(base=True).close(broken.log[-2]["window_opened"]["kind"])
+            with self.subTest(name), self.assertRaises(v.Broken):
+                v.windows(broken.events())
+
     def test_share_is_the_time_outside_windows(self):
         run = Run().state("PROTECTED", "ARMING")
         run.now += 900 * MS

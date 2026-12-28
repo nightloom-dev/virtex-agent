@@ -754,6 +754,10 @@ fn window_removes_nothing_until_the_same_machine_answers() {
 fn window_counting(writes: Option<u64>) -> Machine {
     let mut m = last_epoch_of_generation(Settings { relocate: 80, ..settings() });
     m.handle(ms(0), Event::Released { epoch: 3 });
+    window_closes(m, writes)
+}
+/// То же, когда окно после третьей эпохи уже открыто.
+fn window_closes(mut m: Machine, writes: Option<u64>) -> Machine {
     m.handle(ms(0), Event::Probed { upto: 3, boot_id: boot(), writes });
     m.handle(ms(0), Event::Compacted { epoch: 3 });
     m.handle(ms(2000), Event::Tick);
@@ -819,6 +823,43 @@ fn window_removes_nothing_while_its_base_point_is_being_copied() {
         assert_eq!(m.handle(ms(4250), ends), [], "второй попытки нет: её сделает это окно");
         assert_eq!(m.handle(ms(4300), Event::Tick), [probe(6)]);
         assert_eq!(m.handle(ms(4300), probed(6)), [compact(Some("new"), 6)]);
+    }
+}
+
+/// Без стоянки портов переезд оборвал бы соединения здоровой машины: она остаётся, и эпохи идут дальше (ADR-0017). Стоянку
+/// проверяют и у базовой точки, и ещё раз после чистой копии.
+// Поломки: `stays` не смотрит на `parked`; новый автомат считает, что стоянка есть. Проверено.
+#[test]
+fn machine_does_not_move_without_a_parking_for_its_ports() {
+    let ways = [(None, None), (Some(false), Some(true)), (Some(true), Some(false)), (Some(true), None)];
+    for (before, later) in ways {
+        let settings = Settings { relocate: 3, generation: 2, ..settings() };
+        let mut m = Machine::new(settings, TERM);
+        m.handle(ms(0), Event::Tick);
+        m.handle(ms(0), Event::Prepared { boot_id: boot(), e_last: None, writes: Some(WRITES) });
+        for event in [sealed(1, 0), ready(1, "base"), status(1), Event::Released { epoch: 1 }] {
+            m.handle(ms(0), event);
+        }
+        m.handle(ms(0), Event::Recounted { point: point("base"), boot_id: boot(), writes: Some(WRITES) });
+        m.handle(ms(0), Event::Copied { point: point("base"), term: TERM, epoch: 1 });
+        epoch_at(&mut m, 0, 2);
+        epoch_at(&mut m, 0, 3);
+        let mut m = window_closes(m, Some(WRITES));
+
+        before.into_iter().for_each(|parked| m.parked(parked));
+        let mut done = m.handle(ms(2000), status(4));
+        later.into_iter().for_each(|parked| m.parked(parked));
+        for event in [Event::Released { epoch: 4 }, recounted(Some(WRITES))] {
+            done.extend(m.handle(ms(2000), event));
+        }
+        done.extend(m.handle(ms(2000), Event::Copied { point: point("new"), term: TERM, epoch: 1 }));
+        let stayed = |action: &&Action| matches!(action, Action::Stay(why) if why.contains("стоянки портов нет"));
+        let moves = (before, later) == (Some(true), None);
+        assert_eq!(done.iter().filter(stayed).count(), usize::from(!moves), "{before:?}, {later:?}: {done:?}");
+        assert_eq!(done.contains(&fence(TERM + 1, 4, "new")), moves, "{before:?}, {later:?}: {done:?}");
+        if !moves {
+            open_epoch(&mut m, 3000, 5);
+        }
     }
 }
 

@@ -370,6 +370,8 @@ pub struct Machine {
     since: Option<u64>,
     /// После этой эпохи переезд, если проверка копии не найдёт, почему нельзя.
     leaving: bool,
+    /// Есть ли куда увести порты машины; неизвестно — нет.
+    parked: bool,
     /// Нынешнее поколение начал переезд, а не отказ, и своей базовой точки ещё нет.
     moving: bool,
 }
@@ -411,6 +413,7 @@ impl Machine {
             clean: None,
             since: None,
             leaving: false,
+            parked: false,
             moving: false,
         }
     }
@@ -446,6 +449,12 @@ impl Machine {
     pub fn resume(&mut self, term: u64, epoch: u64) {
         self.term = term;
         (self.epoch, self.taken) = (epoch, epoch);
+    }
+
+    /// Чем кончилась последняя проверка стоянки портов (ADR-0017). После отказа машину поднимают и без неё, а здоровая
+    /// подождёт следующего окна.
+    pub fn parked(&mut self, parked: bool) {
+        self.parked = parked;
     }
 
     pub fn state(&self) -> State {
@@ -853,8 +862,10 @@ impl Machine {
         }
         // Копия точки прежней машины годится, если нынешнюю подняли из точки не раньше.
         let own = if clean.term == self.term { self.settings.relocate / 2 } else { 0 };
-        let late = clean.epoch > self.since.unwrap_or_default().saturating_add(own);
-        late.then_some("чистая копия снята поздно: цепочка у неё немногим короче")
+        if clean.epoch > self.since.unwrap_or_default().saturating_add(own) {
+            return Some("чистая копия снята поздно: цепочка у неё немногим короче");
+        }
+        (!self.parked).then_some("стоянки портов нет: переезд оборвал бы соединения")
     }
 
     /// Проверка чистой копии кончилась; `stays` — почему после неё не переехать.

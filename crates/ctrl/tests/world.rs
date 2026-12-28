@@ -129,7 +129,7 @@ struct World {
 
 impl World {
     fn new(seed: u64, relocate: u64) -> Self {
-        Self {
+        let mut world = Self {
             rng: fastrand::Rng::with_seed(seed),
             machine: Machine::new(
                 Settings {
@@ -165,7 +165,9 @@ impl World {
             clean: None,
             moves: Vec::new(),
             e_last: None,
-        }
+        };
+        world.machine.parked(true);
+        world
     }
 
     fn chance(&mut self, percent: u32) -> bool {
