@@ -460,17 +460,20 @@ fn nudged(sshd: &Sshd, name: &str, flags: &[&str]) -> (Value, Vec<Record>, Strin
     (summary, records(&history), String::from_utf8(out.stderr).unwrap())
 }
 
-/// Заглушка vim: молчит, пока не получит событие фокуса, — и при открытии, и после каждого принятого слова.
+/// Заглушка vim: молчит, пока не получит событие фокуса, — и при открытии, и после каждого принятого слова. На занятой
+/// машине толчков успевает прийти несколько: лишние она пропускает, как и сам vim.
 const SILENT_UNTIL_FOCUS: &str = r#"case $SSH_ORIGINAL_COMMAND in
 *vim*) file=${SSH_ORIGINAL_COMMAND##* }; : >"$file"; stty raw -echo
-  focus() { [ "$(head -c 3)" = "$(printf '\033[I')" ] || exit 9; }
-  focus; printf '~'; head -c 1 >/dev/null; focus; printf INSERT
+  esc=$(printf '\033')
+  focus() { [ "$(head -c 3)" = "$esc[I" ] || exit 9; }
+  key() { while c=$(head -c 1); [ "$c" = "$esc" ] && [ "$(head -c 1)" = '[' ]; do head -c 1 >/dev/null; done; }
+  focus; printf '~'; key; focus; printf INSERT
   word=
-  while c=$(head -c 1); do
+  while key; do
     case $c in
       .) echo "$word." >>"$file"; focus; printf %s "$word."; word= ;;
       "$(printf '\r')") ;;
-      "$(printf '\033')") head -c 4 >/dev/null; exit 0 ;;
+      "$esc") head -c 3 >/dev/null; exit 0 ;;
       *) word=$word$c ;;
     esac
   done ;;
