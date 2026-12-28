@@ -4219,6 +4219,26 @@ async fn machine_switched_off_before_it_is_given_up_is_not_failed() {
     case.rig.pointless().await;
 }
 
+/// То же, а машину человек уже удалил сам: failover начат, до копий не дошло. Её диск — человека, а не наша копия.
+// Поломка: `retire` не вычитает поколение несостоявшегося failover. Проверено.
+#[tokio::test]
+async fn disk_of_a_machine_deleted_by_hand_outlives_a_failover_that_ends_the_protection() {
+    let mut case = doomed(settings()).await;
+    lose_new_machines(&mut case, 1).await;
+    let Unit { machine, worker, .. } = case.rig.unit();
+    let disks = case.rig.record(&machine).await.shape.blocks().map(|block| block.disk.clone()).collect::<Vec<_>>();
+    case.rig.cloud.deaf.store(true, Ordering::SeqCst);
+    case.rig.switch_off(&machine).await;
+    case.rig.delete(&machine).await;
+    case.rig.inject(CloudEvent::NodeHealth { node: worker, alive: false }).await;
+    case.rig.state(&case.unit, State::Unspecified).await;
+    case.rig.pointless().await;
+    assert!(!disks.is_empty());
+    for disk in disks {
+        case.rig.client.disk(&disk).get().await.expect("диск удалённой машины цел");
+    }
+}
+
 /// Агент новой машины молчит, и шаг подъёма повторяется раз в столько.
 fn stubborn() -> Settings {
     Settings { arm_within: Duration::from_millis(500), ..settings() }

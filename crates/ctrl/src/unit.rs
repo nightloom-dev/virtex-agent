@@ -591,6 +591,11 @@ impl Runner {
                 self.count_drops(dropped);
                 self.apply(event, "");
             }
+            // Пришедшие до `FAILED` узнают о конце, а не начинают заново: виден он станет только сейчас.
+            Done::Event(Event::GivenUp) => {
+                self.gather();
+                self.apply(Event::GivenUp, "");
+            }
             Done::Event(event) => self.apply(event, ""),
             // Точка могла быть готовой или проваленной уже в ответе.
             Done::Captured(epoch, point) => {
